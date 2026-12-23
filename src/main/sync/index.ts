@@ -18,12 +18,16 @@ export {
 
 export {
   downloadSnapshot,
+  listSnapshots,
   setSnapshotPinned,
+  updateSnapshotNote,
   uploadSnapshot,
   type DownloadSnapshotParams,
   type DownloadSnapshotResult,
+  type ListSnapshotsParams,
   type SetSnapshotPinnedParams,
   type SnapshotLockGuard,
+  type UpdateSnapshotNoteParams,
   type UploadSnapshotParams,
   type UploadSnapshotResult,
 } from './snapshot';

@@ -64,6 +64,19 @@ export interface SetSnapshotPinnedParams {
   readonly maxCasRetries?: number;
 }
 
+export interface ListSnapshotsParams {
+  readonly adapter: StorageAdapter;
+  readonly worldId: string;
+}
+
+export interface UpdateSnapshotNoteParams {
+  readonly adapter: StorageAdapter;
+  readonly worldId: string;
+  readonly snapshotId: string;
+  readonly note: string | null;
+  readonly maxCasRetries?: number;
+}
+
 export interface DownloadSnapshotParams {
   readonly adapter: StorageAdapter;
   readonly worldId: string;
@@ -489,6 +502,82 @@ export async function setSnapshotPinned(
   }
 
   throw new WorldPassError('STORAGE_PRECONDITION_FAILED', 'Exhausted CAS retries updating pin');
+}
+
+export async function listSnapshots(params: ListSnapshotsParams): Promise<SnapshotEntry[]> {
+  const worldId = assertValidWorldId(params.worldId);
+  const loaded = await readManifest(params.adapter, worldId);
+  if (loaded.manifest === null) {
+    return [];
+  }
+  return [...loaded.manifest.snapshots].sort((a, b) => compareEntriesOldestFirst(b, a));
+}
+
+export async function updateSnapshotNote(
+  params: UpdateSnapshotNoteParams,
+): Promise<SnapshotManifest> {
+  const worldId = assertValidWorldId(params.worldId);
+  const snapshotId = assertValidSnapshotId(params.snapshotId);
+  if (params.note !== null && params.note.length > 280) {
+    throw new ValidationError('Snapshot note must be at most 280 characters');
+  }
+
+  const maxCasRetries = params.maxCasRetries ?? DEFAULT_MAX_CAS_RETRIES;
+  const manifestKey = getSnapshotManifestKey(worldId);
+
+  for (let attempt = 0; attempt <= maxCasRetries; attempt += 1) {
+    const loaded = await readManifest(params.adapter, worldId);
+    if (loaded.manifest === null || loaded.etag === null) {
+      throw new WorldPassError(
+        'STORAGE_NOT_FOUND',
+        `Snapshot manifest not found for world "${worldId}"`,
+      );
+    }
+
+    const exists = loaded.manifest.snapshots.some((item) => item.snapshotId === snapshotId);
+    if (!exists) {
+      throw new WorldPassError(
+        'STORAGE_NOT_FOUND',
+        `Snapshot "${snapshotId}" not found in manifest for world "${worldId}"`,
+      );
+    }
+
+    const nextManifest = SnapshotManifestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      worldId,
+      snapshots: loaded.manifest.snapshots.map((item) => {
+        if (item.snapshotId !== snapshotId) {
+          return item;
+        }
+        const nextItem: SnapshotEntry = { ...item };
+        if (params.note === null || params.note.length === 0) {
+          delete nextItem.note;
+          return nextItem;
+        }
+        return { ...nextItem, note: params.note };
+      }),
+      updatedAt: loaded.serverDate.toISOString(),
+    });
+
+    try {
+      await params.adapter.putObject(manifestKey, encodeJson(nextManifest), {
+        contentType: 'application/json',
+        ifMatch: loaded.etag,
+      });
+      return nextManifest;
+    } catch (error) {
+      if (
+        isWorldPassError(error) &&
+        error.code === 'STORAGE_PRECONDITION_FAILED' &&
+        attempt < maxCasRetries
+      ) {
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  throw new WorldPassError('STORAGE_PRECONDITION_FAILED', 'Exhausted CAS retries updating note');
 }
 
 export async function downloadSnapshot(

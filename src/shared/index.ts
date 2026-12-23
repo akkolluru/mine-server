@@ -4,5 +4,6 @@
 
 export * from './constants';
 export * from './errors';
+export * from './ipc';
 export * from './keys';
 export * from './schemas';
