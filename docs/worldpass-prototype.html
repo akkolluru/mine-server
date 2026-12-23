@@ -1,0 +1,911 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>WorldPass — Interactive Finished App Mockup</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0a0d12;
+      --window: #0f131b;
+      --sidebar: #0c1017;
+      --card: #151b26;
+      --card-2: #1b2332;
+      --border: #253045;
+      --text: #eef2f9;
+      --muted: #93a1b8;
+      --emerald: #34d399;
+      --emerald-dim: rgba(52, 211, 153, 0.14);
+      --sky: #38bdf8;
+      --sky-dim: rgba(56, 189, 248, 0.14);
+      --amber: #fbbf24;
+      --amber-dim: rgba(251, 191, 36, 0.15);
+      --rose: #fb7185;
+      --rose-dim: rgba(251, 113, 133, 0.15);
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      scrollbar-color: #313f59 #0c1017;
+      accent-color: #34d399;
+    }
+
+    @supports not (scrollbar-color: auto) {
+      *::-webkit-scrollbar { width: 10px; height: 10px; }
+      *::-webkit-scrollbar-track { background: #0c1017; }
+      *::-webkit-scrollbar-thumb { background: #313f59; border-radius: 6px; }
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(900px 420px at 18% -5%, rgba(52, 211, 153, 0.11), transparent 60%),
+        radial-gradient(900px 420px at 88% 0%, rgba(56, 189, 248, 0.09), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      align-items: center;
+    }
+
+    /* Demo Toolbar above the simulated Electron window */
+    .demo-bar {
+      width: min(1220px, 100%);
+      background: rgba(18, 24, 35, 0.92);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 10px 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .demo-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .demo-label {
+      font: 700 11px/1 var(--mono);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--amber);
+      margin-right: 4px;
+    }
+
+    .chip {
+      padding: 6px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--muted);
+      font: 600 12px/1 var(--font);
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .chip:hover { color: var(--text); background: var(--card-2); }
+    .chip.active {
+      background: var(--emerald-dim);
+      color: var(--emerald);
+      border-color: rgba(52, 211, 153, 0.5);
+    }
+
+    /* Simulated Electron Window */
+    .window {
+      width: min(1220px, 100%);
+      min-height: 700px;
+      background: var(--window);
+      border: 1px solid #2b374e;
+      border-radius: 16px;
+      overflow: hidden;
+      box-shadow: 0 28px 90px rgba(0, 0, 0, 0.58);
+      display: grid;
+      grid-template-rows: 40px 1fr;
+    }
+
+    .titlebar {
+      background: #090c12;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      font-size: 12px;
+      color: var(--muted);
+      user-select: none;
+    }
+    .win-title { display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--text); }
+    .win-dots { display: flex; gap: 7px; }
+    .win-btn {
+      width: 28px;
+      height: 22px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      font-size: 13px;
+      line-height: 1;
+    }
+    .win-btn:hover { background: var(--card-2); color: var(--text); }
+    .win-btn.close:hover { background: #dc2626; color: white; }
+
+    .workspace {
+      display: grid;
+      grid-template-columns: 248px 1fr;
+      min-height: 660px;
+    }
+
+    /* Sidebar */
+    aside.sidebar {
+      background: var(--sidebar);
+      border-right: 1px solid var(--border);
+      padding: 16px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 8px;
+      font-weight: 800;
+      font-size: 16px;
+      letter-spacing: -0.02em;
+    }
+    .brand-icon {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      display: grid;
+      place-items: center;
+      background: linear-gradient(135deg, #10b981, #0ea5e9);
+      color: #05161a;
+      font-weight: 900;
+    }
+
+    .side-label {
+      font: 700 10px/1 var(--mono);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: #6b7b96;
+      padding: 0 10px;
+      margin-bottom: 6px;
+    }
+
+    .world-switch {
+      display: grid;
+      gap: 6px;
+    }
+    .world-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      width: 100%;
+      padding: 10px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      text-align: left;
+      font-family: var(--font);
+    }
+    .world-btn:hover { background: rgba(255, 255, 255, 0.03); color: var(--text); }
+    .world-btn.active {
+      background: var(--card);
+      border-color: var(--border);
+      color: var(--text);
+    }
+    .world-dot { width: 8px; height: 8px; border-radius: 50%; background: #475569; }
+    .world-dot.live { background: var(--emerald); box-shadow: 0 0 0 4px rgba(52, 211, 153, 0.16); }
+
+    nav.side-nav { display: grid; gap: 4px; }
+    .nav-btn {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font: 600 13.5px/1 var(--font);
+      cursor: pointer;
+      text-align: left;
+      position: relative;
+    }
+    .nav-btn:hover { background: rgba(255, 255, 255, 0.04); color: var(--text); }
+    .nav-btn[aria-current="page"] {
+      background: var(--emerald-dim);
+      color: var(--emerald);
+    }
+    .nav-btn[aria-current="page"]::before {
+      content: "";
+      position: absolute;
+      inset: 8px auto 8px 0;
+      border-inline-start: 3px solid var(--emerald);
+    }
+
+    .side-footer {
+      margin-top: auto;
+      padding: 12px;
+      border-radius: 12px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .side-footer strong { color: var(--text); display: block; margin-bottom: 4px; }
+
+    /* Main Content */
+    main.content {
+      padding: 24px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .page-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .page-head h1 { margin: 0; font-size: 24px; letter-spacing: -0.02em; }
+    .page-head p { margin: 4px 0 0; color: var(--muted); font-size: 13.5px; }
+
+    .view { display: none; flex-direction: column; gap: 16px; }
+    .view.active { display: flex; }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+    }
+    .card.warn { border-color: rgba(251, 191, 36, 0.45); background: rgba(54, 41, 14, 0.35); }
+    .card.danger { border-color: rgba(251, 113, 133, 0.45); background: rgba(56, 20, 30, 0.35); }
+
+    .status-hero {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font: 700 12px/1 var(--mono);
+      padding: 6px 12px;
+      border-radius: 999px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .status-pill.idle { background: rgba(148, 163, 184, 0.14); color: #cbd5e1; }
+    .status-pill.hosting { background: var(--emerald-dim); color: var(--emerald); }
+    .status-pill.friend { background: var(--sky-dim); color: var(--sky); }
+    .status-pill.expired { background: var(--amber-dim); color: var(--amber); }
+    .status-pill.error { background: var(--rose-dim); color: var(--rose); }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--card-2);
+      color: var(--text);
+      font: 600 13.5px/1 var(--font);
+      cursor: pointer;
+    }
+    .btn:hover { background: #242f42; }
+    .btn.primary { background: var(--emerald); border-color: var(--emerald); color: #052219; font-weight: 700; }
+    .btn.primary:hover { background: #4be4ab; }
+    .btn.danger { background: var(--rose); border-color: var(--rose); color: #2a0710; font-weight: 700; }
+    .btn.amber { background: var(--amber); border-color: var(--amber); color: #261a04; font-weight: 700; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+    }
+    .metric {
+      background: #101520;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+    }
+    .metric .label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    .metric .val { font: 700 18px/1.2 var(--mono); color: var(--text); }
+
+    .address-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: #0d121b;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+    .address-code { font: 700 15px/1 var(--mono); color: var(--sky); }
+
+    /* Console */
+    .console-out {
+      background: #090c11;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      font: 12.5px/1.6 var(--mono);
+      color: #c5d1e6;
+      height: 360px;
+      overflow-y: auto;
+    }
+    .console-form { display: flex; gap: 8px; }
+    .input {
+      flex: 1;
+      background: #0b0f17;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      color: var(--text);
+      font: 13px var(--mono);
+    }
+    .input:focus { outline: 2px solid rgba(52, 211, 153, 0.45); border-color: var(--emerald); }
+
+    /* Snapshots */
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 12px 10px; border-bottom: 1px solid var(--border); }
+    th { font: 700 11px/1 var(--mono); text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .pin-tag {
+      font: 700 11px/1 var(--mono);
+      color: var(--amber);
+      background: var(--amber-dim);
+      padding: 4px 8px;
+      border-radius: 999px;
+    }
+
+    /* Settings Tabs */
+    .tablist { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 14px; }
+    .tab-btn {
+      position: relative;
+      padding: 10px 14px;
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font: 600 13px/1 var(--font);
+      cursor: pointer;
+    }
+    .tab-btn[aria-selected="true"] { color: var(--emerald); }
+    .tab-btn[aria-selected="true"]::after {
+      content: "";
+      position: absolute;
+      inset: auto 0 0 0;
+      border-block-end: 3px solid var(--emerald);
+    }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    label.field { display: grid; gap: 6px; font-size: 12.5px; color: var(--muted); }
+
+    /* Native Modal Dialogs */
+    dialog {
+      width: min(490px, calc(100vw - 32px));
+      background: #141a25;
+      color: var(--text);
+      border: 1px solid #33435f;
+      border-radius: 16px;
+      padding: 22px;
+      box-shadow: 0 28px 90px rgba(0, 0, 0, 0.72);
+    }
+    dialog:modal { overscroll-behavior: contain; }
+    dialog::backdrop {
+      background: rgba(5, 8, 13, 0.72);
+      backdrop-filter: blur(4px);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+    dialog h1 { font-size: 19px; margin: 0 0 10px; }
+    dialog p { font-size: 13.5px; line-height: 1.55; color: var(--muted); margin: 0 0 16px; }
+    .modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
+
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: #14261f;
+      border: 1px solid rgba(52, 211, 153, 0.5);
+      color: #b8f5da;
+      padding: 10px 14px;
+      border-radius: 10px;
+      font: 600 13px/1 var(--font);
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: opacity 160ms ease, transform 160ms ease;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    @media (max-width: 820px) {
+      .workspace { grid-template-columns: 1fr; }
+      aside.sidebar { border-right: 0; border-bottom: 1px solid var(--border); }
+    }
+  </style>
+</head>
+<body>
+  <!-- Prototype Control Bar -->
+  <div class="demo-bar" aria-label="Prototype state controls">
+    <div class="demo-group">
+      <span class="demo-label">Mock State:</span>
+      <button type="button" class="chip active" data-state="idle">Idle</button>
+      <button type="button" class="chip" data-state="hosting">You Hosting</button>
+      <button type="button" class="chip" data-state="friend">Friend Hosting</button>
+      <button type="button" class="chip" data-state="expired">Lock Expired</button>
+      <button type="button" class="chip" data-state="retry">Upload Failed</button>
+    </div>
+    <div class="demo-group">
+      <span class="demo-label">Preview Modals:</span>
+      <button type="button" class="chip" data-modal="conflictModal">Conflict</button>
+      <button type="button" class="chip" data-modal="driftModal">JAR/Mod Drift</button>
+      <button type="button" class="chip" data-modal="takeoverModal">Force Takeover</button>
+      <button type="button" class="chip" data-modal="closeModal">Close Guard</button>
+      <a class="chip" href="./worldpass-deck.html">&larr; Back to Deck</a>
+    </div>
+  </div>
+
+  <!-- Simulated Electron Desktop Window -->
+  <div class="window" role="application" aria-label="WorldPass desktop application mockup">
+    <div class="titlebar">
+      <div class="win-title">WorldPass &mdash; Survival SMP</div>
+      <div class="win-dots">
+        <button type="button" class="win-btn" title="Minimize" aria-label="Minimize">&minus;</button>
+        <button type="button" class="win-btn" title="Maximize" aria-label="Maximize">&#9633;</button>
+        <button type="button" class="win-btn close" id="fakeCloseBtn" title="Test Close Guard" aria-label="Close">&times;</button>
+      </div>
+    </div>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">W</div>
+          <span>WorldPass</span>
+        </div>
+
+        <div>
+          <div class="side-label">Worlds (R2 Bucket)</div>
+          <div class="world-switch">
+            <button type="button" class="world-btn active" data-world="Survival SMP">
+              <span><strong>Survival SMP</strong><br><small style="color:var(--muted);">Paper 1.21.4</small></span>
+              <span class="world-dot live" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="world-btn" data-world="Create Modded">
+              <span><strong>Create Modded</strong><br><small style="color:var(--muted);">Fabric 1.21.1</small></span>
+              <span class="world-dot" aria-hidden="true"></span>
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <div class="side-label">Workspace</div>
+          <nav class="side-nav" aria-label="Main navigation">
+            <button type="button" class="nav-btn" data-view="dashboard" aria-current="page">Dashboard</button>
+            <button type="button" class="nav-btn" data-view="console">Server Console</button>
+            <button type="button" class="nav-btn" data-view="snapshots">Snapshots (10 + Pinned)</button>
+            <button type="button" class="nav-btn" data-view="settings">Settings &amp; Invite</button>
+          </nav>
+        </div>
+
+        <div class="side-footer">
+          <strong>Local Profile</strong>
+          Kaushik (Windows 11)<br>
+          playit.gg: <span style="color:var(--emerald);">detected</span><br>
+          Keyring: <span style="color:var(--emerald);">DPAPI locked</span>
+        </div>
+      </aside>
+
+      <main class="content">
+        <!-- View 1: Dashboard -->
+        <section class="view active" id="view-dashboard">
+          <div class="page-head">
+            <div>
+              <h1 id="worldTitle">Survival SMP</h1>
+              <p>Zero-overlap hosting via Cloudflare R2 atomic lease locks &amp; shared playit.gg tunnel.</p>
+            </div>
+            <span class="status-pill idle" id="statusPill">Ready to Host</span>
+          </div>
+
+          <div class="card" id="statusBanner">
+            <div class="status-hero">
+              <div>
+                <h2 id="heroTitle" style="margin:0 0 6px;font-size:20px;">World is unlocked and ready</h2>
+                <p id="heroSub" style="margin:0;color:var(--muted);font-size:13.5px;">Cloud snapshot <code>v42</code> is verified. Click Start Server to acquire the lock and boot.</p>
+              </div>
+              <div style="display:flex;gap:10px;flex-wrap:wrap;" id="heroActions">
+                <button type="button" class="btn primary" id="primaryActionBtn">Start Server</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="address-bar">
+            <div>
+              <div style="font:700 11px/1 var(--mono);color:var(--muted);text-transform:uppercase;margin-bottom:6px;">Shared Server Address (playit.gg)</div>
+              <div class="address-code" id="serverAddr">smp-friends.gl.joinmc.link</div>
+            </div>
+            <button type="button" class="btn" id="copyAddrBtn">Copy Address</button>
+          </div>
+
+          <div class="metrics">
+            <div class="metric"><div class="label">Lock Owner</div><div class="val" id="mOwner">None</div></div>
+            <div class="metric"><div class="label">Uptime</div><div class="val" id="mUptime">&mdash;</div></div>
+            <div class="metric"><div class="label">Players Online</div><div class="val" id="mPlayers">0 / 10</div></div>
+            <div class="metric"><div class="label">Last Cloud Sync</div><div class="val" id="mSync">18m ago</div></div>
+          </div>
+
+          <div class="card" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;">
+            <div>
+              <strong style="font-size:14px;">Safety Checks Passed</strong>
+              <p style="margin:4px 0 0;font-size:13px;color:var(--muted);">Java 21 OK &bull; <code>eula.txt</code> accepted &bull; <code>server.jar</code> hash matches <code>v42</code> &bull; Fencing epoch <code>#42</code></p>
+            </div>
+            <button type="button" class="btn" id="testConflictBtn">Test Conflict Prompt</button>
+          </div>
+        </section>
+
+        <!-- View 2: Console -->
+        <section class="view" id="view-console">
+          <div class="page-head">
+            <div>
+              <h1>Server Console</h1>
+              <p>Live stdout tail from <code>java -jar server.jar nogui</code> with stdin command input.</p>
+            </div>
+            <button type="button" class="btn" id="clearLogBtn">Clear View</button>
+          </div>
+          <div class="console-out" id="consoleOut">
+            <div>[22:01:02] [WorldPass] Lock acquired (epoch #43, lease TTL 120s via R2 HTTP Date).</div>
+            <div>[22:01:04] [playit] Connected using shared tunnel secret -> smp-friends.gl.joinmc.link</div>
+            <div>[22:01:12] [Server thread/INFO]: Done (6.412s)! For help, type "help"</div>
+            <div>[22:03:45] [Server thread/INFO]: Kaushik joined the game (players: 1/10)</div>
+            <div>[22:05:19] [Server thread/INFO]: Rohan_Linux joined the game (players: 2/10)</div>
+            <div style="color:var(--emerald);">[22:15:00] [WorldPass] Auto-backup: save-off -> save-all flush -> "Saved the game" -> uploaded snap-043.tar.gz -> save-on</div>
+          </div>
+          <form class="console-form" id="consoleForm">
+            <input type="text" class="input" id="consoleInput" placeholder="Try typing: list, save-all, or say hi..." autocomplete="off">
+            <button type="submit" class="btn primary">Send</button>
+          </form>
+        </section>
+
+        <!-- View 3: Snapshots -->
+        <section class="view" id="view-snapshots">
+          <div class="page-head">
+            <div>
+              <h1>Snapshots &amp; Rollback</h1>
+              <p>Auto-prune keeps the latest <strong>10 unpinned</strong> snapshots. Pinned snapshots are never deleted.</p>
+            </div>
+            <span class="status-pill hosting" id="snapCounter">2 pinned &middot; 3 / 10 unpinned</span>
+          </div>
+          <div class="card" style="padding:8px 14px;overflow-x:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Version</th>
+                  <th>Host</th>
+                  <th>Size</th>
+                  <th>SHA-256</th>
+                  <th>Protection</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="snapBody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- View 4: Settings & Invite -->
+        <section class="view" id="view-settings">
+          <div class="page-head">
+            <div>
+              <h1>Settings &amp; Onboarding</h1>
+              <p>Configure Cloudflare R2, local Minecraft server, <code>playit.gg</code>, and <code>.worldpass</code> friend invites.</p>
+            </div>
+          </div>
+
+          <div class="card warn" style="font-size:13px;">
+            <strong>Security Reminder:</strong> Always scope your Cloudflare R2 API token to <strong>this single bucket only</strong>. Secrets are encrypted locally via OS keyring (Windows DPAPI / Linux Secret Service).
+          </div>
+
+          <div class="card">
+            <div class="tablist" role="tablist" aria-label="Settings sections">
+              <button type="button" class="tab-btn" role="tab" aria-selected="true" data-tab="r2">Cloudflare R2</button>
+              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="mc">Minecraft &amp; playit</button>
+              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="invite">.worldpass Invite</button>
+            </div>
+
+            <div class="tab-panel" id="tab-r2">
+              <div class="form-grid">
+                <label class="field">Account ID / Endpoint<input class="input" value="https://abc123.r2.cloudflarestorage.com"></label>
+                <label class="field">Bucket Name<input class="input" value="worldpass-smp-bucket"></label>
+                <label class="field">Access Key ID<input class="input" value="••••••••••9f2a"></label>
+                <label class="field">Secret Access Key<input class="input" type="password" value="supersecretkey"></label>
+              </div>
+              <div style="margin-top:14px;display:flex;gap:10px;">
+                <button type="button" class="btn primary" onclick="toast('R2 connection OK! HTTP Date skew: 0.4s')">Test R2 Connection</button>
+                <button type="button" class="btn" onclick="toast('Saved to Windows DPAPI safeStorage')">Save Securely</button>
+              </div>
+            </div>
+
+            <div class="tab-panel" id="tab-mc" hidden>
+              <div class="form-grid">
+                <label class="field">Local Server Folder (contains server.jar)<input class="input" value="C:\Minecraft\SurvivalSMP"></label>
+                <label class="field">Java Path<input class="input" value="Auto-detected (Java 21.0.5)"></label>
+                <label class="field">Allocated RAM (GB)<input class="input" type="number" min="2" max="32" value="6"></label>
+                <label class="field">playit.gg Binary Status<input class="input" value="Installed — v0.15.26 (detected)" readonly></label>
+              </div>
+              <p style="font-size:12.5px;color:var(--muted);margin:12px 0 0;">If <code>playit.gg</code> is missing on a friend's PC, this view shows a guided download link instead.</p>
+            </div>
+
+            <div class="tab-panel" id="tab-invite" hidden>
+              <p style="font-size:13px;color:var(--muted);margin-top:0;">Share one password-protected <code>.worldpass</code> file containing R2 credentials, the world list, the shared <code>playit.gg</code> secret key, and the static server address.</p>
+              <div class="form-grid">
+                <label class="field">Invite Password (AES-256-GCM + scrypt)<input class="input" type="password" placeholder="Choose a strong password" value="demo-passphrase"></label>
+                <label class="field">Static playit.gg Address<input class="input" value="smp-friends.gl.joinmc.link"></label>
+              </div>
+              <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;">
+                <button type="button" class="btn primary" onclick="toast('Exported survival-smp.worldpass (encrypted)')">Export .worldpass File</button>
+                <button type="button" class="btn" onclick="toast('Encrypted invite code copied to clipboard')">Copy Invite Code</button>
+                <button type="button" class="btn" onclick="toast('Import dialog opened')">Import Invite</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Native Safety Modals (using <dialog> per modern-web-guidance) -->
+  <dialog id="conflictModal" aria-labelledby="conflict-title">
+    <h1 id="conflict-title">Local &amp; Cloud Worlds Differ</h1>
+    <p>Your local <code>.worldpass-state.json</code> says <strong>v41 (dirty)</strong>, while Cloudflare R2 has <strong>v42</strong> uploaded by <strong>Rohan (Linux)</strong>. How would you like to proceed?</p>
+    <form method="dialog" class="modal-actions">
+      <button class="btn" value="cancel" autofocus>Cancel</button>
+      <button class="btn amber" value="local">Keep Local</button>
+      <button class="btn primary" value="cloud">Use Cloud (backup local to .bak)</button>
+    </form>
+  </dialog>
+
+  <dialog id="driftModal" aria-labelledby="drift-title">
+    <h1 id="drift-title">server.jar or Mods Changed</h1>
+    <p>Your local <code>server.jar</code> / <code>mods/</code> hash differs from the last host (<strong>Rohan, Linux</strong>). Starting with mismatched versions can corrupt modded chunks.</p>
+    <form method="dialog" class="modal-actions">
+      <button class="btn" value="cancel" autofocus>Cancel &amp; Check</button>
+      <button class="btn amber" value="proceed">Proceed Anyway</button>
+    </form>
+  </dialog>
+
+  <dialog id="takeoverModal" aria-labelledby="takeover-title">
+    <h1 id="takeover-title">Force Takeover Stale Lock?</h1>
+    <p>The previous host's lease (<strong>Rohan, Linux</strong>) expired over <strong>2 minutes ago</strong> (measured via R2 HTTP Date). Taking over increments the fencing epoch so their old instance cannot overwrite your world.</p>
+    <form method="dialog" class="modal-actions">
+      <button class="btn" value="cancel" autofocus>Keep Waiting</button>
+      <button class="btn danger" value="takeover">Force Takeover</button>
+    </form>
+  </dialog>
+
+  <dialog id="closeModal" aria-labelledby="close-title">
+    <h1 id="close-title">Server Is Currently Running</h1>
+    <p>Closing WorldPass while hosting risks unsynced progress. Choose what you want to do (works even on Linux desktops without a system tray).</p>
+    <form method="dialog" class="modal-actions">
+      <button class="btn" value="cancel" autofocus>Stay Open</button>
+      <button class="btn" value="tray">Minimize to Tray</button>
+      <button class="btn danger" value="stop-quit">Stop &amp; Sync &amp; Quit</button>
+    </form>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    const toastEl = document.getElementById('toast');
+    let toastTimer;
+    function toast(msg) {
+      toastEl.textContent = msg;
+      toastEl.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2400);
+    }
+
+    // Sidebar View Navigation
+    const navBtns = Array.from(document.querySelectorAll('.nav-btn'));
+    const views = Array.from(document.querySelectorAll('.view'));
+    navBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.view;
+        navBtns.forEach((b) => {
+          if (b === btn) b.setAttribute('aria-current', 'page');
+          else b.removeAttribute('aria-current');
+        });
+        views.forEach((v) => v.classList.toggle('active', v.id === `view-${target}`));
+      });
+    });
+
+    // Multi-world Switcher
+    const worldBtns = Array.from(document.querySelectorAll('.world-btn'));
+    worldBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        worldBtns.forEach((b) => b.classList.toggle('active', b === btn));
+        document.getElementById('worldTitle').textContent = btn.dataset.world;
+        toast(`Switched to ${btn.dataset.world}`);
+      });
+    });
+
+    // Mock App States
+    const stateChips = Array.from(document.querySelectorAll('[data-state]'));
+    const statusPill = document.getElementById('statusPill');
+    const heroTitle = document.getElementById('heroTitle');
+    const heroSub = document.getElementById('heroSub');
+    const heroActions = document.getElementById('heroActions');
+    const mOwner = document.getElementById('mOwner');
+    const mUptime = document.getElementById('mUptime');
+    const mPlayers = document.getElementById('mPlayers');
+    const mSync = document.getElementById('mSync');
+    let currentState = 'idle';
+
+    function setState(state) {
+      currentState = state;
+      stateChips.forEach((c) => c.classList.toggle('active', c.dataset.state === state));
+      statusPill.className = 'status-pill';
+      if (state === 'idle') {
+        statusPill.classList.add('idle'); statusPill.textContent = 'Ready to Host';
+        heroTitle.textContent = 'World is unlocked and ready';
+        heroSub.innerHTML = 'Cloud snapshot <code>v42</code> is verified. Click Start Server to acquire the lock and boot.';
+        heroActions.innerHTML = '<button type="button" class="btn primary" onclick="setState(\'hosting\'); toast(\'Lock acquired! Starting server...\')">Start Server</button>';
+        mOwner.textContent = 'None'; mUptime.textContent = '—'; mPlayers.textContent = '0 / 10'; mSync.textContent = '18m ago';
+      } else if (state === 'hosting') {
+        statusPill.classList.add('hosting'); statusPill.textContent = 'Hosting Live';
+        heroTitle.textContent = 'You are hosting Survival SMP';
+        heroSub.innerHTML = 'Heartbeat OK (every 30s). Next auto-backup in <strong>9m 14s</strong>. Fencing epoch <code>#43</code>.';
+        heroActions.innerHTML = '<button type="button" class="btn" onclick="toast(\'Snapshot snap-043 uploaded!\')">Backup Now</button><button type="button" class="btn danger" onclick="setState(\'idle\'); toast(\'Server stopped, synced & lock released\')">Stop &amp; Sync</button>';
+        mOwner.textContent = 'You (Win)'; mUptime.textContent = '01h 12m'; mPlayers.textContent = '2 / 10'; mSync.textContent = '5m ago';
+      } else if (state === 'friend') {
+        statusPill.classList.add('friend'); statusPill.textContent = 'Friend Hosting';
+        heroTitle.textContent = 'Rohan (Linux) is hosting right now';
+        heroSub.textContent = 'You can join immediately using the shared address below. Start Server is locked to prevent overlap.';
+        heroActions.innerHTML = '<button type="button" class="btn" disabled>Locked by Rohan</button>';
+        mOwner.textContent = 'Rohan (Linux)'; mUptime.textContent = '00h 44m'; mPlayers.textContent = '1 / 10'; mSync.textContent = '11m ago';
+      } else if (state === 'expired') {
+        statusPill.classList.add('expired'); statusPill.textContent = 'Lease Expired';
+        heroTitle.textContent = 'Rohan’s lease expired (>2 min ago)';
+        heroSub.textContent = 'Their PC may have crashed or lost internet. You can safely Force Takeover after confirming the warning.';
+        heroActions.innerHTML = '<button type="button" class="btn amber" onclick="openModal(\'takeoverModal\')">Force Takeover</button>';
+        mOwner.textContent = 'Rohan (stale)'; mUptime.textContent = 'Offline'; mPlayers.textContent = '—'; mSync.textContent = '14m ago';
+      } else if (state === 'retry') {
+        statusPill.classList.add('error'); statusPill.textContent = 'Upload Failed';
+        heroTitle.textContent = 'Internet dropped after server stopped';
+        heroSub.innerHTML = 'Your local world is marked <code>dirty: true</code> and WorldPass is <strong>holding the lock</strong> so your friend does not boot the stale cloud world.';
+        heroActions.innerHTML = '<button type="button" class="btn primary" onclick="setState(\'idle\'); toast(\'Upload retried, manifest bumped & lock released!\')">Retry Upload</button>';
+        mOwner.textContent = 'You (held)'; mUptime.textContent = 'Stopped'; mPlayers.textContent = '0 / 10'; mSync.textContent = 'Pending';
+      }
+    }
+
+    stateChips.forEach((c) => c.addEventListener('click', () => setState(c.dataset.state)));
+
+    // Copy Address
+    document.getElementById('copyAddrBtn').addEventListener('click', () => {
+      const addr = document.getElementById('serverAddr').textContent;
+      navigator.clipboard?.writeText(addr).catch(() => {});
+      toast(`Copied ${addr}`);
+    });
+
+    // Console Echo
+    const consoleOut = document.getElementById('consoleOut');
+    document.getElementById('consoleForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const input = document.getElementById('consoleInput');
+      const cmd = input.value.trim();
+      if (!cmd) return;
+      const line = document.createElement('div');
+      line.textContent = `> ${cmd}`;
+      line.style.color = '#34d399';
+      consoleOut.appendChild(line);
+      const reply = document.createElement('div');
+      if (cmd === 'list') reply.textContent = '[Server thread/INFO]: There are 2 of a max of 10 players online: Kaushik, Rohan_Linux';
+      else if (cmd === 'save-all') reply.textContent = '[Server thread/INFO]: Saved the game';
+      else reply.textContent = `[Server thread/INFO]: Executed "${cmd}" (mock console)`;
+      consoleOut.appendChild(reply);
+      consoleOut.scrollTop = consoleOut.scrollHeight;
+      input.value = '';
+    });
+    document.getElementById('clearLogBtn').addEventListener('click', () => { consoleOut.innerHTML = ''; });
+
+    // Snapshots Table with Pin Toggle
+    const snapshots = [
+      { id: 'v42', host: 'Rohan (Linux)', size: '412 MB', sha: '9f8c...3a1b', pinned: false },
+      { id: 'v41', host: 'Kaushik (Win)', size: '409 MB', sha: '4e1d...8c02', pinned: true },
+      { id: 'v40', host: 'Kaushik (Win)', size: '405 MB', sha: '7a2b...19fe', pinned: false },
+      { id: 'v39', host: 'Rohan (Linux)', size: '398 MB', sha: '1c4a...6d70', pinned: false },
+      { id: 'v30', host: 'Kaushik (Win)', size: '340 MB', sha: 'b02e...55a9', pinned: true }
+    ];
+    function renderSnapshots() {
+      const tbody = document.getElementById('snapBody');
+      tbody.innerHTML = '';
+      let pinnedCount = 0;
+      snapshots.forEach((s) => {
+        if (s.pinned) pinnedCount++;
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td><code>${s.id}</code></td>
+          <td>${s.host}</td>
+          <td>${s.size}</td>
+          <td><code>${s.sha}</code></td>
+          <td>${s.pinned ? '<span class="pin-tag">PINNED</span>' : '<span style="color:var(--muted);">Rolling (10 max)</span>'}</td>
+          <td style="display:flex;gap:6px;">
+            <button type="button" class="chip" data-pin="${s.id}">${s.pinned ? 'Unpin' : 'Pin'}</button>
+            <button type="button" class="chip" data-rb="${s.id}">Rollback</button>
+          </td>
+        `;
+        tbody.appendChild(tr);
+      });
+      document.getElementById('snapCounter').textContent = `${pinnedCount} pinned · ${snapshots.length - pinnedCount} / 10 unpinned`;
+      tbody.querySelectorAll('[data-pin]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const item = snapshots.find((x) => x.id === b.dataset.pin);
+          item.pinned = !item.pinned;
+          renderSnapshots();
+          toast(`${item.id} ${item.pinned ? 'pinned (protected from auto-prune)' : 'unpinned'}`);
+        });
+      });
+      tbody.querySelectorAll('[data-rb]').forEach((b) => {
+        b.addEventListener('click', () => toast(`Rollback queued for ${b.dataset.rb} (backs up local to .bak)`));
+      });
+    }
+    renderSnapshots();
+
+    // Settings Tabs
+    const tabBtns = Array.from(document.querySelectorAll('.tab-btn'));
+    const tabPanels = Array.from(document.querySelectorAll('.tab-panel'));
+    tabBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        tabBtns.forEach((b) => b.setAttribute('aria-selected', String(b === btn)));
+        tabPanels.forEach((p) => { p.hidden = p.id !== `tab-${btn.dataset.tab}`; });
+      });
+    });
+
+    // Native <dialog> modals
+    function openModal(id) {
+      const dlg = document.getElementById(id);
+      if (dlg && !dlg.open) dlg.showModal();
+    }
+    document.querySelectorAll('[data-modal]').forEach((b) => {
+      b.addEventListener('click', () => openModal(b.dataset.modal));
+    });
+    document.getElementById('testConflictBtn').addEventListener('click', () => openModal('conflictModal'));
+    document.getElementById('fakeCloseBtn').addEventListener('click', () => {
+      if (currentState === 'hosting') openModal('closeModal');
+      else toast('Window closed cleanly (no server running)');
+    });
+    document.querySelectorAll('dialog').forEach((dlg) => {
+      dlg.addEventListener('close', () => {
+        const val = dlg.returnValue;
+        dlg.returnValue = ''; // Reset so Esc never leaks a stale value
+        if (!val || val === 'cancel') return;
+        if (val === 'takeover') { setState('hosting'); toast('Force Takeover complete! Epoch incremented.'); }
+        else if (val === 'cloud') toast('Downloaded v42 (old local saved to .bak)');
+        else if (val === 'local') toast('Keeping local world (will bump version on stop)');
+        else if (val === 'proceed') toast('Proceeding despite JAR/mod hash mismatch');
+        else if (val === 'tray') toast('Minimized to System Tray');
+        else if (val === 'stop-quit') { setState('idle'); toast('Stopped, synced & quit cleanly'); }
+      });
+    });
+
+    setState('idle');
+  </script>
+</body>
+</html>

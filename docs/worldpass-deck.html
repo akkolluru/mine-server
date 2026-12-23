@@ -1,0 +1,803 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>WorldPass — Product &amp; Sprint Overview Deck</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e14;
+      --surface: #121722;
+      --surface-2: #181f2e;
+      --border: #263147;
+      --text: #eef2f9;
+      --muted: #98a6bd;
+      --emerald: #34d399;
+      --emerald-dim: rgba(52, 211, 153, 0.14);
+      --sky: #38bdf8;
+      --sky-dim: rgba(56, 189, 248, 0.14);
+      --amber: #fbbf24;
+      --amber-dim: rgba(251, 191, 36, 0.14);
+      --rose: #fb7185;
+      --rose-dim: rgba(251, 113, 133, 0.14);
+      --violet: #a78bfa;
+      --radius: 16px;
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      scrollbar-color: #32405a #0f141d;
+    }
+
+    @supports not (scrollbar-color: auto) {
+      *::-webkit-scrollbar { width: 10px; height: 10px; }
+      *::-webkit-scrollbar-track { background: #0f141d; }
+      *::-webkit-scrollbar-thumb { background: #32405a; border-radius: 6px; }
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background:
+        radial-gradient(900px 500px at 15% -10%, rgba(52, 211, 153, 0.12), transparent 60%),
+        radial-gradient(900px 500px at 90% 10%, rgba(56, 189, 248, 0.10), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      overflow: hidden;
+    }
+
+    .app-shell {
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      height: 100vh;
+    }
+
+    header.topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 24px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(11, 14, 20, 0.8);
+      backdrop-filter: blur(12px);
+      gap: 16px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .brand-icon {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      display: grid;
+      place-items: center;
+      background: linear-gradient(135deg, #10b981, #0ea5e9);
+      color: #071318;
+      font-size: 16px;
+      font-weight: 900;
+    }
+
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .pill-link, .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font: 500 13px/1 var(--font);
+      text-decoration: none;
+      cursor: pointer;
+      transition: background 140ms ease, border-color 140ms ease, transform 120ms ease;
+    }
+
+    .pill-link:hover, .btn:hover { background: var(--surface-2); border-color: #3a4a69; }
+    .btn:active { transform: translateY(1px); }
+    .btn.primary, .pill-link.primary {
+      background: var(--emerald);
+      border-color: var(--emerald);
+      color: #052219;
+      font-weight: 700;
+    }
+    .btn.primary:hover, .pill-link.primary:hover { background: #4ae3aa; }
+    .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    main.stage {
+      position: relative;
+      overflow-y: auto;
+      padding: 28px 24px 36px;
+      display: grid;
+      place-items: center;
+    }
+
+    .slide {
+      display: none;
+      width: min(1040px, 100%);
+      background: linear-gradient(180deg, rgba(20, 26, 39, 0.94), rgba(14, 18, 28, 0.94));
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      padding: clamp(24px, 4vw, 48px);
+      box-shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+      animation: fadeSlide 220ms ease-out;
+    }
+    .slide.active { display: block; }
+
+    @keyframes fadeSlide {
+      from { opacity: 0; transform: translateY(10px) scale(0.992); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font: 600 12px/1 var(--mono);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--emerald);
+      background: var(--emerald-dim);
+      padding: 6px 10px;
+      border-radius: 999px;
+      margin-bottom: 16px;
+    }
+
+    h1 {
+      font-size: clamp(30px, 4.4vw, 48px);
+      line-height: 1.08;
+      letter-spacing: -0.03em;
+      margin: 0 0 14px;
+    }
+    h2 {
+      font-size: clamp(24px, 3vw, 34px);
+      line-height: 1.15;
+      letter-spacing: -0.025em;
+      margin: 0 0 12px;
+    }
+    h3 { margin: 0 0 8px; font-size: 16px; letter-spacing: -0.01em; }
+    p.lead {
+      font-size: clamp(16px, 1.8vw, 19px);
+      line-height: 1.55;
+      color: var(--muted);
+      margin: 0 0 24px;
+      max-width: 68ch;
+    }
+    p { line-height: 1.55; color: var(--muted); margin: 0 0 12px; }
+
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; }
+
+    .card {
+      background: rgba(11, 14, 20, 0.55);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+    }
+    .card.good { border-color: rgba(52, 211, 153, 0.45); background: rgba(16, 42, 34, 0.35); }
+    .card.bad { border-color: rgba(251, 113, 133, 0.38); background: rgba(48, 17, 26, 0.28); }
+    .card.info { border-color: rgba(56, 189, 248, 0.38); background: rgba(14, 34, 52, 0.35); }
+    .card.warn { border-color: rgba(251, 191, 36, 0.38); background: rgba(48, 36, 12, 0.3); }
+
+    .badge {
+      display: inline-block;
+      font: 600 11px/1 var(--mono);
+      padding: 4px 8px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      color: var(--muted);
+      margin-bottom: 10px;
+    }
+    .badge.green { background: var(--emerald-dim); color: var(--emerald); }
+    .badge.blue { background: var(--sky-dim); color: var(--sky); }
+    .badge.amber { background: var(--amber-dim); color: var(--amber); }
+    .badge.rose { background: var(--rose-dim); color: var(--rose); }
+
+    .flow {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px;
+      margin: 18px 0 8px;
+    }
+    .flow-step {
+      position: relative;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 14px;
+      cursor: pointer;
+      text-align: left;
+      color: var(--text);
+      font-family: var(--font);
+      transition: border-color 140ms ease, background 140ms ease;
+    }
+    .flow-step:hover { background: var(--surface-2); }
+    .flow-step[aria-selected="true"] {
+      border-color: var(--emerald);
+      background: rgba(52, 211, 153, 0.08);
+    }
+    .flow-step[aria-selected="true"]::after {
+      content: "";
+      position: absolute;
+      inset: auto 12px 0 12px;
+      border-block-end: 3px solid var(--emerald);
+    }
+    .flow-num {
+      font: 700 11px/1 var(--mono);
+      color: var(--sky);
+      margin-bottom: 6px;
+    }
+    .flow-detail {
+      margin-top: 12px;
+      padding: 16px 18px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: rgba(11, 14, 20, 0.72);
+      min-height: 82px;
+    }
+
+    .sim-box {
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      background: rgba(11, 14, 20, 0.65);
+      padding: 18px;
+      margin-top: 12px;
+    }
+    .sim-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .sim-status {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+    }
+    .sim-node {
+      padding: 14px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .sim-node strong { display: block; margin-bottom: 4px; }
+    .sim-log {
+      margin-top: 12px;
+      font: 12px/1.55 var(--mono);
+      color: #b7c6de;
+      background: #090c11;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      max-height: 110px;
+      overflow-y: auto;
+    }
+
+    .sprint-list { display: grid; gap: 10px; }
+    .sprint-row {
+      display: grid;
+      grid-template-columns: 110px 1fr auto;
+      gap: 14px;
+      align-items: center;
+      background: rgba(11, 14, 20, 0.6);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+    }
+    .sprint-row strong { display: block; margin-bottom: 3px; }
+    .sprint-row small { color: var(--muted); }
+    .sprint-tag {
+      font: 700 12px/1 var(--mono);
+      color: var(--emerald);
+      background: var(--emerald-dim);
+      padding: 6px 10px;
+      border-radius: 8px;
+      text-align: center;
+    }
+    .sprint-tasks {
+      font: 600 12px/1 var(--mono);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .glossary-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 12px;
+    }
+    .term { font-family: var(--mono); font-size: 13px; color: var(--sky); margin-bottom: 4px; font-weight: 700; }
+
+    footer.controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 24px;
+      border-top: 1px solid var(--border);
+      background: rgba(11, 14, 20, 0.88);
+      gap: 16px;
+    }
+    .dots { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center; }
+    .dot {
+      width: 28px;
+      height: 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      cursor: pointer;
+      padding: 0;
+      transition: background 140ms ease, width 140ms ease;
+    }
+    .dot[aria-current="step"] {
+      width: 44px;
+      background: var(--emerald);
+      border-color: var(--emerald);
+    }
+    .slide-counter { font: 600 12px/1 var(--mono); color: var(--muted); min-width: 72px; text-align: right; }
+
+    code {
+      font-family: var(--mono);
+      font-size: 0.9em;
+      background: rgba(56, 189, 248, 0.1);
+      color: #a5e3ff;
+      padding: 2px 6px;
+      border-radius: 6px;
+    }
+
+    @media (max-width: 640px) {
+      .sprint-row { grid-template-columns: 1fr; }
+      header.topbar { flex-wrap: wrap; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">W</div>
+        <span>WorldPass <span style="color:var(--muted);font-weight:400;">/ Clarity Deck</span></span>
+      </div>
+      <div class="top-actions">
+        <span style="font:12px var(--mono);color:var(--muted);">Use &larr; &rarr; keys</span>
+        <a class="pill-link primary" href="./worldpass-prototype.html">Open Finished App Mockup &rarr;</a>
+      </div>
+    </header>
+
+    <main class="stage" id="stage">
+      <!-- Slide 1: Hero -->
+      <section class="slide active" data-title="What is WorldPass?">
+        <div class="eyebrow">Slide 1 &middot; Big Picture</div>
+        <h1>A shared Minecraft server<br><span style="color:var(--emerald);">without a boss host.</span></h1>
+        <p class="lead">
+          WorldPass is a small desktop app for <strong>Windows &amp; Linux</strong> that lets you and your friends share the exact same Java Edition Minecraft worlds. Whoever is free clicks <strong>Start Server</strong>. Everyone else joins the exact same address. Nobody corrupts the world.
+        </p>
+        <div class="grid-3">
+          <div class="card good">
+            <span class="badge green">Problem Solved</span>
+            <h3>No "bro turn on the server"</h3>
+            <p>You can play while your friend is at the office, and they can host while you are asleep.</p>
+          </div>
+          <div class="card info">
+            <span class="badge blue">Same Address Always</span>
+            <h3>No port-forwarding or VPN</h3>
+            <p>One shared <code>playit.gg</code> tunnel means your Minecraft server address never changes between hosts.</p>
+          </div>
+          <div class="card warn">
+            <span class="badge amber">Zero Overlap</span>
+            <h3>Cannot break the world</h3>
+            <p>A cloud lock prevents two people from hosting at the same time, and every session saves snapshots automatically.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Slide 2: Before vs After -->
+      <section class="slide" data-title="Why we are building this">
+        <div class="eyebrow">Slide 2 &middot; Why This Exists</div>
+        <h2>The old options vs. WorldPass</h2>
+        <p class="lead">You started with a simple frustration: free hosts lag, and one person's PC is a bottleneck. Here is the clean mental model.</p>
+        <div class="grid-2">
+          <div class="card bad">
+            <span class="badge rose">Without WorldPass</span>
+            <h3>Free hosts (laggy) or manual VLAN</h3>
+            <p>&bull; Free cloud servers lag and go to sleep.</p>
+            <p>&bull; Hosting on one friend's PC means nobody plays when they are offline.</p>
+            <p>&bull; Zipping worlds in Discord causes overwrites, wrong versions, or lost progress.</p>
+            <p>&bull; Two people accidentally booting at once creates two diverging worlds.</p>
+          </div>
+          <div class="card good">
+            <span class="badge green">With WorldPass</span>
+            <h3>One-click baton pass</h3>
+            <p>&bull; Full speed on whichever PC is currently hosting (Windows or Linux).</p>
+            <p>&bull; Cloudflare R2 (free 10 GB tier) acts as the neutral referee and cloud locker.</p>
+            <p>&bull; Auto-backup every 15 minutes + clean upload on Stop.</p>
+            <p>&bull; Your friend only needs one password-protected <code>.worldpass</code> invite code to join.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Slide 3: How a Session Works -->
+      <section class="slide" data-title="How a session works">
+        <div class="eyebrow">Slide 3 &middot; Click Each Step</div>
+        <h2>What actually happens when you click Start?</h2>
+        <p class="lead">You don't have to manage R2, zip files, or tunnels manually. Click the 5 steps below to trace a normal play session.</p>
+        <div class="flow" role="tablist" aria-label="Session lifecycle steps">
+          <button type="button" class="flow-step" aria-selected="true" data-step="0">
+            <div class="flow-num">STEP 1</div>
+            <strong>Grab the Lock</strong>
+          </button>
+          <button type="button" class="flow-step" aria-selected="false" data-step="1">
+            <div class="flow-num">STEP 2</div>
+            <strong>Check &amp; Pull World</strong>
+          </button>
+          <button type="button" class="flow-step" aria-selected="false" data-step="2">
+            <div class="flow-num">STEP 3</div>
+            <strong>Boot Tunnel + MC</strong>
+          </button>
+          <button type="button" class="flow-step" aria-selected="false" data-step="3">
+            <div class="flow-num">STEP 4</div>
+            <strong>15-Min Auto-Save</strong>
+          </button>
+          <button type="button" class="flow-step" aria-selected="false" data-step="4">
+            <div class="flow-num">STEP 5</div>
+            <strong>Stop, Push &amp; Release</strong>
+          </button>
+        </div>
+        <div class="flow-detail" id="flowDetail" role="tabpanel">
+          <h3 id="flowTitle">Step 1: Grab the Cloud Lock (Atomic)</h3>
+          <p id="flowText" style="margin:0;">WorldPass asks Cloudflare R2 to create <code>worlds/&lt;id&gt;/lock.json</code> only if it doesn't already exist (<code>If-None-Match: "*"</code>). If your friend clicked Start at the exact same millisecond, R2 picks only one winner and tells the other person to wait.</p>
+        </div>
+      </section>
+
+      <!-- Slide 4: Interactive Lock Race Simulator -->
+      <section class="slide" data-title="Try the lock simulator">
+        <div class="eyebrow">Slide 4 &middot; Interactive Demo</div>
+        <h2>Try the "Zero Overlap" lock yourself</h2>
+        <p class="lead">Test what happens when both of you try to host, when someone's Wi-Fi dies, or when a clean handoff happens.</p>
+        <div class="sim-box">
+          <div class="sim-controls">
+            <button type="button" class="btn primary" id="simWinStart">You (Windows): Start</button>
+            <button type="button" class="btn" id="simLinStart">Friend (Linux): Start</button>
+            <button type="button" class="btn" id="simRace">Simultaneous Click Race</button>
+            <button type="button" class="btn" id="simExpire">Simulate Host Crash (2m)</button>
+            <button type="button" class="btn" id="simStop">Clean Stop &amp; Release</button>
+          </div>
+          <div class="sim-status">
+            <div class="sim-node">
+              <strong>Cloudflare R2 Lock</strong>
+              <span id="simLockState" style="color:var(--emerald);font-family:var(--mono);font-size:13px;">released (epoch #4)</span>
+            </div>
+            <div class="sim-node">
+              <strong>You (Windows PC)</strong>
+              <span id="simWinState" style="color:var(--muted);font-size:13px;">Idle &mdash; Ready to Host</span>
+            </div>
+            <div class="sim-node">
+              <strong>Friend (Linux PC)</strong>
+              <span id="simLinState" style="color:var(--muted);font-size:13px;">Idle &mdash; Ready to Host</span>
+            </div>
+          </div>
+          <div class="sim-log" id="simLog">Ready. Click any button above to see how WorldPass prevents split-brain corruption.</div>
+        </div>
+      </section>
+
+      <!-- Slide 5: 3 Moving Parts & Onboarding -->
+      <section class="slide" data-title="The 3 moving parts">
+        <div class="eyebrow">Slide 5 &middot; Plain-English Architecture</div>
+        <h2>Only 3 pieces you ever need to think about</h2>
+        <p class="lead">No database server, no monthly bill, no custom backend to maintain.</p>
+        <div class="grid-3">
+          <div class="card">
+            <span class="badge green">1. Desktop App</span>
+            <h3>WorldPass (Windows &amp; Linux)</h3>
+            <p>Built with <strong>Electron + React + TypeScript</strong>. Runs your existing <code>server.jar</code>, checks Java &amp; <code>eula.txt</code>, and gives you a live console + tray icon.</p>
+          </div>
+          <div class="card info">
+            <span class="badge blue">2. Cloud Locker</span>
+            <h3>Cloudflare R2 Bucket</h3>
+            <p>Stores your lock, world metadata, and the last <strong>10 unpinned snapshots</strong> (plus any pinned snapshots you protect forever). Supports multiple worlds in one bucket.</p>
+          </div>
+          <div class="card warn">
+            <span class="badge amber">3. Public Doorway</span>
+            <h3>Shared playit.gg Tunnel</h3>
+            <p>You install <code>playit.gg</code> once. One shared secret key inside the encrypted <code>.worldpass</code> invite keeps the exact same server address no matter who hosts.</p>
+          </div>
+        </div>
+        <div class="card" style="margin-top:16px;">
+          <h3>How your friend gets set up (takes ~2 minutes)</h3>
+          <p style="margin:0;">1. You export a password-protected <strong><code>.worldpass</code></strong> invite file or copy-paste code (AES-256-GCM encrypted). &nbsp;&rarr;&nbsp; 2. Friend imports it in Settings and points to their local <code>server.jar</code> folder. &nbsp;&rarr;&nbsp; 3. Done. Secrets are stored in Windows DPAPI / Linux keyring via Electron <code>safeStorage</code>.</p>
+        </div>
+      </section>
+
+      <!-- Slide 6: Safety Nets -->
+      <section class="slide" data-title="Safety nets built in">
+        <div class="eyebrow">Slide 6 &middot; Hardened Against Real-World Failure</div>
+        <h2>What we hardened before writing a line of code</h2>
+        <p class="lead">These are the exact failure modes we caught in the adversarial review so the world stays safe.</p>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Fencing <code>epoch</code> + R2 HTTP <code>Date</code></h3>
+            <p>If your Wi-Fi drops and your friend takes over, your old app is blocked from overwriting the newer world. Lease expiry uses R2's clock, never your PC's clock.</p>
+          </div>
+          <div class="card">
+            <h3>Safe Backup &amp; Upload Failure Recovery</h3>
+            <p>Waits for <code>"Saved the game"</code> before zipping, always re-enables <code>save-on</code> in a <code>finally</code> block, and if internet dies right after Stop, keeps the lock and shows <strong>Retry Upload</strong>.</p>
+          </div>
+          <div class="card">
+            <h3>Windows &amp; Linux Path Safety</h3>
+            <p>Uses POSIX archive paths, blocks zip-slip entries, detects filename case collisions before extracting, and stops Java cleanly with <code>stop\n</code> (never <code>SIGTERM</code> on Windows).</p>
+          </div>
+          <div class="card">
+            <h3>Conflict, Drift &amp; Close Protection</h3>
+            <p>Prompts <em>Use Cloud (backup local to <code>.bak</code>)</em> vs <em>Keep Local</em> on mismatch, warns if <code>server.jar</code>/mods differ, and stops you from accidentally closing the window while hosting.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Slide 7: 5-Sprint Roadmap -->
+      <section class="slide" data-title="5-Sprint development roadmap">
+        <div class="eyebrow">Slide 7 &middot; Where We Go From Here</div>
+        <h2>Your 5-sprint roadmap (19 tasks total)</h2>
+        <p class="lead">Right now we are at <strong>Planning &amp; Clarity</strong>. Zero code has been written yet. When you say go, we build one clean sprint at a time and test each one.</p>
+        <div class="sprint-list">
+          <div class="sprint-row">
+            <span class="sprint-tag">SPRINT 1</span>
+            <div><strong>Foundation, Contracts &amp; Crypto</strong><small>Repo setup, strict TypeScript/Zod schemas, AES-256-GCM <code>.worldpass</code> invite crypto, R2/S3 adapter.</small></div>
+            <span class="sprint-tasks">4 tasks</span>
+          </div>
+          <div class="sprint-row">
+            <span class="sprint-tag">SPRINT 2</span>
+            <div><strong>Distributed Locking &amp; Sync Engine</strong><small>Atomic lock with fencing <code>epoch</code>, R2 clock TTL, tar.gz snapshots, zip-slip/case-collision guards, pinned retention.</small></div>
+            <span class="sprint-tasks">2 tasks</span>
+          </div>
+          <div class="sprint-row">
+            <span class="sprint-tag">SPRINT 3</span>
+            <div><strong>Processes, Orchestrator &amp; Tray/IPC</strong><small>Java/Minecraft runner, <code>playit.gg</code> manager, <code>safeStorage</code> config store, HostController, Tray + close guard.</small></div>
+            <span class="sprint-tasks">5 tasks</span>
+          </div>
+          <div class="sprint-row">
+            <span class="sprint-tag">SPRINT 4</span>
+            <div><strong>React UI &amp; Safety Modals</strong><small>Everything you can click inside the mockup: Sidebar, Dashboard, Console, Snapshots, Settings, and modals.</small></div>
+            <span class="sprint-tasks">5 tasks</span>
+          </div>
+          <div class="sprint-row">
+            <span class="sprint-tag">SPRINT 5</span>
+            <div><strong>Packaging, Setup Guide &amp; Final QA</strong><small>Windows NSIS &amp; Linux AppImage/deb installers, step-by-step R2 + playit README, full verification pass.</small></div>
+            <span class="sprint-tasks">3 tasks</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Slide 8: What To Do Right Now -->
+      <section class="slide" data-title="What you should do now">
+        <div class="eyebrow">Slide 8 &middot; Next Step</div>
+        <h2>What you need to do right now</h2>
+        <p class="lead">You don't need to know Electron, S3, or distributed locks to move forward. Just do these 3 easy checks:</p>
+        <div class="grid-3">
+          <div class="card good">
+            <span class="badge green">Now</span>
+            <h3>1. Click the Mockup</h3>
+            <p>Open the finished app preview, switch between states (<em>Friend Hosting</em>, <em>Retry Upload</em>, <em>Conflict Modal</em>), and verify it feels right.</p>
+          </div>
+          <div class="card info">
+            <span class="badge blue">Before Sprint 1</span>
+            <h3>2. Confirm Scope</h3>
+            <p>Tell me anything you want renamed, added, or removed from the UI or the 5-sprint plan.</p>
+          </div>
+          <div class="card warn">
+            <span class="badge amber">When Ready</span>
+            <h3>3. Start Sprint 1</h3>
+            <p>Reply <strong>"Start Sprint 1"</strong> (or ask for a locked spec first). We will scaffold the repo and build piece by piece.</p>
+          </div>
+        </div>
+        <div style="margin-top:22px;display:flex;flex-wrap:wrap;gap:12px;">
+          <a class="pill-link primary" href="./worldpass-prototype.html">Launch Finished App Mockup &rarr;</a>
+          <button type="button" class="btn" id="restartDeck">Back to Slide 1</button>
+        </div>
+        <div class="glossary-list" style="margin-top:22px;padding-top:18px;border-top:1px solid var(--border);">
+          <div><div class="term">Cloudflare R2</div><p style="font-size:13px;margin:0;">Free-tier cloud file storage (like S3) that holds your world zips and lock file.</p></div>
+          <div><div class="term">Fencing Epoch</div><p style="font-size:13px;margin:0;">A version counter on the lock so an old offline host can never overwrite a new host.</p></div>
+          <div><div class="term">.worldpass Invite</div><p style="font-size:13px;margin:0;">One password-locked file containing everything your friend needs to connect.</p></div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="controls">
+      <button type="button" class="btn" id="prevBtn">&larr; Previous</button>
+      <div class="dots" id="dots" role="navigation" aria-label="Slide navigation"></div>
+      <div style="display:flex;align-items:center;gap:12px;">
+        <span class="slide-counter" id="counter">1 / 8</span>
+        <button type="button" class="btn primary" id="nextBtn">Next &rarr;</button>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    const slides = Array.from(document.querySelectorAll('.slide'));
+    const dotsEl = document.getElementById('dots');
+    const prevBtn = document.getElementById('prevBtn');
+    const nextBtn = document.getElementById('nextBtn');
+    const counterEl = document.getElementById('counter');
+    const stageEl = document.getElementById('stage');
+    let current = 0;
+
+    slides.forEach((slide, i) => {
+      const dot = document.createElement('button');
+      dot.type = 'button';
+      dot.className = 'dot';
+      dot.title = slide.dataset.title || `Slide ${i + 1}`;
+      dot.setAttribute('aria-label', `Go to slide ${i + 1}: ${slide.dataset.title || ''}`);
+      dot.addEventListener('click', () => goTo(i));
+      dotsEl.appendChild(dot);
+    });
+
+    const dots = Array.from(dotsEl.querySelectorAll('.dot'));
+
+    function goTo(index) {
+      current = Math.max(0, Math.min(slides.length - 1, index));
+      slides.forEach((s, i) => s.classList.toggle('active', i === current));
+      dots.forEach((d, i) => {
+        if (i === current) d.setAttribute('aria-current', 'step');
+        else d.removeAttribute('aria-current');
+      });
+      prevBtn.disabled = current === 0;
+      nextBtn.disabled = current === slides.length - 1;
+      counterEl.textContent = `${current + 1} / ${slides.length}`;
+      stageEl.scrollTop = 0;
+    }
+
+    prevBtn.addEventListener('click', () => goTo(current - 1));
+    nextBtn.addEventListener('click', () => goTo(current + 1));
+    document.getElementById('restartDeck').addEventListener('click', () => goTo(0));
+
+    window.addEventListener('keydown', (e) => {
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+      if (e.key === 'ArrowRight' || e.key === ' ') { e.preventDefault(); goTo(current + 1); }
+      if (e.key === 'ArrowLeft') { e.preventDefault(); goTo(current - 1); }
+    });
+
+    // Interactive Step-through on Slide 3
+    const stepsData = [
+      {
+        title: 'Step 1: Grab the Cloud Lock (Atomic)',
+        text: 'WorldPass asks Cloudflare R2 to create <code>worlds/&lt;id&gt;/lock.json</code> only if it does not already exist (<code>If-None-Match: "*"</code>). If your friend clicked Start at the exact same millisecond, R2 picks only one winner and tells the other person to wait.'
+      },
+      {
+        title: 'Step 2: Check for Conflicts & Pull Latest World',
+        text: 'The app checks your local <code>.worldpass-state.json</code> against R2. If your local folder is behind, it downloads the newest snapshot (after backing up local to <code>.bak</code> if needed). It also checks <code>server.jar</code> and mods hashes and warns if they differ.'
+      },
+      {
+        title: 'Step 3: Boot playit.gg Tunnel + Minecraft Server',
+        text: 'WorldPass launches your local <code>playit.gg</code> agent with the shared secret key (same server address every time!) and starts <code>java -jar server.jar nogui</code>. It parses live player counts and streams console logs into the app.'
+      },
+      {
+        title: 'Step 4: Auto-Backup Every 15 Minutes',
+        text: 'While you play, WorldPass sends <code>save-off</code> &rarr; <code>save-all flush</code>, waits for <code>"Saved the game"</code>, uploads a SHA-256 verified <code>.tar.gz</code> snapshot, and always restores <code>save-on</code> in a <code>finally</code> block. It keeps the last 10 unpinned snapshots.'
+      },
+      {
+        title: 'Step 5: Clean Stop, Upload & Release Lock',
+        text: 'WorldPass sends <code>stop\\n</code> (never <code>SIGTERM</code> on Windows), waits up to 45s, uploads the final snapshot, updates <code>manifest.json</code> (verified by your fencing <code>epoch</code>), and marks the lock <code>released</code>. If upload fails, it keeps the lock and shows <strong>Retry Upload</strong>.'
+      }
+    ];
+
+    const flowButtons = Array.from(document.querySelectorAll('.flow-step'));
+    const flowTitle = document.getElementById('flowTitle');
+    const flowText = document.getElementById('flowText');
+
+    flowButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.step);
+        flowButtons.forEach((b) => b.setAttribute('aria-selected', String(b === btn)));
+        flowTitle.textContent = stepsData[idx].title;
+        flowText.innerHTML = stepsData[idx].text;
+      });
+    });
+
+    // Interactive Lock Simulator on Slide 4
+    let lockOwner = null; // null | 'win' | 'lin'
+    let expired = false;
+    let epoch = 4;
+    const simLockState = document.getElementById('simLockState');
+    const simWinState = document.getElementById('simWinState');
+    const simLinState = document.getElementById('simLinState');
+    const simLog = document.getElementById('simLog');
+
+    function logSim(msg) {
+      const line = document.createElement('div');
+      line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+      simLog.prepend(line);
+    }
+
+    function renderSim() {
+      if (!lockOwner) {
+        simLockState.textContent = `released (epoch #${epoch})`;
+        simLockState.style.color = 'var(--emerald)';
+        simWinState.textContent = 'Idle — Ready to Host';
+        simLinState.textContent = 'Idle — Ready to Host';
+      } else if (expired) {
+        const name = lockOwner === 'win' ? 'Windows' : 'Linux';
+        simLockState.textContent = `EXPIRED lease (${name}, epoch #${epoch})`;
+        simLockState.style.color = 'var(--amber)';
+        simWinState.textContent = lockOwner === 'win' ? 'Offline / Wi-Fi lost (fenced!)' : 'Force Takeover available!';
+        simLinState.textContent = lockOwner === 'lin' ? 'Offline / Wi-Fi lost (fenced!)' : 'Force Takeover available!';
+      } else {
+        const name = lockOwner === 'win' ? 'You (Windows)' : 'Friend (Linux)';
+        simLockState.textContent = `active (${name}, epoch #${epoch})`;
+        simLockState.style.color = 'var(--sky)';
+        simWinState.textContent = lockOwner === 'win' ? 'HOSTING (heartbeat 30s OK)' : 'Waiting — sees live status & IP';
+        simLinState.textContent = lockOwner === 'lin' ? 'HOSTING (heartbeat 30s OK)' : 'Waiting — sees live status & IP';
+      }
+    }
+
+    document.getElementById('simWinStart').addEventListener('click', () => {
+      if (!lockOwner || expired) {
+        const takeover = expired && lockOwner === 'lin';
+        lockOwner = 'win'; expired = false; epoch++;
+        logSim(takeover
+          ? `You executed Force Takeover! New epoch #${epoch}. Friend's old host is fenced out.`
+          : `You acquired lock via If-None-Match: "*" (epoch #${epoch}). Server starting!`);
+      } else if (lockOwner === 'lin') {
+        logSim('412 Precondition Failed! Friend (Linux) already holds the lock. No overlap possible.');
+      } else {
+        logSim('You are already hosting.');
+      }
+      renderSim();
+    });
+
+    document.getElementById('simLinStart').addEventListener('click', () => {
+      if (!lockOwner || expired) {
+        const takeover = expired && lockOwner === 'win';
+        lockOwner = 'lin'; expired = false; epoch++;
+        logSim(takeover
+          ? `Friend executed Force Takeover! New epoch #${epoch}. Your old host is fenced out.`
+          : `Friend acquired lock via If-None-Match: "*" (epoch #${epoch}). Server starting!`);
+      } else if (lockOwner === 'win') {
+        logSim('412 Precondition Failed! You (Windows) already hold the lock. Friend sees live status instead.');
+      } else {
+        logSim('Friend is already hosting.');
+      }
+      renderSim();
+    });
+
+    document.getElementById('simRace').addEventListener('click', () => {
+      if (lockOwner && !expired) {
+        logSim('Stop the current host first to test a fresh click race.');
+        return;
+      }
+      const winner = Math.random() < 0.5 ? 'win' : 'lin';
+      lockOwner = winner; expired = false; epoch++;
+      logSim(winner === 'win'
+        ? `Race! Both clicked simultaneously -> R2 accepted Windows (200 OK, epoch #${epoch}) and rejected Linux (412).`
+        : `Race! Both clicked simultaneously -> R2 accepted Linux (200 OK, epoch #${epoch}) and rejected Windows (412).`);
+      renderSim();
+    });
+
+    document.getElementById('simExpire').addEventListener('click', () => {
+      if (!lockOwner) { logSim('No active host to expire.'); return; }
+      expired = true;
+      logSim('R2 HTTP Date passed leaseExpiresAt (+120s). Other friend can now safely Force Takeover.');
+      renderSim();
+    });
+
+    document.getElementById('simStop').addEventListener('click', () => {
+      if (!lockOwner) { logSim('Lock is already released.'); return; }
+      logSim(`Clean stop! Final snapshot uploaded (epoch #${epoch}). Tombstone status="released" written.`);
+      lockOwner = null; expired = false;
+      renderSim();
+    });
+
+    goTo(0);
+    renderSim();
+  </script>
+</body>
+</html>
