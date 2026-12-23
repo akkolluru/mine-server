@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -53,6 +53,26 @@ describe('drift fingerprint', () => {
       removedMods: [],
       changedMods: [],
     });
+  });
+
+  it('hashes symlinked .jar files and uppercase .JAR files inside mods/', async () => {
+    const serverDir = await makeTempDir();
+    const externalDir = await makeTempDir();
+    const modsDir = path.join(serverDir, 'mods');
+    await mkdir(modsDir, { recursive: true });
+
+    await writeFile(path.join(serverDir, 'server.jar'), 'jar-v1');
+    await writeFile(path.join(modsDir, 'UPPER.JAR'), 'upper-mod');
+
+    const externalModPath = path.join(externalDir, 'linked-target.jar');
+    await writeFile(externalModPath, 'symlinked-mod-content');
+    await symlink(externalModPath, path.join(modsDir, 'linked.jar'));
+
+    const fp = await computeDriftFingerprint(serverDir);
+    expect(fp.mods).toEqual([
+      { filename: 'UPPER.JAR', sha256: await sha256File(path.join(modsDir, 'UPPER.JAR')) },
+      { filename: 'linked.jar', sha256: await sha256File(externalModPath) },
+    ]);
   });
 
   it('handles missing mods directory cleanly', async () => {
