@@ -1,0 +1,408 @@
+/**
+ * Cloudflare R2 / S3 StorageAdapter implementation backed by @aws-sdk/client-s3.
+ */
+
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  HeadBucketCommand,
+  HeadObjectCommand,
+  ListObjectsV2Command,
+  PutObjectCommand,
+  S3Client,
+  type _Object,
+} from '@aws-sdk/client-s3';
+import { DEFAULT_STORAGE_TIMEOUT_MS } from '../../shared/constants';
+import { WorldPassError } from '../../shared/errors';
+import {
+  normalizeEtag,
+  type DeleteObjectResult,
+  type GetObjectResult,
+  type HeadObjectResult,
+  type ListedObject,
+  type ListObjectsResult,
+  type PutObjectOptions,
+  type PutObjectResult,
+  type RequestOptions,
+  type StorageAdapter,
+} from './adapter';
+
+export interface S3ClientLike {
+  send(command: unknown, options?: { abortSignal?: AbortSignal }): Promise<unknown>;
+}
+
+export interface R2StorageAdapterConfig {
+  readonly accountId: string;
+  readonly bucket: string;
+  readonly accessKeyId: string;
+  readonly secretAccessKey: string;
+  readonly defaultTimeoutMs?: number;
+  readonly client?: S3Client | S3ClientLike;
+}
+
+interface HttpResponseLike {
+  readonly headers?: Record<string, string | string[] | undefined>;
+}
+
+interface S3OutputMetadataLike {
+  readonly $metadata?: {
+    readonly httpStatusCode?: number;
+    readonly httpHeaders?: Record<string, string | string[] | undefined>;
+  };
+  readonly $response?: HttpResponseLike;
+}
+
+interface S3GetObjectOutput extends S3OutputMetadataLike {
+  readonly Body?: { transformToByteArray(): Promise<Uint8Array> };
+  readonly ETag?: string;
+  readonly ContentType?: string;
+}
+
+interface S3HeadObjectOutput extends S3OutputMetadataLike {
+  readonly ETag?: string;
+  readonly ContentLength?: number;
+  readonly ContentType?: string;
+}
+
+interface S3PutObjectOutput extends S3OutputMetadataLike {
+  readonly ETag?: string;
+}
+
+interface S3ListObjectsV2Output extends S3OutputMetadataLike {
+  readonly Contents?: _Object[];
+  readonly IsTruncated?: boolean;
+  readonly NextContinuationToken?: string;
+}
+
+const capturedHttpDates = new WeakMap<object, string>();
+
+function findHeaderCaseInsensitive(
+  headers: Record<string, string | string[] | undefined> | undefined,
+  headerName: string,
+): string | undefined {
+  if (headers === undefined) return undefined;
+  const target = headerName.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== target || value === undefined) continue;
+    return Array.isArray(value) ? value[0] : value;
+  }
+  return undefined;
+}
+
+export function attachDateCaptureMiddleware(client: S3Client): void {
+  client.middlewareStack.add(
+    (next) => async (args) => {
+      const result = await next(args);
+      const response = (result as { response?: HttpResponseLike }).response;
+      const output = (result as { output?: unknown }).output;
+      const dateHeader = findHeaderCaseInsensitive(response?.headers, 'date');
+      if (dateHeader !== undefined && typeof output === 'object' && output !== null) {
+        capturedHttpDates.set(output, dateHeader);
+      }
+      return result;
+    },
+    {
+      name: 'worldpassCaptureHttpDate',
+      step: 'deserialize',
+      priority: 'high',
+    },
+  );
+}
+
+function createDefaultR2Client(config: R2StorageAdapterConfig): S3Client {
+  const client = new S3Client({
+    region: 'auto',
+    endpoint: `https://${config.accountId}.r2.cloudflarestorage.com`,
+    forcePathStyle: false,
+    credentials: {
+      accessKeyId: config.accessKeyId,
+      secretAccessKey: config.secretAccessKey,
+    },
+  });
+  attachDateCaptureMiddleware(client);
+  return client;
+}
+
+function extractServerDate(output: unknown): Date {
+  let rawDate: string | undefined;
+
+  if (typeof output === 'object' && output !== null) {
+    rawDate = capturedHttpDates.get(output);
+
+    const typed = output as S3OutputMetadataLike;
+    if (rawDate === undefined) {
+      rawDate = findHeaderCaseInsensitive(typed.$response?.headers, 'date');
+    }
+    if (rawDate === undefined) {
+      rawDate = findHeaderCaseInsensitive(typed.$metadata?.httpHeaders, 'date');
+    }
+  }
+
+  if (rawDate === undefined || rawDate.trim().length === 0) {
+    throw new WorldPassError('STORAGE_ERROR', 'Missing HTTP Date header in R2 response');
+  }
+
+  const parsed = new Date(rawDate);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new WorldPassError(
+      'STORAGE_ERROR',
+      `Invalid HTTP Date header in R2 response: ${rawDate}`,
+    );
+  }
+
+  return parsed;
+}
+
+function formatConditionalEtag(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed === '*') return '*';
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed;
+  }
+  return `"${trimmed}"`;
+}
+
+function mapStorageError(error: unknown): WorldPassError {
+  if (error instanceof WorldPassError) return error;
+
+  const record =
+    typeof error === 'object' && error !== null
+      ? (error as {
+          name?: unknown;
+          Code?: unknown;
+          code?: unknown;
+          message?: unknown;
+          $metadata?: { httpStatusCode?: unknown };
+        })
+      : undefined;
+
+  const statusCode =
+    typeof record?.$metadata?.httpStatusCode === 'number'
+      ? record.$metadata.httpStatusCode
+      : undefined;
+  const name = typeof record?.name === 'string' ? record.name : undefined;
+  const code =
+    typeof record?.Code === 'string'
+      ? record.Code
+      : typeof record?.code === 'string'
+        ? record.code
+        : undefined;
+  const message =
+    typeof record?.message === 'string'
+      ? record.message
+      : error instanceof Error
+        ? error.message
+        : 'R2 storage request failed';
+
+  if (
+    statusCode === 404 ||
+    name === 'NoSuchKey' ||
+    name === 'NotFound' ||
+    code === 'NoSuchKey' ||
+    code === 'NotFound'
+  ) {
+    return new WorldPassError('STORAGE_NOT_FOUND', message, { cause: error });
+  }
+
+  if (statusCode === 412 || name === 'PreconditionFailed' || code === 'PreconditionFailed') {
+    return new WorldPassError('STORAGE_PRECONDITION_FAILED', message, { cause: error });
+  }
+
+  return new WorldPassError('STORAGE_ERROR', message, { cause: error });
+}
+
+export class R2StorageAdapter implements StorageAdapter {
+  private readonly bucket: string;
+  private readonly client: S3Client | S3ClientLike;
+  private readonly defaultTimeoutMs: number;
+
+  constructor(config: R2StorageAdapterConfig) {
+    this.bucket = config.bucket;
+    this.defaultTimeoutMs = config.defaultTimeoutMs ?? DEFAULT_STORAGE_TIMEOUT_MS;
+    this.client = config.client ?? createDefaultR2Client(config);
+  }
+
+  private async runWithTimeout<T>(
+    operation: (signal: AbortSignal) => Promise<T>,
+    options?: RequestOptions,
+  ): Promise<T> {
+    const timeoutMs = options?.timeoutMs ?? this.defaultTimeoutMs;
+    const controller = new AbortController();
+    let timedOut = false;
+
+    const callerSignal = options?.signal;
+    const onCallerAbort = (): void => {
+      controller.abort(callerSignal?.reason);
+    };
+
+    if (callerSignal !== undefined) {
+      if (callerSignal.aborted) {
+        controller.abort(callerSignal.reason);
+      } else {
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+    }
+
+    let onInternalAbort: (() => void) | undefined;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      onInternalAbort = (): void => {
+        reject(controller.signal.reason ?? new Error('Storage request aborted'));
+      };
+      if (controller.signal.aborted) {
+        onInternalAbort();
+      } else {
+        controller.signal.addEventListener('abort', onInternalAbort, { once: true });
+      }
+    });
+
+    const timer = setTimeout(() => {
+      if (controller.signal.aborted) return;
+      timedOut = true;
+      controller.abort(new Error(`Storage request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    const operationPromise = operation(controller.signal);
+    operationPromise.catch(() => {});
+    abortPromise.catch(() => {});
+
+    try {
+      return await Promise.race([operationPromise, abortPromise]);
+    } catch (error) {
+      if (timedOut) {
+        throw new WorldPassError(
+          'STORAGE_TIMEOUT',
+          `Storage request timed out after ${timeoutMs}ms`,
+          { cause: error },
+        );
+      }
+      throw mapStorageError(error);
+    } finally {
+      clearTimeout(timer);
+      if (onInternalAbort !== undefined) {
+        controller.signal.removeEventListener('abort', onInternalAbort);
+      }
+      if (callerSignal !== undefined) {
+        callerSignal.removeEventListener('abort', onCallerAbort);
+      }
+    }
+  }
+
+  private async sendWithTimeout<T>(command: unknown, options?: RequestOptions): Promise<T> {
+    return this.runWithTimeout(
+      async (abortSignal) => (await this.client.send(command as never, { abortSignal })) as T,
+      options,
+    );
+  }
+
+  async getObject(key: string, options?: RequestOptions): Promise<GetObjectResult> {
+    const command = new GetObjectCommand({ Bucket: this.bucket, Key: key });
+    return this.runWithTimeout(async (abortSignal) => {
+      const output = (await this.client.send(command as never, {
+        abortSignal,
+      })) as S3GetObjectOutput;
+      const serverDate = extractServerDate(output);
+
+      if (output.Body === undefined) {
+        throw new WorldPassError('STORAGE_ERROR', `Empty response body for key: ${key}`);
+      }
+
+      const body = await output.Body.transformToByteArray();
+      const result: GetObjectResult = {
+        body,
+        etag: normalizeEtag(output.ETag ?? ''),
+        serverDate,
+        ...(output.ContentType !== undefined ? { contentType: output.ContentType } : {}),
+      };
+      return result;
+    }, options);
+  }
+
+  async headObject(key: string, options?: RequestOptions): Promise<HeadObjectResult> {
+    const command = new HeadObjectCommand({ Bucket: this.bucket, Key: key });
+    const output = await this.sendWithTimeout<S3HeadObjectOutput>(command, options);
+    const serverDate = extractServerDate(output);
+
+    const result: HeadObjectResult = {
+      etag: normalizeEtag(output.ETag ?? ''),
+      contentLength: output.ContentLength ?? 0,
+      serverDate,
+      ...(output.ContentType !== undefined ? { contentType: output.ContentType } : {}),
+    };
+    return result;
+  }
+
+  async putObject(
+    key: string,
+    body: Uint8Array,
+    options?: PutObjectOptions,
+  ): Promise<PutObjectResult> {
+    const command = new PutObjectCommand({
+      Bucket: this.bucket,
+      Key: key,
+      Body: body,
+      ...(options?.contentType !== undefined ? { ContentType: options.contentType } : {}),
+      ...(options?.ifMatch !== undefined
+        ? { IfMatch: formatConditionalEtag(options.ifMatch) }
+        : {}),
+      ...(options?.ifNoneMatch !== undefined
+        ? { IfNoneMatch: formatConditionalEtag(options.ifNoneMatch) }
+        : {}),
+    });
+
+    const output = await this.sendWithTimeout<S3PutObjectOutput>(command, options);
+    const serverDate = extractServerDate(output);
+
+    return {
+      etag: normalizeEtag(output.ETag ?? ''),
+      serverDate,
+    };
+  }
+
+  async deleteObject(key: string, options?: RequestOptions): Promise<DeleteObjectResult> {
+    const command = new DeleteObjectCommand({ Bucket: this.bucket, Key: key });
+    const output = await this.sendWithTimeout<S3OutputMetadataLike>(command, options);
+    const serverDate = extractServerDate(output);
+    return { serverDate };
+  }
+
+  async listObjects(prefix: string, options?: RequestOptions): Promise<ListObjectsResult> {
+    const keys: ListedObject[] = [];
+    let continuationToken: string | undefined;
+    let serverDate: Date | undefined;
+
+    do {
+      const command = new ListObjectsV2Command({
+        Bucket: this.bucket,
+        Prefix: prefix,
+        ...(continuationToken !== undefined ? { ContinuationToken: continuationToken } : {}),
+      });
+
+      const output = await this.sendWithTimeout<S3ListObjectsV2Output>(command, options);
+      serverDate = extractServerDate(output);
+
+      for (const item of output.Contents ?? []) {
+        if (item.Key === undefined) continue;
+        keys.push({
+          key: item.Key,
+          sizeBytes: item.Size ?? 0,
+          etag: normalizeEtag(item.ETag ?? ''),
+          ...(item.LastModified !== undefined ? { lastModified: item.LastModified } : {}),
+        });
+      }
+
+      continuationToken = output.IsTruncated === true ? output.NextContinuationToken : undefined;
+    } while (continuationToken !== undefined);
+
+    if (serverDate === undefined) {
+      throw new WorldPassError('STORAGE_ERROR', 'Missing HTTP Date header in R2 list response');
+    }
+
+    return { keys, serverDate };
+  }
+
+  async getServerTime(options?: RequestOptions): Promise<Date> {
+    const command = new HeadBucketCommand({ Bucket: this.bucket });
+    const output = await this.sendWithTimeout<S3OutputMetadataLike>(command, options);
+    return extractServerDate(output);
+  }
+}
