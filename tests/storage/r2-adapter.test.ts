@@ -28,6 +28,7 @@ vi.mock('@aws-sdk/client-s3', async (importOriginal) => {
 });
 
 import { R2StorageAdapter, type S3ClientLike } from '../../src/main/storage';
+import { attachDateCaptureMiddleware } from '../../src/main/storage/r2-adapter';
 
 const SERVER_DATE_RFC = 'Wed, 23 Dec 2026 04:00:00 GMT';
 const SERVER_DATE = new Date(SERVER_DATE_RFC);
@@ -341,5 +342,121 @@ describe('R2StorageAdapter', () => {
       (err: unknown) =>
         err instanceof WorldPassError && err.code === 'STORAGE_ERROR' && err.cause === raw,
     );
+  });
+
+  it('captures HTTP Date header via attachDateCaptureMiddleware on a real S3Client', async () => {
+    const actualSdk =
+      await vi.importActual<typeof import('@aws-sdk/client-s3')>('@aws-sdk/client-s3');
+    const realClient = new actualSdk.S3Client({
+      region: 'auto',
+      endpoint: 'https://acc123.r2.cloudflarestorage.com',
+      forcePathStyle: false,
+      credentials: {
+        accessKeyId: 'AKIAEXAMPLE',
+        secretAccessKey: 'SECRETEXAMPLE',
+      },
+      requestHandler: {
+        handle: async () => ({
+          response: {
+            statusCode: 200,
+            headers: {
+              date: SERVER_DATE_RFC,
+              'content-length': '0',
+            },
+            body: undefined,
+          },
+        }),
+      },
+    });
+    attachDateCaptureMiddleware(realClient);
+
+    const adapter = new R2StorageAdapter({
+      accountId: 'acc123',
+      bucket: 'my-bucket',
+      accessKeyId: 'id',
+      secretAccessKey: 'secret',
+      client: realClient,
+    });
+
+    const serverDate = await adapter.getServerTime();
+    expect(serverDate.getTime()).toBe(SERVER_DATE.getTime());
+  });
+
+  it('bounds stalled getObject body stream with timeout and maps stream errors', async () => {
+    const stallingClient = createMockClient(async () => ({
+      Body: {
+        transformToByteArray: () => new Promise<Uint8Array>(() => {}),
+      },
+      ETag: '"etag-1"',
+      $metadata: { httpHeaders: { date: SERVER_DATE_RFC } },
+    }));
+
+    const stallingAdapter = new R2StorageAdapter({
+      accountId: 'acc123',
+      bucket: 'my-bucket',
+      accessKeyId: 'id',
+      secretAccessKey: 'secret',
+      defaultTimeoutMs: 25,
+      client: stallingClient,
+    });
+
+    await expect(stallingAdapter.getObject('worlds/alpha/slow.bin')).rejects.toSatisfy(
+      (err: unknown) => err instanceof WorldPassError && err.code === 'STORAGE_TIMEOUT',
+    );
+
+    const streamFailure = new Error('stream reset');
+    const failingClient = createMockClient(async () => ({
+      Body: {
+        transformToByteArray: async () => {
+          throw streamFailure;
+        },
+      },
+      ETag: '"etag-2"',
+      $metadata: { httpHeaders: { date: SERVER_DATE_RFC } },
+    }));
+
+    const failingAdapter = new R2StorageAdapter({
+      accountId: 'acc123',
+      bucket: 'my-bucket',
+      accessKeyId: 'id',
+      secretAccessKey: 'secret',
+      client: failingClient,
+    });
+
+    await expect(failingAdapter.getObject('worlds/alpha/bad.bin')).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof WorldPassError &&
+        err.code === 'STORAGE_ERROR' &&
+        err.cause === streamFailure,
+    );
+  });
+
+  it('does not misattribute slow caller abort as STORAGE_TIMEOUT', async () => {
+    const caller = new AbortController();
+    const client = createMockClient(
+      async () =>
+        new Promise((_resolve, reject) => {
+          setTimeout(() => reject(new Error('slow teardown after abort')), 60);
+        }),
+    );
+
+    const adapter = new R2StorageAdapter({
+      accountId: 'acc123',
+      bucket: 'my-bucket',
+      accessKeyId: 'id',
+      secretAccessKey: 'secret',
+      defaultTimeoutMs: 25,
+      client,
+    });
+
+    const promise = adapter.getServerTime({ signal: caller.signal });
+    caller.abort(new Error('caller cancelled'));
+
+    await expect(promise).rejects.toSatisfy(
+      (err: unknown) => err instanceof WorldPassError && err.code === 'STORAGE_ERROR',
+    );
+
+    // Wait past defaultTimeoutMs to ensure the guarded timer never triggers STORAGE_TIMEOUT.
+    await new Promise((resolve) => setTimeout(resolve, 40));
   });
 });

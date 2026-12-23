@@ -89,7 +89,7 @@ function findHeaderCaseInsensitive(
   return undefined;
 }
 
-function attachDateCaptureMiddleware(client: S3Client): void {
+export function attachDateCaptureMiddleware(client: S3Client): void {
   client.middlewareStack.add(
     (next) => async (args) => {
       const result = await next(args);
@@ -104,7 +104,7 @@ function attachDateCaptureMiddleware(client: S3Client): void {
     {
       name: 'worldpassCaptureHttpDate',
       step: 'deserialize',
-      priority: 'low',
+      priority: 'high',
     },
   );
 }
@@ -222,7 +222,10 @@ export class R2StorageAdapter implements StorageAdapter {
     this.client = config.client ?? createDefaultR2Client(config);
   }
 
-  private async sendWithTimeout<T>(command: unknown, options?: RequestOptions): Promise<T> {
+  private async runWithTimeout<T>(
+    operation: (signal: AbortSignal) => Promise<T>,
+    options?: RequestOptions,
+  ): Promise<T> {
     const timeoutMs = options?.timeoutMs ?? this.defaultTimeoutMs;
     const controller = new AbortController();
     let timedOut = false;
@@ -240,16 +243,30 @@ export class R2StorageAdapter implements StorageAdapter {
       }
     }
 
+    let onInternalAbort: (() => void) | undefined;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      onInternalAbort = (): void => {
+        reject(controller.signal.reason ?? new Error('Storage request aborted'));
+      };
+      if (controller.signal.aborted) {
+        onInternalAbort();
+      } else {
+        controller.signal.addEventListener('abort', onInternalAbort, { once: true });
+      }
+    });
+
     const timer = setTimeout(() => {
+      if (controller.signal.aborted) return;
       timedOut = true;
       controller.abort(new Error(`Storage request timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
+    const operationPromise = operation(controller.signal);
+    operationPromise.catch(() => {});
+    abortPromise.catch(() => {});
+
     try {
-      const output = await this.client.send(command as never, {
-        abortSignal: controller.signal,
-      });
-      return output as T;
+      return await Promise.race([operationPromise, abortPromise]);
     } catch (error) {
       if (timedOut) {
         throw new WorldPassError(
@@ -261,29 +278,43 @@ export class R2StorageAdapter implements StorageAdapter {
       throw mapStorageError(error);
     } finally {
       clearTimeout(timer);
+      if (onInternalAbort !== undefined) {
+        controller.signal.removeEventListener('abort', onInternalAbort);
+      }
       if (callerSignal !== undefined) {
         callerSignal.removeEventListener('abort', onCallerAbort);
       }
     }
   }
 
+  private async sendWithTimeout<T>(command: unknown, options?: RequestOptions): Promise<T> {
+    return this.runWithTimeout(
+      async (abortSignal) => (await this.client.send(command as never, { abortSignal })) as T,
+      options,
+    );
+  }
+
   async getObject(key: string, options?: RequestOptions): Promise<GetObjectResult> {
     const command = new GetObjectCommand({ Bucket: this.bucket, Key: key });
-    const output = await this.sendWithTimeout<S3GetObjectOutput>(command, options);
-    const serverDate = extractServerDate(output);
+    return this.runWithTimeout(async (abortSignal) => {
+      const output = (await this.client.send(command as never, {
+        abortSignal,
+      })) as S3GetObjectOutput;
+      const serverDate = extractServerDate(output);
 
-    if (output.Body === undefined) {
-      throw new WorldPassError('STORAGE_ERROR', `Empty response body for key: ${key}`);
-    }
+      if (output.Body === undefined) {
+        throw new WorldPassError('STORAGE_ERROR', `Empty response body for key: ${key}`);
+      }
 
-    const body = await output.Body.transformToByteArray();
-    const result: GetObjectResult = {
-      body,
-      etag: normalizeEtag(output.ETag ?? ''),
-      serverDate,
-      ...(output.ContentType !== undefined ? { contentType: output.ContentType } : {}),
-    };
-    return result;
+      const body = await output.Body.transformToByteArray();
+      const result: GetObjectResult = {
+        body,
+        etag: normalizeEtag(output.ETag ?? ''),
+        serverDate,
+        ...(output.ContentType !== undefined ? { contentType: output.ContentType } : {}),
+      };
+      return result;
+    }, options);
   }
 
   async headObject(key: string, options?: RequestOptions): Promise<HeadObjectResult> {
