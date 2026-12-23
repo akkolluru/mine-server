@@ -7,7 +7,12 @@ import {
 import { isWorldPassError, ValidationError, WorldPassError } from '../../src/shared/errors';
 import { getLockKey } from '../../src/shared/keys';
 import { LockFileSchema } from '../../src/shared/schemas';
-import { LockHeldByOtherError, LockManager, type LockLease } from '../../src/main/lock';
+import {
+  inspectRemoteLock,
+  LockHeldByOtherError,
+  LockManager,
+  type LockLease,
+} from '../../src/main/lock';
 import { InMemoryStorageAdapter } from '../../src/main/storage/memory-adapter';
 import type { PutObjectOptions, StorageAdapter } from '../../src/main/storage/adapter';
 
@@ -508,47 +513,68 @@ describe('LockManager', () => {
   });
 
   describe('release', () => {
-    it('deletes lock.json when ownerId and epoch match, and allows a clean re-acquire', async () => {
+    it('conditionally writes state: released preserving monotonic epoch (1 -> 2 on next acquire)', async () => {
       const clock = createClock('2026-06-01T12:00:00.000Z');
       const storage = new InMemoryStorageAdapter({ now: clock.now });
       const hostA = createManager(storage, 'host-a', 'Alice');
+      const deleteSpy = vi.spyOn(storage, 'deleteObject');
 
       const lease1 = await hostA.acquire();
+      expect(lease1.epoch).toBe(1);
+
+      const putSpy = vi.spyOn(storage, 'putObject');
       await hostA.release(lease1);
 
-      await expect(storage.getObject(LOCK_KEY)).rejects.toMatchObject({
-        code: 'STORAGE_NOT_FOUND',
-      });
+      expect(deleteSpy).not.toHaveBeenCalled();
+      expect(putSpy).toHaveBeenCalledTimes(1);
+      expect((putSpy.mock.calls[0]?.[2] as PutObjectOptions).ifMatch).toBe(lease1.etag);
+
+      const remoteAfterRelease = await readRemoteLock(storage);
+      expect(remoteAfterRelease.lock.state).toBe('released');
+      expect(remoteAfterRelease.lock.epoch).toBe(1);
+      expect(remoteAfterRelease.lock.leaseExpiresAt).toBe(new Date(0).toISOString());
+
       await expect(hostA.heartbeat(lease1)).rejects.toMatchObject({ code: 'LOCK_LOST' });
 
-      // Releasing an already-deleted lock returns cleanly.
+      // Releasing an already-released lock returns cleanly without another write.
       await expect(hostA.release(lease1)).resolves.toBeUndefined();
+      expect(putSpy).toHaveBeenCalledTimes(1);
 
-      // A fresh acquire after release works cleanly even though epoch starts at 1 again.
+      // A fresh acquire after clean release increments epoch monotonically (1 -> 2).
       const lease2 = await hostA.acquire();
-      expect(lease2.epoch).toBe(LOCK_INITIAL_EPOCH);
+      expect(lease2.epoch).toBe(2);
+      expect(lease2.state).toBe('hosting');
       await expect(hostA.verifyFencing(lease2)).resolves.toBeUndefined();
       // The old released lease remains fenced.
       await expect(hostA.verifyFencing(lease1)).rejects.toMatchObject({ code: 'LOCK_LOST' });
     });
 
-    it('never deletes a newer host lock on release', async () => {
+    it('never deletes or overwrites a newer host lock on slow racing release', async () => {
       const clock = createClock('2026-06-01T12:00:00.000Z');
       const storage = new InMemoryStorageAdapter({ now: clock.now });
       const hostA = createManager(storage, 'host-a', 'Alice');
       const hostB = createManager(storage, 'host-b', 'Bob');
 
       const leaseA = await hostA.acquire();
-      const leaseB = await hostB.acquire({ force: true });
+
+      // Simulate hostB taking over between hostA's getObject and conditional putObject inside release().
+      const originalPut = storage.putObject.bind(storage);
+      let leaseB: LockLease | null = null;
+      vi.spyOn(storage, 'putObject').mockImplementationOnce(async (key, body, options) => {
+        leaseB = await hostB.acquire({ force: true });
+        return originalPut(key, body, options);
+      });
 
       const deleteSpy = vi.spyOn(storage, 'deleteObject');
-      await hostA.release(leaseA);
+      await expect(hostA.release(leaseA)).resolves.toBeUndefined();
 
       expect(deleteSpy).not.toHaveBeenCalled();
+      expect(leaseB).not.toBeNull();
 
       const remote = await readRemoteLock(storage);
       expect(remote.lock.ownerId).toBe('host-b');
-      expect(remote.lock.epoch).toBe(leaseB.epoch);
+      expect(remote.lock.epoch).toBe(leaseB!.epoch);
+      expect(remote.lock.state).toBe('hosting');
       await expect(hostA.heartbeat(leaseA)).rejects.toMatchObject({ code: 'LOCK_LOST' });
     });
   });
@@ -659,7 +685,7 @@ describe('LockManager', () => {
       hostA.stopHeartbeat();
     });
 
-    it('waits for an in-flight heartbeat tick before release deletes the lock and never fires onLockLost', async () => {
+    it('waits for an in-flight heartbeat tick before release writes released state and never fires onLockLost', async () => {
       vi.useFakeTimers();
       const clock = createClock('2026-06-01T12:00:00.000Z');
       const storage = new InMemoryStorageAdapter({ now: clock.now });
@@ -682,12 +708,13 @@ describe('LockManager', () => {
       });
 
       const originalPut = storage.putObject.bind(storage);
-      vi.spyOn(storage, 'putObject').mockImplementationOnce(async (key, body, options) => {
-        notifyHeartbeatPutStarted();
-        await heartbeatPutGate;
-        return originalPut(key, body, options);
-      });
-      const deleteSpy = vi.spyOn(storage, 'deleteObject');
+      const putSpy = vi
+        .spyOn(storage, 'putObject')
+        .mockImplementationOnce(async (key, body, options) => {
+          notifyHeartbeatPutStarted();
+          await heartbeatPutGate;
+          return originalPut(key, body, options);
+        });
 
       // Trigger the heartbeat tick and wait until putObject is in-flight.
       clock.advanceSeconds(10);
@@ -697,21 +724,93 @@ describe('LockManager', () => {
       // Call release while the heartbeat putObject is still in-flight.
       const releasePromise = hostA.release(lease);
 
-      // Flush microtasks: deleteObject must NOT run while heartbeat putObject is still pending.
+      // Flush microtasks: release's putObject must NOT run while heartbeat putObject is still pending.
       await Promise.resolve();
       await Promise.resolve();
-      expect(deleteSpy).not.toHaveBeenCalled();
+      expect(putSpy).toHaveBeenCalledTimes(1);
 
       // Complete the in-flight heartbeat putObject and await release.
       resolveHeartbeatPut();
       await releasePromise;
 
-      expect(deleteSpy).toHaveBeenCalledTimes(1);
+      expect(putSpy).toHaveBeenCalledTimes(2);
       expect(onLost).not.toHaveBeenCalled();
       expect(hostA.getActiveLease()).toBeNull();
-      await expect(storage.getObject(LOCK_KEY)).rejects.toMatchObject({
-        code: 'STORAGE_NOT_FOUND',
+      const remote = await readRemoteLock(storage);
+      expect(remote.lock.state).toBe('released');
+      expect(remote.lock.epoch).toBe(1);
+    });
+
+    it('fences lease via local watchdog when transient storage errors persist past leaseTtlSeconds', async () => {
+      vi.useFakeTimers();
+      const clock = createClock('2026-06-01T12:00:00.000Z');
+      const storage = new InMemoryStorageAdapter({ now: clock.now });
+      const hostA = createManager(storage, 'host-a', 'Alice', {
+        leaseTtlSeconds: 10,
+        heartbeatIntervalMs: 3000,
       });
+      const onLost = vi.fn();
+      hostA.onLockLost(onLost);
+
+      const lease = await hostA.acquire();
+      hostA.startHeartbeat(lease);
+
+      // Simulate prolonged network outage.
+      vi.spyOn(storage, 'getObject').mockRejectedValue(
+        new WorldPassError('STORAGE_TIMEOUT', 'Network unreachable'),
+      );
+
+      // Ticks at 3s, 6s, 9s should NOT fence yet (< 10s TTL).
+      await vi.advanceTimersByTimeAsync(9000);
+      expect(onLost).not.toHaveBeenCalled();
+      expect(hostA.getActiveLease()).not.toBeNull();
+
+      // Tick at 12s exceeds 10s TTL -> local watchdog must fence and notify onLockLost.
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(onLost).toHaveBeenCalledTimes(1);
+      expect(onLost.mock.calls[0]?.[0].code).toBe('LOCK_LOST');
+      expect(hostA.getActiveLease()).toBeNull();
+    });
+  });
+
+  describe('verifyFencing expiration & inspectRemoteLock', () => {
+    it('throws LOCK_LOST in verifyFencing when remote lease is expired or released', async () => {
+      const clock = createClock('2026-06-01T12:00:00.000Z');
+      const storage = new InMemoryStorageAdapter({ now: clock.now });
+      const hostA = createManager(storage, 'host-a', 'Alice');
+      const onLost = vi.fn();
+      hostA.onLockLost(onLost);
+
+      const lease = await hostA.acquire();
+      clock.advanceSeconds(LOCK_LEASE_TTL_SECONDS + 1);
+
+      await expect(hostA.verifyFencing(lease)).rejects.toMatchObject({ code: 'LOCK_LOST' });
+      expect(onLost).toHaveBeenCalledTimes(1);
+      expect(hostA.getActiveLease()).toBeNull();
+    });
+
+    it('inspectRemoteLock returns null when missing or released, and details with expired flag when active', async () => {
+      const clock = createClock('2026-06-01T12:00:00.000Z');
+      const storage = new InMemoryStorageAdapter({ now: clock.now });
+      const hostA = createManager(storage, 'host-a', 'Alice');
+
+      expect(await hostA.inspectRemoteLock()).toBeNull();
+      expect(await inspectRemoteLock(storage, WORLD_ID)).toBeNull();
+
+      const lease = await hostA.acquire();
+      const active = await hostA.inspectRemoteLock();
+      expect(active).not.toBeNull();
+      expect(active?.lock.epoch).toBe(1);
+      expect(active?.lock.ownerId).toBe('host-a');
+      expect(active?.etag).toBe(lease.etag);
+      expect(active?.expired).toBe(false);
+
+      clock.advanceSeconds(LOCK_LEASE_TTL_SECONDS + 5);
+      const expired = await inspectRemoteLock(storage, WORLD_ID);
+      expect(expired?.expired).toBe(true);
+
+      await hostA.release(lease);
+      expect(await hostA.inspectRemoteLock()).toBeNull();
     });
   });
 

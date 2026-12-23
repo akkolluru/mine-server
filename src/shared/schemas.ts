@@ -3,11 +3,22 @@
  */
 
 import { z } from 'zod';
-import { AES_GCM_IV_LEN, AES_GCM_TAG_LEN, LOCK_INITIAL_EPOCH, SCHEMA_VERSION } from './constants';
+import {
+  AES_GCM_IV_LEN,
+  AES_GCM_TAG_LEN,
+  LOCK_INITIAL_EPOCH,
+  SCHEMA_VERSION,
+  SCRYPT_BOUNDS,
+} from './constants';
 import { isValidSnapshotId, WORLD_ID_PATTERN } from './keys';
 
 const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const R2_ACCOUNT_ID_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+const R2_BUCKET_PATTERN = /^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$/;
+const CONTROL_PATH_CHARS_PATTERN = /[\0\r\n]/;
+const MAX_LOCAL_PATH_LENGTH = 4096;
+const MAX_HEAP_MB = 131072;
 
 function decodeBase64ByteLength(value: string): number | null {
   if (value.length === 0 || !BASE64_PATTERN.test(value)) {
@@ -55,11 +66,39 @@ const Base64StringSchema = z
     'Must be a valid non-empty base64 string',
   );
 
+const InviteKdfSaltSchema = z.string().refine((value) => {
+  const len = decodeBase64ByteLength(value);
+  return len !== null && len >= SCRYPT_BOUNDS.minSaltLen && len <= SCRYPT_BOUNDS.maxSaltLen;
+}, `Must be valid base64 decoding to between ${SCRYPT_BOUNDS.minSaltLen} and ${SCRYPT_BOUNDS.maxSaltLen} bytes`);
+
+const SafePathStringSchema = z
+  .string()
+  .min(1)
+  .max(MAX_LOCAL_PATH_LENGTH)
+  .refine(
+    (value) => !CONTROL_PATH_CHARS_PATTERN.test(value),
+    'Path must not contain NUL or newline characters',
+  );
+
 // ---------------------------------------------------------------------------
 // 4.1 Primitives
 // ---------------------------------------------------------------------------
 
 export const WorldIdSchema = z.string().regex(WORLD_ID_PATTERN, 'Invalid worldId slug format');
+
+export const R2AccountIdSchema = z
+  .string()
+  .regex(
+    R2_ACCOUNT_ID_PATTERN,
+    'Invalid R2 accountId: must be a single alphanumeric/hyphen DNS label (1-63 chars)',
+  );
+
+export const R2BucketSchema = z
+  .string()
+  .regex(
+    R2_BUCKET_PATTERN,
+    'Invalid R2 bucket: must be 3-63 lowercase alphanumeric characters or hyphens',
+  );
 
 export const SnapshotIdSchema = z
   .string()
@@ -99,7 +138,7 @@ export const DriftFingerprintSchema = z.object({
 // 4.3 Distributed Lock
 // ---------------------------------------------------------------------------
 
-export const LockStateSchema = z.enum(['hosting', 'uploading', 'releasing']);
+export const LockStateSchema = z.enum(['hosting', 'uploading', 'releasing', 'released']);
 
 export const LockFileSchema = z.object({
   schemaVersion: z.literal(SCHEMA_VERSION),
@@ -154,8 +193,8 @@ export const SnapshotManifestSchema = z.object({
 // ---------------------------------------------------------------------------
 
 export const InviteR2ConfigSchema = z.object({
-  accountId: z.string().min(1),
-  bucket: z.string().min(1),
+  accountId: R2AccountIdSchema,
+  bucket: R2BucketSchema,
   accessKeyId: z.string().min(1),
   secretAccessKey: z.string().min(1),
 });
@@ -174,10 +213,15 @@ export const InviteKdfSchema = z.object({
   N: z
     .number()
     .int()
-    .refine(isPowerOfTwo, 'scrypt N parameter must be a power of 2 greater than 1'),
-  r: z.number().int().min(1),
-  p: z.number().int().min(1),
-  salt: Base64StringSchema,
+    .min(SCRYPT_BOUNDS.minN)
+    .max(SCRYPT_BOUNDS.maxN)
+    .refine(
+      isPowerOfTwo,
+      `scrypt N parameter must be a power of 2 between ${SCRYPT_BOUNDS.minN} and ${SCRYPT_BOUNDS.maxN}`,
+    ),
+  r: z.number().int().min(SCRYPT_BOUNDS.minR).max(SCRYPT_BOUNDS.maxR),
+  p: z.number().int().min(SCRYPT_BOUNDS.minP).max(SCRYPT_BOUNDS.maxP),
+  salt: InviteKdfSaltSchema,
 });
 
 export const InviteEnvelopeSchema = z.object({
@@ -194,36 +238,75 @@ export const InviteEnvelopeSchema = z.object({
 // ---------------------------------------------------------------------------
 
 export const LocalWorldR2MetaSchema = z.object({
-  accountId: z.string().min(1),
-  bucket: z.string().min(1),
+  accountId: R2AccountIdSchema,
+  bucket: R2BucketSchema,
 });
 
-export const LocalWorldEntrySchema = z.object({
-  worldId: WorldIdSchema,
-  displayName: z.string().min(1).optional(),
-  serverDir: z.string().min(1),
-  javaPath: z.string().min(1).optional(),
-  playitPath: z.string().min(1).optional(),
-  heapMinMb: z.number().int().min(128).optional(),
-  heapMaxMb: z.number().int().min(256).optional(),
-  r2: LocalWorldR2MetaSchema.optional(),
-  lastSyncedSnapshotId: SnapshotIdSchema.nullable().optional(),
-  lastSyncedEpoch: z.number().int().min(0).optional(),
-});
+export const LocalWorldEntrySchema = z
+  .object({
+    worldId: WorldIdSchema,
+    displayName: z.string().min(1).optional(),
+    serverDir: SafePathStringSchema,
+    javaPath: SafePathStringSchema.optional(),
+    playitPath: SafePathStringSchema.optional(),
+    heapMinMb: z.number().int().min(128).max(MAX_HEAP_MB).optional(),
+    heapMaxMb: z.number().int().min(256).max(MAX_HEAP_MB).optional(),
+    r2: LocalWorldR2MetaSchema.optional(),
+    lastSyncedSnapshotId: SnapshotIdSchema.nullable().optional(),
+    lastSyncedEpoch: z.number().int().min(0).optional(),
+  })
+  .refine(
+    (entry) =>
+      entry.heapMinMb === undefined ||
+      entry.heapMaxMb === undefined ||
+      entry.heapMinMb <= entry.heapMaxMb,
+    {
+      message: 'heapMinMb must be less than or equal to heapMaxMb',
+      path: ['heapMinMb'],
+    },
+  );
 
-export const LocalConfigSchema = z.object({
-  schemaVersion: z.literal(SCHEMA_VERSION),
-  clientId: z.string().min(1),
-  displayName: z.string().min(1),
-  activeWorldId: WorldIdSchema.nullable(),
-  worlds: z.array(LocalWorldEntrySchema),
-});
+export const LocalConfigSchema = z
+  .object({
+    schemaVersion: z.literal(SCHEMA_VERSION),
+    clientId: z.string().min(1),
+    displayName: z.string().min(1),
+    activeWorldId: WorldIdSchema.nullable(),
+    worlds: z.array(LocalWorldEntrySchema),
+  })
+  .refine(
+    (config) => {
+      const seen = new Set<string>();
+      for (const world of config.worlds) {
+        if (seen.has(world.worldId)) {
+          return false;
+        }
+        seen.add(world.worldId);
+      }
+      return true;
+    },
+    {
+      message: 'worlds must not contain duplicate worldId entries',
+      path: ['worlds'],
+    },
+  )
+  .refine(
+    (config) =>
+      config.activeWorldId === null ||
+      config.worlds.some((world) => world.worldId === config.activeWorldId),
+    {
+      message: 'activeWorldId must reference a configured world in worlds',
+      path: ['activeWorldId'],
+    },
+  );
 
 // ---------------------------------------------------------------------------
 // Inferred TypeScript Types
 // ---------------------------------------------------------------------------
 
 export type WorldId = z.infer<typeof WorldIdSchema>;
+export type R2AccountId = z.infer<typeof R2AccountIdSchema>;
+export type R2Bucket = z.infer<typeof R2BucketSchema>;
 export type SnapshotId = z.infer<typeof SnapshotIdSchema>;
 export type Sha256Hex = z.infer<typeof Sha256HexSchema>;
 export type IsoTimestamp = z.infer<typeof IsoTimestampSchema>;

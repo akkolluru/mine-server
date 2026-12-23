@@ -12,6 +12,7 @@ import {
   type DialogPickFileRequest,
   type HostAcceptEulaRequest,
   type HostForceTakeoverRequest,
+  type HostRefreshStatusRequest,
   type HostResolveConflictRequest,
   type HostRetryUploadRequest,
   type HostSendCommandRequest,
@@ -36,6 +37,7 @@ import {
   type WorldsExportInviteRequest,
   type WorldsImportInviteRequest,
   type WorldsSelectRequest,
+  type WorldsSetSecretsRequest,
 } from '../shared';
 
 function subscribe<TPayload>(channel: string, listener: (payload: TPayload) => void): () => void {
@@ -105,6 +107,23 @@ const worldpassApi: WorldPassApi = {
     acceptEula(request?: HostAcceptEulaRequest): Promise<IpcResult<void>> {
       return ipcRenderer.invoke(IPC_CHANNELS.hostAcceptEula, request) as Promise<IpcResult<void>>;
     },
+    reset(): Promise<IpcResult<IpcHostControllerSnapshot>> {
+      return ipcRenderer.invoke(IPC_CHANNELS.hostReset) as Promise<
+        IpcResult<IpcHostControllerSnapshot>
+      >;
+    },
+    cancelConflict(): Promise<IpcResult<IpcHostControllerSnapshot>> {
+      return ipcRenderer.invoke(IPC_CHANNELS.hostCancelConflict) as Promise<
+        IpcResult<IpcHostControllerSnapshot>
+      >;
+    },
+    refreshStatus(
+      request?: HostRefreshStatusRequest,
+    ): Promise<IpcResult<IpcHostControllerSnapshot>> {
+      return ipcRenderer.invoke(IPC_CHANNELS.hostRefreshStatus, request) as Promise<
+        IpcResult<IpcHostControllerSnapshot>
+      >;
+    },
   },
 
   snapshots: {
@@ -135,6 +154,9 @@ const worldpassApi: WorldPassApi = {
       return ipcRenderer.invoke(IPC_CHANNELS.worldsSelect, request) as Promise<
         IpcResult<LocalConfig>
       >;
+    },
+    setSecrets(request: WorldsSetSecretsRequest): Promise<IpcResult<void>> {
+      return ipcRenderer.invoke(IPC_CHANNELS.worldsSetSecrets, request) as Promise<IpcResult<void>>;
     },
     importInvite(request: WorldsImportInviteRequest): Promise<IpcResult<IpcImportedWorldResult>> {
       return ipcRenderer.invoke(IPC_CHANNELS.worldsImportInvite, request) as Promise<

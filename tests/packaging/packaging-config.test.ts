@@ -145,6 +145,14 @@ describe('electron-builder.yml configuration', () => {
       expect(filesSection).toContain(exclusion);
     }
   });
+
+  it('ships tray-icon.png via extraResources for packaged builds', () => {
+    const yaml = readFileSync(configPath, 'utf8');
+    const extraResourcesSection = getYamlSection(yaml, 'extraResources');
+
+    expect(extraResourcesSection).toContain('from: build/icon.png');
+    expect(extraResourcesSection).toContain('to: tray-icon.png');
+  });
 });
 
 describe('application icon assets', () => {

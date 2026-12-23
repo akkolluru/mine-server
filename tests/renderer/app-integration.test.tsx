@@ -139,8 +139,8 @@ describe('App integration', () => {
       });
     });
 
-    expect(await screen.findByRole('button', { name: /Force Kill/i })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: /Force Kill/i }));
+    const forceKillDialog = await screen.findByRole('dialog');
+    await user.click(within(forceKillDialog).getByRole('button', { name: /Force Kill/i }));
     expect(handle.mocks.hostForceKill).toHaveBeenCalledTimes(1);
   });
 
@@ -204,5 +204,196 @@ describe('App integration', () => {
     });
 
     expect(await screen.findByRole('dialog')).toHaveTextContent(/Second failure/i);
+  });
+
+  it('calls host.refreshStatus on initial mount and after switching worlds', async () => {
+    const multiWorldConfig = {
+      ...DEFAULT_TEST_CONFIG,
+      worlds: [
+        ...DEFAULT_TEST_CONFIG.worlds,
+        {
+          worldId: 'create-modded',
+          displayName: 'Create Modded',
+          serverDir: '/mc/create-modded',
+        },
+      ],
+    };
+    const handle = createMockWorldPass({ initialConfig: multiWorldConfig });
+    handle.mocks.worldsSelectWorld.mockResolvedValueOnce({
+      ok: true,
+      data: { ...multiWorldConfig, activeWorldId: 'create-modded' },
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledWith({ worldId: 'survival-smp' });
+    });
+
+    const switcher = await screen.findByLabelText('Active World');
+    await user.selectOptions(switcher, 'create-modded');
+
+    await waitFor(() => {
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledWith({ worldId: 'create-modded' });
+    });
+  });
+
+  it('opens DriftWarningModal on DRIFT_DETECTED and retries host.start with allowDrift: true on Continue Anyway', async () => {
+    const handle = createMockWorldPass();
+    handle.mocks.hostStart
+      .mockImplementationOnce(async () => {
+        handle.emitStateChange({
+          ...EMPTY_HOST_SNAPSHOT,
+          state: 'idle',
+          worldId: 'survival-smp',
+          drift: {
+            matches: false,
+            jarChanged: true,
+            addedMods: ['sodium.jar'],
+            removedMods: [],
+            changedMods: [],
+          },
+        });
+        return {
+          ok: false,
+          error: { code: 'DRIFT_DETECTED', message: 'Local server files differ from cloud.' },
+        };
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        data: { ...EMPTY_HOST_SNAPSHOT, state: 'hosting', worldId: 'survival-smp' },
+      });
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole('button', { name: /Start Hosting/i }));
+
+    const driftDialog = await screen.findByRole('dialog');
+    expect(driftDialog).toHaveTextContent(/sodium\.jar/i);
+
+    await user.click(within(driftDialog).getByRole('button', { name: /Continue Anyway/i }));
+
+    await waitFor(() => {
+      expect(handle.mocks.hostStart).toHaveBeenNthCalledWith(2, {
+        worldId: 'survival-smp',
+        allowDrift: true,
+      });
+    });
+  });
+
+  it('calls host.cancelConflict when cancelling ConflictModal and disables world switching in conflict state', async () => {
+    const handle = createMockWorldPass();
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByRole('heading', { name: 'Survival SMP' });
+
+    act(() => {
+      handle.emitStateChange({
+        ...EMPTY_HOST_SNAPSHOT,
+        state: 'conflict',
+        worldId: 'survival-smp',
+        conflict: {
+          localSnapshotId: 'snap-41',
+          localEpoch: 41,
+          cloudSnapshotId: 'snap-42',
+          cloudEpoch: 42,
+          cloudUpdatedAt: '2026-12-23T10:00:00Z',
+          cloudCreatedBy: 'Rohan',
+        },
+      });
+    });
+
+    const conflictDialog = await screen.findByRole('dialog');
+    expect(screen.getByLabelText('Active World')).toBeDisabled();
+
+    await user.click(within(conflictDialog).getByRole('button', { name: 'Cancel' }));
+
+    await waitFor(() => {
+      expect(handle.mocks.hostCancelConflict).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('invokes host.reset from Reset Session button when fenced and allows reopening ForceKillModal after Keep Waiting', async () => {
+    const handle = createMockWorldPass();
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByRole('heading', { name: 'Survival SMP' });
+
+    act(() => {
+      handle.emitStateChange({
+        ...EMPTY_HOST_SNAPSHOT,
+        state: 'fenced',
+        worldId: 'survival-smp',
+      });
+    });
+
+    const resetBtn = await screen.findByRole('button', { name: 'Reset Session' });
+    await user.click(resetBtn);
+    expect(handle.mocks.hostReset).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      handle.emitStateChange({
+        ...EMPTY_HOST_SNAPSHOT,
+        state: 'stopping',
+        worldId: 'survival-smp',
+        stopTimedOut: true,
+      });
+    });
+
+    const forceKillDialog = await screen.findByRole('dialog');
+    await user.click(within(forceKillDialog).getByRole('button', { name: /Keep Waiting/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Dashboard escape hatch reopens ForceKillModal
+    const escapeBtn = screen.getByRole('button', { name: 'Force Kill Server' });
+    await user.click(escapeBtn);
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+  });
+
+  it('clears console logs when switching to another world', async () => {
+    const multiWorldConfig = {
+      ...DEFAULT_TEST_CONFIG,
+      worlds: [
+        ...DEFAULT_TEST_CONFIG.worlds,
+        {
+          worldId: 'create-modded',
+          displayName: 'Create Modded',
+          serverDir: '/mc/create-modded',
+        },
+      ],
+    };
+    const handle = createMockWorldPass({ initialConfig: multiWorldConfig });
+    handle.mocks.worldsSelectWorld.mockResolvedValueOnce({
+      ok: true,
+      data: { ...multiWorldConfig, activeWorldId: 'create-modded' },
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByRole('heading', { name: 'Survival SMP' });
+    await user.click(screen.getByRole('button', { name: 'Live Console' }));
+
+    act(() => {
+      handle.emitLog({
+        source: 'minecraft',
+        stream: 'stdout',
+        line: 'World A log line',
+        timestamp: '2026-12-23T12:00:00Z',
+      });
+    });
+
+    expect(await screen.findByText('World A log line')).toBeInTheDocument();
+
+    const switcher = screen.getByLabelText('Active World');
+    await user.selectOptions(switcher, 'create-modded');
+
+    await waitFor(() => {
+      expect(screen.queryByText('World A log line')).not.toBeInTheDocument();
+    });
   });
 });

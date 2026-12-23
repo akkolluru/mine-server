@@ -3,6 +3,7 @@
  */
 
 export {
+  inspectRemoteLock,
   LockHeldByOtherError,
   LockManager,
   type AcquireLockOptions,
@@ -10,4 +11,5 @@ export {
   type LockLease,
   type LockLostCallback,
   type LockManagerOptions,
+  type RemoteLockInspection,
 } from './lock-manager';

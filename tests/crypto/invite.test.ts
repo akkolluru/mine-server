@@ -10,6 +10,7 @@ import {
   AES_GCM_IV_LEN,
   AES_GCM_TAG_LEN,
   INVITE_CODE_PREFIX,
+  INVITE_MAX_INPUT_BYTES,
   InviteEnvelopeSchema,
   SCHEMA_VERSION,
   SCRYPT_PARAMS,
@@ -45,7 +46,7 @@ function buildEnvelopeWithPlaintext(
   plaintext: string,
   passphrase: string,
   kdfParams: { N: number; r: number; p: number } = {
-    N: 1024,
+    N: 16384,
     r: 8,
     p: 1,
   },
@@ -56,6 +57,7 @@ function buildEnvelopeWithPlaintext(
     N: kdfParams.N,
     r: kdfParams.r,
     p: kdfParams.p,
+    maxmem: 128 * 1024 * 1024,
   });
   const cipher = createCipheriv('aes-256-gcm', key, iv, { authTagLength: AES_GCM_TAG_LEN });
   const ciphertext = Buffer.concat([cipher.update(Buffer.from(plaintext, 'utf8')), cipher.final()]);
@@ -152,14 +154,75 @@ describe('.worldpass invite crypto', () => {
     expect(await decryptInvite(omittedEnvelope, PASSPHRASE)).toEqual(withoutKey);
   });
 
-  it('honors embedded KDF parameters when decrypting', async () => {
+  it('honors embedded KDF parameters within allowed bounds when decrypting', async () => {
     const envelope = buildEnvelopeWithPlaintext(JSON.stringify(VALID_PAYLOAD), PASSPHRASE, {
-      N: 1024,
-      r: 8,
-      p: 1,
+      N: 16384,
+      r: 4,
+      p: 2,
     });
     const decrypted = await decryptInvite(envelope, PASSPHRASE);
     expect(decrypted).toEqual(VALID_PAYLOAD);
+  });
+
+  it('rejects oversized invite inputs and out-of-bounds scrypt parameters before DoS work', async () => {
+    const oversizedCode = `${INVITE_CODE_PREFIX}${'A'.repeat(INVITE_MAX_INPUT_BYTES)}`;
+    await expectWorldPassError(
+      decodeInviteCode(oversizedCode, PASSPHRASE),
+      'INVALID_INVITE_FORMAT',
+    );
+
+    const oversizedJson = `{"pad":"${'a'.repeat(INVITE_MAX_INPUT_BYTES)}"}`;
+    await expectWorldPassError(decryptInvite(oversizedJson, PASSPHRASE), 'INVALID_INVITE_FORMAT');
+
+    const envelope = await encryptInvite(VALID_PAYLOAD, PASSPHRASE);
+
+    await expectWorldPassError(
+      decryptInvite(
+        {
+          ...envelope,
+          ciphertext: Buffer.alloc(INVITE_MAX_INPUT_BYTES, 1).toString('base64'),
+        },
+        PASSPHRASE,
+      ),
+      'INVALID_INVITE_FORMAT',
+    );
+
+    await expectWorldPassError(
+      decryptInvite({ ...envelope, kdf: { ...envelope.kdf, N: 1024 } }, PASSPHRASE),
+      'INVALID_INVITE_FORMAT',
+    );
+    await expectWorldPassError(
+      decryptInvite({ ...envelope, kdf: { ...envelope.kdf, N: 262144 } }, PASSPHRASE),
+      'INVALID_INVITE_FORMAT',
+    );
+    await expectWorldPassError(
+      decryptInvite({ ...envelope, kdf: { ...envelope.kdf, r: 32 } }, PASSPHRASE),
+      'INVALID_INVITE_FORMAT',
+    );
+    await expectWorldPassError(
+      decryptInvite({ ...envelope, kdf: { ...envelope.kdf, p: 8 } }, PASSPHRASE),
+      'INVALID_INVITE_FORMAT',
+    );
+    await expectWorldPassError(
+      decryptInvite(
+        { ...envelope, kdf: { ...envelope.kdf, salt: Buffer.alloc(8, 1).toString('base64') } },
+        PASSPHRASE,
+      ),
+      'INVALID_INVITE_FORMAT',
+    );
+    await expectWorldPassError(
+      decryptInvite(
+        { ...envelope, kdf: { ...envelope.kdf, salt: Buffer.alloc(65, 1).toString('base64') } },
+        PASSPHRASE,
+      ),
+      'INVALID_INVITE_FORMAT',
+    );
+
+    // N=131072, r=16 requires 256 MiB (> 128 MiB maxmem ceiling) -> rejected immediately
+    await expectWorldPassError(
+      decryptInvite({ ...envelope, kdf: { ...envelope.kdf, N: 131072, r: 16 } }, PASSPHRASE),
+      'INVALID_INVITE_FORMAT',
+    );
   });
 
   it('throws DECRYPTION_FAILED on wrong passphrase without leaking crypto internals', async () => {

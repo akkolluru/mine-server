@@ -18,6 +18,41 @@ let ipcRegistration: IpcHandlerRegistration | null = null;
 let trayController: TrayController | null = null;
 let isQuitting = false;
 let closeGuardInFlight = false;
+let shutdownInFlight = false;
+let shutdownCompleted = false;
+
+function isAllowedDevRendererUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function loadTrayIcon(): Electron.NativeImage {
+  const iconPath = app.isPackaged
+    ? join(process.resourcesPath, 'tray-icon.png')
+    : join(__dirname, '../../build/icon.png');
+  const image = nativeImage.createFromPath(iconPath);
+  if (image.isEmpty()) {
+    return nativeImage.createEmpty();
+  }
+  const size = process.platform === 'darwin' ? 16 : 22;
+  return image.resize({ width: size, height: size });
+}
+
+function showStopUploadErrorDialog(error: unknown): void {
+  const message = error instanceof Error ? error.message : String(error);
+  showOrFocusMainWindow();
+  dialog.showErrorBox(
+    'Stop & Upload Failed',
+    `${message}\n\nWorldPass stayed open so you can retry the upload or inspect the server status.`,
+  );
+}
 
 function showOrFocusMainWindow(): void {
   if (mainWindow === null || mainWindow.isDestroyed()) {
@@ -84,12 +119,7 @@ function createMainWindow(): BrowserWindow {
         app.quit();
       },
       onStopError: (error) => {
-        const message = error instanceof Error ? error.message : String(error);
-        showOrFocusMainWindow();
-        dialog.showErrorBox(
-          'Stop & Upload Failed',
-          `${message}\n\nWorldPass stayed open so you can retry the upload or inspect the server status.`,
-        );
+        showStopUploadErrorDialog(error);
       },
     }).finally(() => {
       closeGuardInFlight = false;
@@ -102,9 +132,31 @@ function createMainWindow(): BrowserWindow {
     }
   });
 
-  const rendererUrl = process.env['ELECTRON_RENDERER_URL'];
-  if (rendererUrl) {
-    void win.loadURL(rendererUrl);
+  const rawRendererUrl = process.env['ELECTRON_RENDERER_URL'];
+  const allowedDevUrl =
+    !app.isPackaged && rawRendererUrl !== undefined && isAllowedDevRendererUrl(rawRendererUrl)
+      ? rawRendererUrl
+      : null;
+  const allowedDevOrigin = allowedDevUrl !== null ? new URL(allowedDevUrl).origin : null;
+
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (event, targetUrl) => {
+    try {
+      const parsed = new URL(targetUrl);
+      if (parsed.protocol === 'file:') {
+        return;
+      }
+      if (!app.isPackaged && allowedDevOrigin !== null && parsed.origin === allowedDevOrigin) {
+        return;
+      }
+    } catch {
+      // Invalid URL; fall through to block.
+    }
+    event.preventDefault();
+  });
+
+  if (allowedDevUrl !== null) {
+    void win.loadURL(allowedDevUrl);
   } else {
     void win.loadFile(join(__dirname, '../renderer/index.html'));
   }
@@ -144,12 +196,15 @@ void app.whenReady().then(() => {
   });
 
   trayController = createTrayController({
-    createTray: () => new Tray(nativeImage.createEmpty()),
+    createTray: () => new Tray(loadTrayIcon()),
     buildMenu: (template) => Menu.buildFromTemplate([...template]),
     hostController: controller,
     showWindow: showOrFocusMainWindow,
     onStopAndUpload: async () => {
       await controller.stopAndUpload();
+    },
+    onStopError: (error) => {
+      showStopUploadErrorDialog(error);
     },
     onQuit: () => {
       const currentState = controller.getSnapshot().state;
@@ -172,14 +227,47 @@ void app.whenReady().then(() => {
   });
 });
 
-app.on('before-quit', () => {
-  if (hostController === null || !isCloseGuardActive(hostController.getSnapshot().state)) {
+app.on('before-quit', (event) => {
+  if (isQuitting) {
+    return;
+  }
+  const controller = hostController;
+  if (controller === null || !isCloseGuardActive(controller.getSnapshot().state)) {
     isQuitting = true;
+    return;
+  }
+  event.preventDefault();
+  showOrFocusMainWindow();
+  if (mainWindow !== null && !mainWindow.isDestroyed()) {
+    mainWindow.close();
   }
 });
 
-app.on('will-quit', () => {
-  disposeRuntime();
+app.on('will-quit', (event) => {
+  if (shutdownCompleted) {
+    return;
+  }
+  if (shutdownInFlight) {
+    event.preventDefault();
+    return;
+  }
+  const controller = hostController;
+  if (controller === null) {
+    disposeRuntime();
+    shutdownCompleted = true;
+    return;
+  }
+  event.preventDefault();
+  shutdownInFlight = true;
+  void controller
+    .shutdownForQuit()
+    .catch(() => undefined)
+    .finally(() => {
+      disposeRuntime();
+      shutdownCompleted = true;
+      shutdownInFlight = false;
+      app.quit();
+    });
 });
 
 app.on('window-all-closed', () => {

@@ -242,7 +242,14 @@ describe('SettingsView', () => {
     await user.click(screen.getByRole('button', { name: 'Save .worldpass File' }));
     expect(createObjectURL).toHaveBeenCalledTimes(1);
     expect(anchorClickSpy).toHaveBeenCalledTimes(1);
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:mock-worldpass-url');
+    expect(revokeObjectURL).not.toHaveBeenCalled();
+
+    await waitFor(
+      () => {
+        expect(revokeObjectURL).toHaveBeenCalledWith('blob:mock-worldpass-url');
+      },
+      { timeout: 2000 },
+    );
 
     anchorClickSpy.mockRestore();
   });
@@ -253,5 +260,123 @@ describe('SettingsView', () => {
 
     expect(screen.getByRole('button', { name: 'Add World' })).toBeDisabled();
     expect(screen.getByLabelText('World ID (slug)')).toBeDisabled();
+  });
+
+  it('saves R2 and playit.gg secrets via worlds.setSecrets when adding a world without storing secrets in LocalConfig', async () => {
+    const user = userEvent.setup();
+    const mock = createMockWorldPass({ initialConfig: DEFAULT_TEST_CONFIG });
+    mock.mocks.configSaveConfig.mockImplementationOnce(async (cfg: LocalConfig) => ({
+      ok: true,
+      data: cfg,
+    }));
+
+    const onConfigUpdated = vi.fn();
+    render(<SettingsView config={DEFAULT_TEST_CONFIG} onConfigUpdated={onConfigUpdated} />);
+
+    await user.type(screen.getByLabelText('World ID (slug)'), 'modded-smp');
+    await user.type(screen.getByLabelText('Server Directory'), '/mc/modded-smp');
+    await user.type(screen.getByLabelText('R2 Account ID (optional)'), 'acc555');
+    await user.type(screen.getByLabelText('R2 Bucket (optional)'), 'modded-bucket');
+    await user.type(screen.getByLabelText('R2 Access Key ID (optional)'), 'key-id-123');
+    await user.type(screen.getByLabelText('R2 Secret Access Key (optional)'), 'secret-abc');
+    await user.type(
+      screen.getByLabelText('New World playit.gg Secret Key (optional)'),
+      'playit-secret-xyz',
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Add World' }));
+
+    await waitFor(() => {
+      expect(mock.mocks.configSaveConfig).toHaveBeenCalledTimes(1);
+      expect(mock.mocks.worldsSetSecrets).toHaveBeenCalledWith({
+        worldId: 'modded-smp',
+        accessKeyId: 'key-id-123',
+        secretAccessKey: 'secret-abc',
+        playitSecretKey: 'playit-secret-xyz',
+      });
+    });
+
+    const savedConfig = mock.mocks.configSaveConfig.mock.calls[0]?.[0] as LocalConfig;
+    expect(JSON.stringify(savedConfig)).not.toContain('key-id-123');
+    expect(JSON.stringify(savedConfig)).not.toContain('secret-abc');
+    expect(JSON.stringify(savedConfig)).not.toContain('playit-secret-xyz');
+
+    // Secret inputs are cleared immediately after saving
+    expect(screen.getByLabelText('R2 Access Key ID (optional)')).toHaveValue('');
+    expect(screen.getByLabelText('R2 Secret Access Key (optional)')).toHaveValue('');
+    expect(screen.getByLabelText('New World playit.gg Secret Key (optional)')).toHaveValue('');
+  });
+
+  it('updates credentials for an existing world via Configure / Update Credentials and clears inputs', async () => {
+    const user = userEvent.setup();
+    const mock = createMockWorldPass({ initialConfig: DEFAULT_TEST_CONFIG });
+    const onNotify = vi.fn();
+
+    render(
+      <SettingsView config={DEFAULT_TEST_CONFIG} onConfigUpdated={vi.fn()} onNotify={onNotify} />,
+    );
+
+    const accessKeyInput = screen.getByLabelText('R2 Access Key ID');
+    const secretKeyInput = screen.getByLabelText('R2 Secret Access Key');
+    const playitKeyInput = screen.getByLabelText('playit.gg Secret Key (optional)');
+
+    await user.type(accessKeyInput, 'rotated-key-id');
+    await user.type(secretKeyInput, 'rotated-secret');
+    await user.type(playitKeyInput, 'rotated-playit');
+
+    await user.click(screen.getByRole('button', { name: 'Save Credentials' }));
+
+    await waitFor(() => {
+      expect(mock.mocks.worldsSetSecrets).toHaveBeenCalledWith({
+        worldId: 'survival-smp',
+        accessKeyId: 'rotated-key-id',
+        secretAccessKey: 'rotated-secret',
+        playitSecretKey: 'rotated-playit',
+      });
+    });
+
+    expect(accessKeyInput).toHaveValue('');
+    expect(secretKeyInput).toHaveValue('');
+    expect(playitKeyInput).toHaveValue('');
+    expect(onNotify).toHaveBeenCalledWith('Saved credentials for "survival-smp".');
+  });
+
+  it('validates heapMinMb <= heapMaxMb before saving a world', async () => {
+    const user = userEvent.setup();
+    const mock = createMockWorldPass({ initialConfig: DEFAULT_TEST_CONFIG });
+
+    render(<SettingsView config={DEFAULT_TEST_CONFIG} onConfigUpdated={vi.fn()} />);
+
+    await user.type(screen.getByLabelText('World ID (slug)'), 'heap-test');
+    await user.type(screen.getByLabelText('Server Directory'), '/mc/heap-test');
+    await user.type(screen.getByLabelText('Heap Min MB (optional)'), '8192');
+    await user.type(screen.getByLabelText('Heap Max MB (optional)'), '4096');
+
+    await user.click(screen.getByRole('button', { name: 'Add World' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /Minimum heap \(MB\) must be less than or equal to maximum heap \(MB\)/i,
+    );
+    expect(mock.mocks.configSaveConfig).not.toHaveBeenCalled();
+  });
+
+  it('surfaces native picker IPC errors and rejections via feedback alerts', async () => {
+    const user = userEvent.setup();
+    const mock = createMockWorldPass({ initialConfig: DEFAULT_TEST_CONFIG });
+    mock.mocks.configPickDirectory.mockResolvedValueOnce({
+      ok: false,
+      error: { code: 'DIALOG_FAILED', message: 'Directory picker canceled with error' },
+    });
+    mock.mocks.configPickFile.mockRejectedValueOnce(new Error('Native dialog crashed'));
+
+    render(<SettingsView config={DEFAULT_TEST_CONFIG} onConfigUpdated={vi.fn()} />);
+
+    await user.click(screen.getByRole('button', { name: 'Browse Folder' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Directory picker canceled with error',
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Browse Java' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Native dialog crashed');
   });
 });

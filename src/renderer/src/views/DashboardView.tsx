@@ -24,9 +24,11 @@ export interface DashboardViewProps {
   readonly onStopHosting: () => void | Promise<void>;
   readonly onRetryUpload: () => void | Promise<void>;
   readonly onRequestForceTakeover: () => void;
+  readonly onResetSession?: () => void | Promise<void>;
+  readonly onOpenForceKill?: () => void;
   readonly onOpenConflict?: () => void;
   readonly onOpenDrift?: () => void;
-  readonly onCopyAddress?: (address: string) => void;
+  readonly onCopyAddress?: (address: string) => boolean | void | Promise<boolean | void>;
   readonly busy?: boolean;
 }
 
@@ -105,6 +107,8 @@ export function DashboardView({
   onStopHosting,
   onRetryUpload,
   onRequestForceTakeover,
+  onResetSession,
+  onOpenForceKill,
   onOpenConflict,
   onOpenDrift,
   onCopyAddress,
@@ -156,15 +160,26 @@ export function DashboardView({
 
   const ownerLabel = snapshot.lock !== null ? snapshot.lock.ownerName : 'Unlocked / None';
 
-  const handleCopyAddress = (): void => {
+  const handleCopyAddress = async (): Promise<void> => {
     const address = snapshot.tunnelAddress;
     if (address === null || address.length === 0) {
       return;
     }
-    if (onCopyAddress !== undefined) {
-      onCopyAddress(address);
-    } else if (typeof navigator !== 'undefined' && navigator.clipboard !== undefined) {
-      void navigator.clipboard.writeText(address).catch(() => undefined);
+    let didCopy = false;
+    try {
+      if (onCopyAddress !== undefined) {
+        const result = await onCopyAddress(address);
+        didCopy = result !== false;
+      } else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(address);
+        didCopy = true;
+      }
+    } catch {
+      didCopy = false;
+    }
+    if (!didCopy) {
+      setCopied(false);
+      return;
     }
     setCopied(true);
     if (copyTimerRef.current !== null) {
@@ -279,6 +294,39 @@ export function DashboardView({
         >
           Resolve Conflict
         </button>
+      );
+    }
+
+    if (snapshot.state === 'fenced') {
+      return (
+        <button
+          type="button"
+          className="dashboard-btn dashboard-btn--amber"
+          disabled={busy || onResetSession === undefined}
+          onClick={() => {
+            void onResetSession?.();
+          }}
+        >
+          Reset Session
+        </button>
+      );
+    }
+
+    if (snapshot.state === 'stopping' && snapshot.stopTimedOut) {
+      return (
+        <>
+          <button type="button" className="dashboard-btn" disabled>
+            {TRANSITIONAL_LABELS.stopping}
+          </button>
+          <button
+            type="button"
+            className="dashboard-btn dashboard-btn--danger"
+            disabled={busy || onOpenForceKill === undefined}
+            onClick={onOpenForceKill}
+          >
+            Force Kill Server
+          </button>
+        </>
       );
     }
 
@@ -435,7 +483,9 @@ export function DashboardView({
               type="button"
               className="dashboard-btn dashboard-btn--compact"
               disabled={snapshot.tunnelAddress === null}
-              onClick={handleCopyAddress}
+              onClick={() => {
+                void handleCopyAddress();
+              }}
             >
               {copied ? 'Copied' : 'Copy Address'}
             </button>

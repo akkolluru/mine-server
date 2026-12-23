@@ -1,4 +1,4 @@
-import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -409,5 +409,126 @@ describe('archive engine', () => {
       (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
     );
     expect(await readFile(markerPath, 'utf8')).toBe('untouched');
+  });
+
+  it('blocks R2-to-RCE arbitrary file overwrite (server.jar, mods, plugins, server.properties, eula.txt)', async () => {
+    const dir = await makeTempDir();
+    const targetDir = await makeTempDir();
+    await writeFile(path.join(targetDir, 'server.properties'), 'level-name=world\n');
+
+    const rceCases: Array<{ name: string; entries: Parameters<typeof writeSyntheticTarGz>[1] }> = [
+      { name: 'top-level server.jar', entries: [{ path: 'server.jar', body: 'pwned' }] },
+      {
+        name: 'top-level server.properties',
+        entries: [{ path: 'server.properties', body: 'pwned' }],
+      },
+      { name: 'top-level eula.txt', entries: [{ path: 'eula.txt', body: 'eula=true' }] },
+      { name: 'top-level start.sh', entries: [{ path: 'start.sh', body: '#!/bin/sh' }] },
+      { name: 'mods/evil.jar', entries: [{ path: 'mods/evil.jar', body: 'evil-mod' }] },
+      { name: 'plugins/evil.jar', entries: [{ path: 'plugins/evil.jar', body: 'evil-plugin' }] },
+      { name: 'config/evil.toml', entries: [{ path: 'config/evil.toml', body: 'x=1' }] },
+      { name: '.git/config', entries: [{ path: '.git/config', body: 'x' }] },
+      { name: 'executable inside world/', entries: [{ path: 'world/payload.jar', body: 'x' }] },
+      {
+        name: 'unexpected world dir name',
+        entries: [{ path: 'other_world/level.dat', body: 'x' }],
+      },
+    ];
+
+    for (const [index, testCase] of rceCases.entries()) {
+      const archivePath = path.join(dir, `rce-${index}.tar.gz`);
+      await writeSyntheticTarGz(archivePath, testCase.entries);
+      await expect(extractSnapshotArchive(archivePath, targetDir), testCase.name).rejects.toSatisfy(
+        (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+      );
+    }
+  });
+
+  it('enforces decompression bomb limits (maxEntries, maxEntrySizeBytes, maxTotalSizeBytes)', async () => {
+    const dir = await makeTempDir();
+    const targetDir = await makeTempDir();
+    const archivePath = path.join(dir, 'bomb.tar.gz');
+
+    await writeSyntheticTarGz(archivePath, [
+      { path: 'world/a.dat', body: '1234567890' },
+      { path: 'world/b.dat', body: '1234567890' },
+      { path: 'world/c.dat', body: '1234567890' },
+    ]);
+
+    await expect(validateArchiveSafety(archivePath, { maxEntries: 2 })).rejects.toSatisfy(
+      (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+    );
+    await expect(validateArchiveSafety(archivePath, { maxEntrySizeBytes: 5 })).rejects.toSatisfy(
+      (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+    );
+    await expect(validateArchiveSafety(archivePath, { maxTotalSizeBytes: 25 })).rejects.toSatisfy(
+      (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+    );
+    await expect(
+      extractSnapshotArchive(archivePath, targetDir, { maxTotalSizeBytes: 25 }),
+    ).rejects.toSatisfy(
+      (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+    );
+  });
+
+  it('rejects Windows reserved names, trailing dots/spaces, control/illegal chars, and Unicode NFC/NFD collisions', async () => {
+    const badPaths = [
+      'world/CON',
+      'world/nul.txt',
+      'world/COM1/level.dat',
+      'world/lpt9.dat',
+      'world/trailing.',
+      'world/trailing ',
+      'world/ctrl\x07.dat',
+      'world/bad<name>.dat',
+      'world/bad:name.dat',
+      'world/bad|name.dat',
+      'world\\nested.dat',
+    ];
+    for (const badPath of badPaths) {
+      expect(() => validateEntryPath(badPath), badPath).toThrowError();
+    }
+
+    const dir = await makeTempDir();
+    const unicodeArchive = path.join(dir, 'unicode-collision.tar.gz');
+    await writeSyntheticTarGz(unicodeArchive, [
+      { path: 'world/caf\u00e9.dat', body: 'nfc' },
+      { path: 'world/cafe\u0301.dat', body: 'nfd' },
+    ]);
+    await expect(validateArchiveSafety(unicodeArchive)).rejects.toSatisfy(
+      (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+    );
+  });
+
+  it('cleans up temporary backups on success when backupExisting is false', async () => {
+    const dir = await makeTempDir();
+    const targetDir = await makeTempDir();
+    const archivePath = path.join(dir, 'nobak.tar.gz');
+
+    await writeSyntheticTarGz(archivePath, [{ path: 'whitelist.json', body: '["new"]' }]);
+    await writeFile(path.join(targetDir, 'whitelist.json'), '["old"]');
+
+    const result = await extractSnapshotArchive(archivePath, targetDir, { backupExisting: false });
+    expect(result.backups).toEqual([]);
+    expect(await readFile(path.join(targetDir, 'whitelist.json'), 'utf8')).toBe('["new"]');
+  });
+
+  it('refuses to archive symlinks inside world directories in createSnapshotArchive', async () => {
+    const serverDir = await makeTempDir();
+    const externalDir = await makeTempDir();
+    const archiveDir = await makeTempDir();
+
+    await mkdir(path.join(serverDir, 'world'), { recursive: true });
+    await writeFile(path.join(serverDir, 'server.properties'), 'level-name=world\n');
+    await writeFile(path.join(serverDir, 'world', 'level.dat'), 'data');
+    const secretFile = path.join(externalDir, 'secret.txt');
+    await writeFile(secretFile, 'top-secret');
+    await symlink(secretFile, path.join(serverDir, 'world', 'leak.dat'));
+
+    await expect(
+      createSnapshotArchive(serverDir, path.join(archiveDir, 'out.tar.gz')),
+    ).rejects.toSatisfy(
+      (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+    );
   });
 });

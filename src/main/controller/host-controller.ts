@@ -17,7 +17,13 @@ import {
 } from '../../shared';
 import { getMetadataKey, getSnapshotManifestKey } from '../../shared/keys';
 import type { ConfigStore, SecretStore, WorldSecrets } from '../config';
-import { LockManager, type LockLease } from '../lock';
+import {
+  inspectRemoteLock,
+  LockHeldByOtherError,
+  LockManager,
+  type LockLease,
+  type RemoteLockInspection,
+} from '../lock';
 import {
   acceptEula as defaultAcceptEula,
   checkEula as defaultCheckEula,
@@ -233,6 +239,17 @@ function toLockSnapshot(lease: LockLease | null): LockSnapshot | null {
   };
 }
 
+function toRemoteLockSnapshot(inspection: RemoteLockInspection): LockSnapshot {
+  return {
+    ownerId: inspection.lock.ownerId,
+    ownerName: inspection.lock.ownerName,
+    epoch: inspection.lock.epoch,
+    leaseExpiresAt: inspection.lock.leaseExpiresAt,
+    state: inspection.lock.state,
+    serverDateIso: inspection.serverDate.toISOString(),
+  };
+}
+
 function decodeJson(bytes: Uint8Array): unknown {
   return JSON.parse(Buffer.from(bytes).toString('utf8'));
 }
@@ -303,6 +320,7 @@ export class HostController {
 
   private state: HostState = 'idle';
   private worldId: string | null = null;
+  private remoteLock: LockSnapshot | null = null;
   private tunnelStatus: PlayitStatus = 'stopped';
   private tunnelAddress: string | null = null;
   private drift: DriftComparison | null = null;
@@ -316,7 +334,11 @@ export class HostController {
 
   private session: ActiveSession | null = null;
   private pendingUploadOptions: StopAndUploadOptions | undefined = undefined;
+  private startInFlight = false;
+  private resolveInFlight = false;
+  private retryInFlight = false;
   private stopInFlight = false;
+  private restoreInProgress = false;
 
   constructor(options: HostControllerOptions) {
     this.configStore = options.configStore;
@@ -341,10 +363,15 @@ export class HostController {
 
   getSnapshot(): HostControllerSnapshot {
     const activeLease = this.session?.lockManager.getActiveLease() ?? this.session?.lease ?? null;
+    const lockSnapshot = this.fenced
+      ? null
+      : this.session !== null
+        ? toLockSnapshot(activeLease)
+        : this.remoteLock;
     return {
       state: this.state,
       worldId: this.worldId,
-      lock: this.fenced ? null : toLockSnapshot(activeLease),
+      lock: lockSnapshot,
       tunnelStatus: this.tunnelStatus,
       tunnelAddress: this.tunnelAddress,
       drift: this.drift,
@@ -378,14 +405,25 @@ export class HostController {
   }
 
   async startHosting(options?: StartHostingOptions): Promise<void> {
-    if (this.state !== 'idle' && this.state !== 'error') {
+    if (this.restoreInProgress) {
       throw new WorldPassError(
         'INVALID_STATE_TRANSITION',
-        `Cannot start hosting from state "${this.state}".`,
+        'Cannot start hosting while a snapshot restore is in progress.',
       );
     }
 
+    if (this.startInFlight || (this.state !== 'idle' && this.state !== 'error')) {
+      throw new WorldPassError(
+        'INVALID_STATE_TRANSITION',
+        this.startInFlight
+          ? 'A start-hosting operation is already in progress.'
+          : `Cannot start hosting from state "${this.state}".`,
+      );
+    }
+
+    this.startInFlight = true;
     this.lastError = null;
+    this.remoteLock = null;
     this.drift = null;
     this.conflict = null;
     this.stopTimedOut = false;
@@ -449,6 +487,24 @@ export class HostController {
         );
       } catch (error) {
         unsubscribeLockLost();
+        if (
+          error instanceof LockHeldByOtherError ||
+          (isWorldPassError(error) && error.code === 'LOCK_HELD_BY_OTHER')
+        ) {
+          const inspection = await inspectRemoteLock(adapter, world.worldId).catch(() => null);
+          if (inspection !== null) {
+            this.remoteLock = toRemoteLockSnapshot(inspection);
+          } else if (error instanceof LockHeldByOtherError) {
+            this.remoteLock = {
+              ownerId: 'unknown',
+              ownerName: error.details.ownerName,
+              epoch: error.details.epoch,
+              leaseExpiresAt: error.details.leaseExpiresAt,
+              state: 'hosting',
+              serverDateIso: error.details.serverDate.toISOString(),
+            };
+          }
+        }
         throw error;
       }
 
@@ -483,6 +539,12 @@ export class HostController {
             message: 'Local server.jar or mods differ from the latest cloud snapshot.',
             details: comparison,
           });
+          if (options?.allowDrift !== true) {
+            throw new WorldPassError(
+              'DRIFT_DETECTED',
+              'Local server.jar or mods differ from the latest cloud snapshot. Review drift details and explicitly allow drift to continue.',
+            );
+          }
         }
       }
 
@@ -524,6 +586,8 @@ export class HostController {
     } catch (error) {
       await this.cleanupAfterStartFailure(error);
       throw error;
+    } finally {
+      this.startInFlight = false;
     }
   }
 
@@ -535,13 +599,21 @@ export class HostController {
       );
     }
 
-    if (this.state !== 'conflict' || this.session === null || this.conflict === null) {
+    if (
+      this.resolveInFlight ||
+      this.state !== 'conflict' ||
+      this.session === null ||
+      this.conflict === null
+    ) {
       throw new WorldPassError(
         'INVALID_STATE_TRANSITION',
-        `Cannot resolve conflict from state "${this.state}".`,
+        this.resolveInFlight
+          ? 'Conflict resolution is already in progress.'
+          : `Cannot resolve conflict from state "${this.state}".`,
       );
     }
 
+    this.resolveInFlight = true;
     const { adapter, world } = this.session;
     const cloudSnapshotId = this.conflict.cloudSnapshotId;
 
@@ -555,7 +627,35 @@ export class HostController {
     } catch (error) {
       await this.cleanupAfterStartFailure(error);
       throw error;
+    } finally {
+      this.resolveInFlight = false;
     }
+  }
+
+  async cancelConflict(): Promise<void> {
+    if (this.state !== 'conflict' || this.resolveInFlight) {
+      throw new WorldPassError(
+        'INVALID_STATE_TRANSITION',
+        this.resolveInFlight
+          ? 'Cannot cancel conflict while conflict resolution is in progress.'
+          : `Cannot cancel conflict from state "${this.state}".`,
+      );
+    }
+
+    const activeSession = this.session;
+    if (activeSession !== null) {
+      const latestLease = activeSession.lockManager.getActiveLease() ?? activeSession.lease;
+      activeSession.lockManager.stopHeartbeat();
+      await activeSession.lockManager.release(latestLease).catch(() => undefined);
+      this.teardownSessionWithoutRelease();
+    }
+
+    this.conflict = null;
+    this.drift = null;
+    this.lastError = null;
+    this.stopTimedOut = false;
+    this.serverReady = false;
+    this.setState('idle');
   }
 
   async stopAndUpload(options?: StopAndUploadOptions): Promise<UploadSnapshotResult> {
@@ -612,6 +712,9 @@ export class HostController {
       } catch (error) {
         if (isWorldPassError(error) && error.code === 'LOCK_LOST') {
           this.handleLockLost(error, currentLease);
+        } else {
+          this.lastError = toErrorSummary(error);
+          this.setState('upload_failed');
         }
         throw error;
       }
@@ -631,19 +734,26 @@ export class HostController {
       );
     }
 
-    if (this.state !== 'upload_failed') {
+    if (this.retryInFlight || this.state !== 'upload_failed') {
       throw new WorldPassError(
         'INVALID_STATE_TRANSITION',
-        `Cannot retry upload from state "${this.state}".`,
+        this.retryInFlight
+          ? 'An upload retry is already in progress.'
+          : `Cannot retry upload from state "${this.state}".`,
       );
     }
 
-    const effectiveOptions = options ?? this.pendingUploadOptions;
-    this.pendingUploadOptions = effectiveOptions;
-    this.lastError = null;
-    this.setState('uploading');
+    this.retryInFlight = true;
+    try {
+      const effectiveOptions = options ?? this.pendingUploadOptions;
+      this.pendingUploadOptions = effectiveOptions;
+      this.lastError = null;
+      this.setState('uploading');
 
-    return await this.performUpload(effectiveOptions);
+      return await this.performUpload(effectiveOptions);
+    } finally {
+      this.retryInFlight = false;
+    }
   }
 
   sendCommand(command: string): void {
@@ -657,15 +767,130 @@ export class HostController {
   }
 
   async forceKill(): Promise<void> {
+    if (
+      this.state !== 'stopping' &&
+      this.state !== 'hosting' &&
+      this.state !== 'starting' &&
+      this.state !== 'fenced'
+    ) {
+      throw new WorldPassError(
+        'INVALID_STATE_TRANSITION',
+        `Cannot force kill from state "${this.state}".`,
+      );
+    }
+
+    const wasStopping = this.state === 'stopping';
     await this.runner.forceKill();
+    if (this.playit.isRunning()) {
+      await this.playit.stop().catch(() => undefined);
+    }
     this.stopTimedOut = false;
     this.serverReady = false;
+
+    if (wasStopping) {
+      this.lastError = {
+        code: 'UPLOAD_FAILED',
+        message: 'Server was force-killed after stop timeout. Retry upload to save your world.',
+      };
+      this.setState('upload_failed');
+      return;
+    }
+
     this.emitState();
   }
 
   async acceptEula(worldId?: string): Promise<void> {
     const { world } = await this.resolveWorldConfig(worldId);
     await this.acceptEulaFn(world.serverDir);
+  }
+
+  async refreshStatus(worldId?: string): Promise<HostControllerSnapshot> {
+    if (this.state !== 'idle' && this.state !== 'error') {
+      return this.getSnapshot();
+    }
+
+    let world: LocalWorldEntry;
+    try {
+      const resolved = await this.resolveWorldConfig(worldId);
+      world = resolved.world;
+    } catch {
+      this.worldId = worldId ?? null;
+      this.remoteLock = null;
+      this.latestMetadata = null;
+      this.drift = null;
+      this.emitState();
+      return this.getSnapshot();
+    }
+
+    const switchingWorlds = this.worldId !== null && this.worldId !== world.worldId;
+    this.worldId = world.worldId;
+    this.drift = null;
+    this.remoteLock = null;
+    this.latestMetadata = null;
+    if (switchingWorlds) {
+      this.lastError = null;
+      this.conflict = null;
+    }
+
+    if (world.r2 === undefined) {
+      this.emitState();
+      return this.getSnapshot();
+    }
+
+    const secrets = await this.secretStore.getWorldSecrets(world.worldId);
+    if (secrets === null) {
+      this.emitState();
+      return this.getSnapshot();
+    }
+
+    const adapter = this.createStorageAdapter(world, secrets);
+    const [lockInspection, metadata] = await Promise.all([
+      inspectRemoteLock(adapter, world.worldId).catch(() => null),
+      fetchRemoteMetadata(adapter, world.worldId).catch(() => null),
+    ]);
+
+    if (this.state === 'idle' || this.state === 'error') {
+      this.remoteLock = lockInspection !== null ? toRemoteLockSnapshot(lockInspection) : null;
+      this.latestMetadata = metadata;
+      this.emitState();
+    }
+
+    return this.getSnapshot();
+  }
+
+  async runExclusiveRestore<T>(fn: () => Promise<T>): Promise<T> {
+    if (
+      this.restoreInProgress ||
+      this.startInFlight ||
+      (this.state !== 'idle' && this.state !== 'error')
+    ) {
+      throw new WorldPassError(
+        'INVALID_STATE_TRANSITION',
+        this.restoreInProgress
+          ? 'A snapshot restore is already in progress.'
+          : `Cannot restore snapshot while host controller is in state "${this.state}". Stop hosting before restoring.`,
+      );
+    }
+
+    this.restoreInProgress = true;
+    try {
+      return await fn();
+    } finally {
+      this.restoreInProgress = false;
+    }
+  }
+
+  clearWorldScopedState(nextWorldId: string | null): void {
+    if (this.state !== 'idle' && this.state !== 'error') {
+      return;
+    }
+    this.worldId = nextWorldId;
+    this.remoteLock = null;
+    this.latestMetadata = null;
+    this.drift = null;
+    this.lastError = null;
+    this.conflict = null;
+    this.emitState();
   }
 
   async resetFromErrorOrFenced(): Promise<void> {
@@ -685,6 +910,7 @@ export class HostController {
 
     this.teardownSessionWithoutRelease();
     this.fenced = false;
+    this.remoteLock = null;
     this.lastError = null;
     this.conflict = null;
     this.drift = null;
@@ -694,11 +920,32 @@ export class HostController {
     this.setState('idle');
   }
 
+  async shutdownForQuit(): Promise<void> {
+    const tasks: Promise<unknown>[] = [];
+    if (this.playit.isRunning()) {
+      tasks.push(this.playit.stop().catch(() => undefined));
+    }
+    if (this.runner.isRunning()) {
+      tasks.push(this.runner.forceKill().catch(() => undefined));
+    }
+    if (tasks.length > 0) {
+      await Promise.allSettled(tasks);
+    }
+    this.teardownSessionWithoutRelease();
+    this.dispose();
+  }
+
   dispose(): void {
     if (this.disposed) {
       return;
     }
     this.disposed = true;
+    if (this.playit.isRunning()) {
+      void this.playit.stop().catch(() => undefined);
+    }
+    if (this.runner.isRunning()) {
+      void this.runner.forceKill().catch(() => undefined);
+    }
     this.teardownSessionWithoutRelease();
     for (const unsubscribe of this.internalUnsubscribers) {
       unsubscribe();
@@ -917,7 +1164,18 @@ export class HostController {
   private handleLockLost(error: WorldPassError, lease: LockLease): void {
     const alreadyFenced = this.fenced && this.state === 'fenced';
     this.fenced = true;
-    this.session?.lockManager.stopHeartbeat();
+    this.remoteLock = null;
+    this.serverReady = false;
+    this.stopTimedOut = false;
+    this.teardownSessionWithoutRelease();
+
+    if (this.playit.isRunning()) {
+      void this.playit.stop().catch(() => undefined);
+    }
+    if (this.runner.isRunning()) {
+      void this.runner.forceKill().catch(() => undefined);
+    }
+
     this.lastError = { code: error.code, message: error.message };
 
     if (!alreadyFenced) {
@@ -965,12 +1223,28 @@ export class HostController {
       }),
       this.runner.onExit((event) => {
         this.serverReady = false;
-        if (!event.expected && this.state === 'hosting') {
+        if (!event.expected && (this.state === 'hosting' || this.state === 'starting')) {
+          const message = `Minecraft server exited unexpectedly (code=${event.code ?? 'null'}, signal=${event.signal ?? 'null'}).`;
           this.emitWarning({
             code: 'MINECRAFT_UNEXPECTED_EXIT',
-            message: `Minecraft server exited unexpectedly (code=${event.code ?? 'null'}, signal=${event.signal ?? 'null'}).`,
+            message,
             details: event,
           });
+          if (this.playit.isRunning()) {
+            void this.playit.stop().catch(() => undefined);
+          }
+          const activeSession = this.session;
+          if (activeSession !== null) {
+            const latestLease = activeSession.lockManager.getActiveLease() ?? activeSession.lease;
+            this.teardownSessionWithoutRelease();
+            void activeSession.lockManager.release(latestLease).catch(() => undefined);
+          }
+          this.lastError = {
+            code: 'PROCESS_START_FAILED',
+            message,
+          };
+          this.setState('error');
+          return;
         }
         this.emitState();
       }),

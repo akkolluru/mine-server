@@ -8,17 +8,28 @@
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { ValidationError, WorldPassError } from '../../shared/errors';
 
 export const DEFAULT_SAVE_FLUSH_TIMEOUT_MS = 30_000;
 export const DEFAULT_STOP_TIMEOUT_MS = 60_000;
+export const DEFAULT_FORCE_KILL_TIMEOUT_MS = 5_000;
 export const DEFAULT_JAVA_DETECT_TIMEOUT_MS = 10_000;
 export const DEFAULT_HEAP_MIN_MB = 1024;
 export const DEFAULT_HEAP_MAX_MB = 2048;
 export const DEFAULT_SERVER_JAR = 'server.jar';
 
-const READY_MARKER = 'Done (';
+const MAX_LINE_BUFFER_CHARS = 65_536;
+const MAX_JAVA_PROBE_OUTPUT_BYTES = 65_536;
+const TRUNCATED_LINE_SUFFIX = ' [TRUNCATED]';
+
 const SAVE_COMPLETE_MARKER = 'Saved the game';
+const SERVER_INFO_PREFIX =
+  '(?:\\[\\d{2}:\\d{2}:\\d{2}\\]\\s+\\[[^\\]]*INFO[^\\]]*\\](?:\\s+\\[[^\\]]+\\])?:\\s+|\\[\\d{2}:\\d{2}:\\d{2}\\s+INFO\\]:\\s+|\\[\\d{2}:\\d{2}:\\d{2}\\]\\s+)';
+const READY_LINE_PATTERN = new RegExp(
+  `^(?:${SERVER_INFO_PREFIX})?Done \\([^)]+\\)! For help, type "help"`,
+);
+const SAVE_COMPLETE_LINE_PATTERN = new RegExp(`^(?:${SERVER_INFO_PREFIX})?Saved the game\\s*$`);
 
 export type SpawnFunction = (
   command: string,
@@ -58,6 +69,7 @@ export interface MinecraftRunnerOptions {
   readonly spawnFn?: SpawnFunction;
   readonly saveFlushTimeoutMs?: number;
   readonly stopTimeoutMs?: number;
+  readonly forceKillTimeoutMs?: number;
   readonly javaDetectTimeoutMs?: number;
 }
 
@@ -152,7 +164,21 @@ async function probeJavaBinary(
 
     let stdout = '';
     let stderr = '';
+    let outputBytes = 0;
     let settled = false;
+
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+
+    const appendBounded = (current: string, text: string): string => {
+      if (outputBytes >= MAX_JAVA_PROBE_OUTPUT_BYTES || text.length === 0) {
+        return current;
+      }
+      const remaining = MAX_JAVA_PROBE_OUTPUT_BYTES - outputBytes;
+      const slice = text.slice(0, remaining);
+      outputBytes += slice.length;
+      return current + slice;
+    };
 
     const timer = setTimeout(() => {
       if (settled) {
@@ -183,6 +209,9 @@ async function probeJavaBinary(
       settled = true;
       clearTimeout(timer);
 
+      stdout = appendBounded(stdout, stdoutDecoder.end());
+      stderr = appendBounded(stderr, stderrDecoder.end());
+
       if (code !== 0) {
         const reason =
           signal !== null
@@ -202,11 +231,13 @@ async function probeJavaBinary(
     };
 
     child.stdout?.on('data', (chunk: Buffer | string) => {
-      stdout += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      const text = typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk);
+      stdout = appendBounded(stdout, text);
     });
 
     child.stderr?.on('data', (chunk: Buffer | string) => {
-      stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      const text = typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
+      stderr = appendBounded(stderr, text);
     });
 
     child.once('error', (error: Error) => {
@@ -356,6 +387,7 @@ export class MinecraftRunner {
   private readonly spawnFn: SpawnFunction;
   private readonly saveFlushTimeoutMs: number;
   private readonly stopTimeoutMs: number;
+  private readonly forceKillTimeoutMs: number;
   private readonly javaDetectTimeoutMs: number;
 
   private child: ChildProcess | null = null;
@@ -372,6 +404,8 @@ export class MinecraftRunner {
 
   private stdoutBuffer = '';
   private stderrBuffer = '';
+  private stdoutDecoder = new StringDecoder('utf8');
+  private stderrDecoder = new StringDecoder('utf8');
 
   private readonly lineListeners = new Set<(event: MinecraftLogLine) => void>();
   private readonly readyListeners = new Set<() => void>();
@@ -382,10 +416,12 @@ export class MinecraftRunner {
     this.spawnFn = options.spawnFn ?? defaultSpawn;
     this.saveFlushTimeoutMs = options.saveFlushTimeoutMs ?? DEFAULT_SAVE_FLUSH_TIMEOUT_MS;
     this.stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
+    this.forceKillTimeoutMs = options.forceKillTimeoutMs ?? DEFAULT_FORCE_KILL_TIMEOUT_MS;
     this.javaDetectTimeoutMs = options.javaDetectTimeoutMs ?? DEFAULT_JAVA_DETECT_TIMEOUT_MS;
 
     assertPositiveFinite(this.saveFlushTimeoutMs, 'saveFlushTimeoutMs');
     assertPositiveFinite(this.stopTimeoutMs, 'stopTimeoutMs');
+    assertPositiveFinite(this.forceKillTimeoutMs, 'forceKillTimeoutMs');
     assertPositiveFinite(this.javaDetectTimeoutMs, 'javaDetectTimeoutMs');
   }
 
@@ -520,6 +556,10 @@ export class MinecraftRunner {
       );
     }
 
+    if (/[\r\n\0]/.test(command)) {
+      throw new ValidationError('Command must not contain newline or null characters.');
+    }
+
     const trimmed = command.trim();
     if (trimmed.length === 0) {
       throw new ValidationError('Command must not be empty.');
@@ -533,7 +573,9 @@ export class MinecraftRunner {
       );
     }
 
-    stdin.write(`${trimmed}\n`);
+    stdin.write(`${trimmed}\n`, () => {
+      // Swallow async write errors (e.g. EPIPE) when the child closes stdin concurrently.
+    });
   }
 
   async runWithSaveFlush<T>(archiveFn: () => Promise<T>): Promise<T> {
@@ -628,11 +670,51 @@ export class MinecraftRunner {
     }
 
     this.expectedShutdown = true;
+    const child = this.child;
     const exitPromise = this.exitPromise;
-    this.child.kill('SIGKILL');
 
-    if (exitPromise !== null) {
-      await exitPromise;
+    if (process.platform === 'win32' && child.pid !== undefined) {
+      try {
+        const killer = nodeSpawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+          shell: false,
+          stdio: 'ignore',
+        });
+        killer.on('error', () => {
+          // Best-effort process tree kill; ignore errors if taskkill is unavailable.
+        });
+        killer.unref?.();
+      } catch {
+        // Best-effort process tree kill; ignore spawn failures.
+      }
+    }
+
+    try {
+      child.kill('SIGKILL');
+    } catch (error) {
+      if (!isNodeError(error) || error.code !== 'ESRCH') {
+        // Process may already have exited; ignore kill errors during force termination.
+      }
+    }
+
+    if (exitPromise === null) {
+      return;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          resolve();
+        }, this.forceKillTimeoutMs);
+
+        void exitPromise.then(() => {
+          resolve();
+        });
+      });
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
     }
   }
 
@@ -644,9 +726,15 @@ export class MinecraftRunner {
     this.expectedShutdown = false;
     this.stdoutBuffer = '';
     this.stderrBuffer = '';
+    this.stdoutDecoder = new StringDecoder('utf8');
+    this.stderrDecoder = new StringDecoder('utf8');
 
     this.exitPromise = new Promise<MinecraftExitEvent>((resolve) => {
       this.resolveExitPromise = resolve;
+    });
+
+    child.stdin?.on('error', () => {
+      // Swallow EPIPE / broken pipe errors on process exit.
     });
 
     child.stdout?.on('data', (chunk: Buffer | string) => {
@@ -677,25 +765,34 @@ export class MinecraftRunner {
   }
 
   private handleStreamChunk(stream: 'stdout' | 'stderr', chunk: Buffer | string): void {
-    const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    const decoder = stream === 'stdout' ? this.stdoutDecoder : this.stderrDecoder;
+    const text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
     const combined = (stream === 'stdout' ? this.stdoutBuffer : this.stderrBuffer) + text;
 
     const parts = combined.split(/\r?\n/);
-    const remainder = parts.pop() ?? '';
+    let remainder = parts.pop() ?? '';
+
+    for (const line of parts) {
+      this.emitBoundedLine(stream, line);
+    }
+
+    if (remainder.length > MAX_LINE_BUFFER_CHARS) {
+      this.emitLine(stream, `${remainder.slice(0, MAX_LINE_BUFFER_CHARS)}${TRUNCATED_LINE_SUFFIX}`);
+      remainder = '';
+    }
 
     if (stream === 'stdout') {
       this.stdoutBuffer = remainder;
     } else {
       this.stderrBuffer = remainder;
     }
-
-    for (const line of parts) {
-      this.emitLine(stream, line);
-    }
   }
 
   private flushStreamBuffer(stream: 'stdout' | 'stderr'): void {
-    const remaining = stream === 'stdout' ? this.stdoutBuffer : this.stderrBuffer;
+    const decoder = stream === 'stdout' ? this.stdoutDecoder : this.stderrDecoder;
+    const decodedTail = decoder.end();
+    const remaining = (stream === 'stdout' ? this.stdoutBuffer : this.stderrBuffer) + decodedTail;
+
     if (stream === 'stdout') {
       this.stdoutBuffer = '';
     } else {
@@ -703,8 +800,16 @@ export class MinecraftRunner {
     }
 
     if (remaining.length > 0) {
-      this.emitLine(stream, remaining);
+      this.emitBoundedLine(stream, remaining);
     }
+  }
+
+  private emitBoundedLine(stream: 'stdout' | 'stderr', line: string): void {
+    if (line.length > MAX_LINE_BUFFER_CHARS) {
+      this.emitLine(stream, `${line.slice(0, MAX_LINE_BUFFER_CHARS)}${TRUNCATED_LINE_SUFFIX}`);
+      return;
+    }
+    this.emitLine(stream, line);
   }
 
   private emitLine(stream: 'stdout' | 'stderr', line: string): void {
@@ -718,14 +823,18 @@ export class MinecraftRunner {
       listener(event);
     }
 
-    if (!this.ready && line.includes(READY_MARKER)) {
+    if (stream !== 'stdout') {
+      return;
+    }
+
+    if (!this.ready && READY_LINE_PATTERN.test(line)) {
       this.ready = true;
       for (const listener of [...this.readyListeners]) {
         listener();
       }
     }
 
-    if (this.pendingSaveWaiter !== null && line.includes(SAVE_COMPLETE_MARKER)) {
+    if (this.pendingSaveWaiter !== null && SAVE_COMPLETE_LINE_PATTERN.test(line)) {
       const waiter = this.pendingSaveWaiter;
       this.pendingSaveWaiter = null;
       waiter.resolve();

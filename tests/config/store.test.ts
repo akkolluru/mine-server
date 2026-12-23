@@ -98,6 +98,30 @@ describe('ConfigStore & SecretStore', () => {
 
       const dirEntries = await readdir(nestedUserDataDir);
       expect(dirEntries).toEqual(['config.json']);
+
+      if (process.platform !== 'win32') {
+        const configStat = await stat(store.configPath);
+        expect(configStat.mode & 0o777).toBe(0o600);
+      }
+    });
+
+    it('serializes concurrent upsertWorld calls without clobbering updates', async () => {
+      const userDataDir = await createTempUserDataDir();
+      const store = new ConfigStore(userDataDir);
+
+      const worldIds = ['world-1', 'world-2', 'world-3', 'world-4', 'world-5'];
+      await Promise.all(
+        worldIds.map((worldId) =>
+          store.upsertWorld({
+            worldId,
+            displayName: `World ${worldId}`,
+            serverDir: `/mc/${worldId}`,
+          }),
+        ),
+      );
+
+      const loaded = await store.load();
+      expect(loaded.worlds.map((w) => w.worldId).sort()).toEqual(worldIds);
     });
 
     it('rejects invalid config on load and save with ValidationError', async () => {
@@ -344,8 +368,71 @@ describe('ConfigStore & SecretStore', () => {
     it('reports unavailable safely when createElectronSafeStorageAdapter runs outside Electron', () => {
       const adapter = createElectronSafeStorageAdapter();
       expect(adapter.isEncryptionAvailable()).toBe(false);
+      expect(adapter.getSelectedStorageBackend?.()).toBe('unknown');
       expect(() => adapter.encryptString('secret')).toThrowError(WorldPassError);
       expect(() => adapter.decryptString(Buffer.from('cipher'))).toThrowError(WorldPassError);
+    });
+
+    it('fails closed on Linux when safeStorage selects basic_text or unknown backend', async () => {
+      const platformSpy = vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');
+      try {
+        for (const unsafeBackend of ['basic_text', 'unknown']) {
+          const userDataDir = await createTempUserDataDir();
+          const adapter: SafeStorageAdapter = {
+            ...createMockSafeStorage(true),
+            getSelectedStorageBackend: () => unsafeBackend,
+          };
+          const store = new SecretStore(userDataDir, adapter);
+
+          expect(store.isAvailable()).toBe(false);
+          await expect(
+            store.setWorldSecrets('smp-2026', {
+              accessKeyId: 'key',
+              secretAccessKey: 'secret',
+            }),
+          ).rejects.toMatchObject({ code: 'KEYRING_UNAVAILABLE' });
+        }
+
+        const safeDir = await createTempUserDataDir();
+        const safeAdapter: SafeStorageAdapter = {
+          ...createMockSafeStorage(true),
+          getSelectedStorageBackend: () => 'gnome_libsecret',
+        };
+        const safeStore = new SecretStore(safeDir, safeAdapter);
+        expect(safeStore.isAvailable()).toBe(true);
+        await safeStore.setWorldSecrets('smp-2026', {
+          accessKeyId: 'key',
+          secretAccessKey: 'secret',
+        });
+        expect(await safeStore.getWorldSecrets('smp-2026')).toEqual({
+          accessKeyId: 'key',
+          secretAccessKey: 'secret',
+        });
+      } finally {
+        platformSpy.mockRestore();
+      }
+    });
+
+    it('serializes concurrent setWorldSecrets calls without losing entries', async () => {
+      const userDataDir = await createTempUserDataDir();
+      const secretStore = new SecretStore(userDataDir, createMockSafeStorage(true));
+
+      const worldIds = ['world-1', 'world-2', 'world-3', 'world-4', 'world-5'];
+      await Promise.all(
+        worldIds.map((worldId) =>
+          secretStore.setWorldSecrets(worldId, {
+            accessKeyId: `key-${worldId}`,
+            secretAccessKey: `secret-${worldId}`,
+          }),
+        ),
+      );
+
+      for (const worldId of worldIds) {
+        expect(await secretStore.getWorldSecrets(worldId)).toEqual({
+          accessKeyId: `key-${worldId}`,
+          secretAccessKey: `secret-${worldId}`,
+        });
+      }
     });
   });
 });

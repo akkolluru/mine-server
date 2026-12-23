@@ -4,7 +4,7 @@
  */
 
 import { z } from 'zod';
-import { INVITE_MIN_PASSPHRASE_LENGTH } from './constants';
+import { INVITE_MAX_INPUT_BYTES, INVITE_MIN_PASSPHRASE_LENGTH } from './constants';
 import { isWorldPassError } from './errors';
 import {
   LocalConfigSchema,
@@ -38,6 +38,9 @@ export const IPC_CHANNELS = {
   hostSendCommand: 'host:sendCommand',
   hostForceKill: 'host:forceKill',
   hostAcceptEula: 'host:acceptEula',
+  hostReset: 'host:reset',
+  hostCancelConflict: 'host:cancelConflict',
+  hostRefreshStatus: 'host:refreshStatus',
 
   // Snapshots
   snapshotsList: 'snapshots:list',
@@ -49,6 +52,7 @@ export const IPC_CHANNELS = {
   configGet: 'config:get',
   configSave: 'config:save',
   worldsSelect: 'worlds:select',
+  worldsSetSecrets: 'worlds:setSecrets',
   worldsImportInvite: 'worlds:importInvite',
   worldsExportInvite: 'worlds:exportInvite',
   dialogPickDirectory: 'dialog:pickDirectory',
@@ -68,6 +72,26 @@ export interface IpcErrorShape {
 
 export type IpcResult<T> =
   { readonly ok: true; readonly data: T } | { readonly ok: false; readonly error: IpcErrorShape };
+
+const CONTROL_CHARS_PATTERN = /[\0\r\n]/;
+
+function sanitizeInternalErrorMessage(rawMessage: string): string {
+  return rawMessage
+    .replace(/(--secret(?:=|\s+))(\S+)/gi, '$1[REDACTED]')
+    .replace(
+      /(["']?(?:secretAccessKey|accessKeyId|playitSecretKey)["']?\s*[:=]\s*["']?)([^"',\s}]+)/gi,
+      '$1[REDACTED]',
+    )
+    .replace(/\bWP1\.[A-Za-z0-9_-]+/g, 'WP1.[REDACTED]')
+    .replace(
+      /(Authorization\s*:\s*(?:AWS4-HMAC-SHA256|Bearer|Basic)\s+)([^\r\n]+)/gi,
+      '$1[REDACTED]',
+    )
+    .replace(
+      /\b(Credential|Signature|X-Amz-Security-Token|X-Amz-Credential)=([^\s&,;]+)/gi,
+      '$1=[REDACTED]',
+    );
+}
 
 /**
  * Serializes any thrown value into a safe, typed `{ code, message }` IPC error shape.
@@ -96,13 +120,13 @@ export function serializeIpcError(error: unknown): IpcErrorShape {
   if (error instanceof Error) {
     return {
       code: 'INTERNAL_ERROR',
-      message: error.message,
+      message: sanitizeInternalErrorMessage(error.message),
     };
   }
 
   return {
     code: 'INTERNAL_ERROR',
-    message: String(error),
+    message: sanitizeInternalErrorMessage(String(error)),
   };
 }
 
@@ -245,11 +269,24 @@ export const HostForceTakeoverRequestSchema = z
 
 export const HostSendCommandRequestSchema = z
   .object({
-    command: z.string().min(1),
+    command: z
+      .string()
+      .refine(
+        (value) => !CONTROL_CHARS_PATTERN.test(value),
+        'Command must not contain NUL or newline characters',
+      )
+      .pipe(z.string().trim().min(1).max(1024)),
   })
   .strict();
 
 export const HostAcceptEulaRequestSchema = z
+  .object({
+    worldId: WorldIdSchema.optional(),
+  })
+  .strict()
+  .optional();
+
+export const HostRefreshStatusRequestSchema = z
   .object({
     worldId: WorldIdSchema.optional(),
   })
@@ -295,11 +332,27 @@ export const WorldsSelectRequestSchema = z
   })
   .strict();
 
+export const WorldsSetSecretsRequestSchema = z
+  .object({
+    worldId: WorldIdSchema,
+    accessKeyId: z.string().trim().min(1).max(256),
+    secretAccessKey: z.string().trim().min(1).max(512),
+    playitSecretKey: z.string().trim().min(1).max(512).nullable().optional(),
+  })
+  .strict();
+
 export const WorldsImportInviteRequestSchema = z
   .object({
-    invite: z.string().min(1),
-    passphrase: z.string().min(1),
-    serverDir: z.string().min(1),
+    invite: z.string().min(1).max(INVITE_MAX_INPUT_BYTES),
+    passphrase: z.string().min(1).max(256),
+    serverDir: z
+      .string()
+      .min(1)
+      .max(4096)
+      .refine(
+        (value) => !CONTROL_CHARS_PATTERN.test(value),
+        'serverDir must not contain NUL or newline characters',
+      ),
     selectAfterImport: z.boolean().optional(),
   })
   .strict();
@@ -307,7 +360,7 @@ export const WorldsImportInviteRequestSchema = z
 export const WorldsExportInviteRequestSchema = z
   .object({
     worldId: WorldIdSchema.optional(),
-    passphrase: z.string().min(INVITE_MIN_PASSPHRASE_LENGTH),
+    passphrase: z.string().min(INVITE_MIN_PASSPHRASE_LENGTH).max(256),
   })
   .strict();
 
@@ -346,6 +399,7 @@ export type HostResolveConflictRequest = z.infer<typeof HostResolveConflictReque
 export type HostForceTakeoverRequest = z.infer<typeof HostForceTakeoverRequestSchema>;
 export type HostSendCommandRequest = z.infer<typeof HostSendCommandRequestSchema>;
 export type HostAcceptEulaRequest = z.infer<typeof HostAcceptEulaRequestSchema>;
+export type HostRefreshStatusRequest = z.infer<typeof HostRefreshStatusRequestSchema>;
 
 export type SnapshotsListRequest = z.infer<typeof SnapshotsListRequestSchema>;
 export type SnapshotsSetPinnedRequest = z.infer<typeof SnapshotsSetPinnedRequestSchema>;
@@ -353,6 +407,7 @@ export type SnapshotsRestoreRequest = z.infer<typeof SnapshotsRestoreRequestSche
 export type SnapshotsUpdateNoteRequest = z.infer<typeof SnapshotsUpdateNoteRequestSchema>;
 
 export type WorldsSelectRequest = z.infer<typeof WorldsSelectRequestSchema>;
+export type WorldsSetSecretsRequest = z.infer<typeof WorldsSetSecretsRequestSchema>;
 export type WorldsImportInviteRequest = z.infer<typeof WorldsImportInviteRequestSchema>;
 export type WorldsExportInviteRequest = z.infer<typeof WorldsExportInviteRequestSchema>;
 
@@ -384,6 +439,11 @@ export interface WorldPassApi {
     sendCommand(request: HostSendCommandRequest): Promise<IpcResult<void>>;
     forceKill(): Promise<IpcResult<void>>;
     acceptEula(request?: HostAcceptEulaRequest): Promise<IpcResult<void>>;
+    reset(): Promise<IpcResult<IpcHostControllerSnapshot>>;
+    cancelConflict(): Promise<IpcResult<IpcHostControllerSnapshot>>;
+    refreshStatus(
+      request?: HostRefreshStatusRequest,
+    ): Promise<IpcResult<IpcHostControllerSnapshot>>;
   };
   readonly snapshots: {
     list(request?: SnapshotsListRequest): Promise<IpcResult<SnapshotEntry[]>>;
@@ -393,6 +453,7 @@ export interface WorldPassApi {
   };
   readonly worlds: {
     selectWorld(request: WorldsSelectRequest): Promise<IpcResult<LocalConfig>>;
+    setSecrets(request: WorldsSetSecretsRequest): Promise<IpcResult<void>>;
     importInvite(request: WorldsImportInviteRequest): Promise<IpcResult<IpcImportedWorldResult>>;
     exportInvite(request: WorldsExportInviteRequest): Promise<IpcResult<IpcExportInviteResult>>;
   };

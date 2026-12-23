@@ -23,6 +23,8 @@ function renderDashboard(overrides?: Partial<DashboardViewProps>) {
   const onStopHosting = vi.fn();
   const onRetryUpload = vi.fn();
   const onRequestForceTakeover = vi.fn();
+  const onResetSession = vi.fn();
+  const onOpenForceKill = vi.fn();
   const onOpenConflict = vi.fn();
   const onOpenDrift = vi.fn();
   const onCopyAddress = vi.fn();
@@ -36,6 +38,8 @@ function renderDashboard(overrides?: Partial<DashboardViewProps>) {
     onStopHosting,
     onRetryUpload,
     onRequestForceTakeover,
+    onResetSession,
+    onOpenForceKill,
     onOpenConflict,
     onOpenDrift,
     onCopyAddress,
@@ -50,6 +54,8 @@ function renderDashboard(overrides?: Partial<DashboardViewProps>) {
       onStopHosting,
       onRetryUpload,
       onRequestForceTakeover,
+      onResetSession,
+      onOpenForceKill,
       onOpenConflict,
       onOpenDrift,
       onCopyAddress,
@@ -190,7 +196,7 @@ describe('DashboardView', () => {
     expect(callbacks.onRetryUpload).toHaveBeenCalledTimes(1);
   });
 
-  it('renders fenced state with warning and Start Hosting action', () => {
+  it('renders fenced state with warning and Reset Session action', () => {
     const snapshot = buildSnapshot({
       state: 'fenced',
       lastError: {
@@ -203,11 +209,27 @@ describe('DashboardView', () => {
 
     expect(screen.getByTestId('dashboard-status-badge')).toHaveTextContent('Fenced');
     expect(screen.getByText(/Lock lost — session fenced/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Start Hosting' })).not.toBeInTheDocument();
 
-    const startBtn = screen.getByRole('button', { name: 'Start Hosting' });
-    expect(startBtn).toBeEnabled();
-    fireEvent.click(startBtn);
-    expect(callbacks.onStartHosting).toHaveBeenCalledTimes(1);
+    const resetBtn = screen.getByRole('button', { name: 'Reset Session' });
+    expect(resetBtn).toBeEnabled();
+    fireEvent.click(resetBtn);
+    expect(callbacks.onResetSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders Force Kill Server escape hatch when stopping and stopTimedOut is true', () => {
+    const snapshot = buildSnapshot({
+      state: 'stopping',
+      stopTimedOut: true,
+    });
+
+    const { callbacks } = renderDashboard({ snapshot });
+
+    expect(screen.getByRole('button', { name: 'Stopping Server...' })).toBeDisabled();
+    const forceKillBtn = screen.getByRole('button', { name: 'Force Kill Server' });
+    expect(forceKillBtn).toBeEnabled();
+    fireEvent.click(forceKillBtn);
+    expect(callbacks.onOpenForceKill).toHaveBeenCalledTimes(1);
   });
 
   it('renders conflict state and triggers onOpenConflict', () => {
@@ -292,7 +314,7 @@ describe('DashboardView', () => {
     expect(callbacks.onOpenDrift).toHaveBeenCalledTimes(1);
   });
 
-  it('copies tunnel address via onCopyAddress or navigator.clipboard fallback', () => {
+  it('copies tunnel address via onCopyAddress or navigator.clipboard fallback and handles clipboard failure', async () => {
     const address = 'smp-friends.gl.joinmc.link';
     const { callbacks, unmount } = renderDashboard({
       snapshot: buildSnapshot({
@@ -303,13 +325,42 @@ describe('DashboardView', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Copy Address' }));
     expect(callbacks.onCopyAddress).toHaveBeenCalledWith(address);
-    expect(screen.getByRole('button', { name: 'Copied' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Copied' })).toBeInTheDocument();
 
     unmount();
 
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', {
       value: { writeText },
+      configurable: true,
+    });
+
+    const view2 = render(
+      <DashboardView
+        snapshot={buildSnapshot({
+          tunnelStatus: 'connected',
+          tunnelAddress: address,
+        })}
+        activeWorld={ACTIVE_WORLD}
+        clientId={LOCAL_CLIENT_ID}
+        lastSnapshotAtMs={Date.now()}
+        onStartHosting={vi.fn()}
+        onStopHosting={vi.fn()}
+        onRetryUpload={vi.fn()}
+        onRequestForceTakeover={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy Address' }));
+    expect(writeText).toHaveBeenCalledWith(address);
+    expect(await screen.findByRole('button', { name: 'Copied' })).toBeInTheDocument();
+
+    view2.unmount();
+
+    // Clipboard failure must not show "Copied"
+    const failingWriteText = vi.fn().mockRejectedValue(new Error('Clipboard permission denied'));
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: failingWriteText },
       configurable: true,
     });
 
@@ -329,8 +380,12 @@ describe('DashboardView', () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: 'Copy Address' }));
-    expect(writeText).toHaveBeenCalledWith(address);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Copy Address' }));
+    });
+    expect(failingWriteText).toHaveBeenCalledWith(address);
+    expect(screen.getByRole('button', { name: 'Copy Address' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Copied' })).not.toBeInTheDocument();
   });
 
   it('ticks R2 lease countdown every second and cleans up interval on unmount', () => {

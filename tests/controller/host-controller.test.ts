@@ -12,7 +12,7 @@ import {
   type MinecraftRunnerLike,
   type PlayitManagerLike,
 } from '../../src/main/controller';
-import { LockManager } from '../../src/main/lock';
+import { inspectRemoteLock, LockManager } from '../../src/main/lock';
 import type {
   JavaDetectionResult,
   MinecraftExitEvent,
@@ -198,6 +198,14 @@ class FakeMinecraftRunner implements MinecraftRunnerLike {
     this.ready = true;
     for (const listener of [...this.readyListeners]) {
       listener();
+    }
+  }
+
+  emitUnexpectedExit(code: number | null = 1, signal: NodeJS.Signals | null = null): void {
+    this.running = false;
+    this.ready = false;
+    for (const listener of [...this.exitListeners]) {
+      listener({ code, signal, expected: false });
     }
   }
 }
@@ -529,10 +537,8 @@ describe('HostController', () => {
     expect(metadata.latestSnapshotId).toBe('snap-test-1');
     expect(metadata.latestEpoch).toBe(1);
 
-    // Verify lock released
-    await expect(storage.getObject(getLockKey(worldId))).rejects.toMatchObject({
-      code: 'STORAGE_NOT_FOUND',
-    });
+    // Verify lock released (tombstoned as released, so inspectRemoteLock returns null)
+    expect(await inspectRemoteLock(storage, worldId)).toBeNull();
 
     // Verify ConfigStore updated with sync state
     const updatedConfig = await configStore.load();
@@ -660,12 +666,18 @@ describe('HostController', () => {
       });
       await bobLock.acquire();
 
-      // Alice tries without force -> LOCK_HELD_BY_OTHER
+      // Alice tries without force -> LOCK_HELD_BY_OTHER and remoteLock populated for ForceTakeoverModal
       await expect(controller.startHosting()).rejects.toMatchObject({
         code: 'LOCK_HELD_BY_OTHER',
       });
       expect(controller.getSnapshot().state).toBe('error');
       expect(controller.getSnapshot().lastError?.code).toBe('LOCK_HELD_BY_OTHER');
+      expect(controller.getSnapshot().lock).toMatchObject({
+        ownerId: 'client-bob',
+        ownerName: 'Bob',
+        epoch: 1,
+        state: 'hosting',
+      });
 
       // Alice retries with force: true -> succeeds with epoch 2
       await controller.startHosting({ force: true });
@@ -677,8 +689,8 @@ describe('HostController', () => {
     });
   });
 
-  it('emits DRIFT_DETECTED warning when local server.jar or mods differ from remote metadata', async () => {
-    const { controller, storage, worldId } = await setupHarness({
+  it('gates launch on DRIFT_DETECTED by default (releasing lock) and proceeds when allowDrift: true', async () => {
+    const { controller, storage, runner, playit, worldId } = await setupHarness({
       serverJarContent: 'local-server-jar-v2',
       mods: { 'mod-a.jar': 'v2-changed', 'mod-c.jar': 'new-mod' },
       lastSyncedSnapshotId: 'snap-1',
@@ -699,9 +711,10 @@ describe('HostController', () => {
     const warnings: HostWarning[] = [];
     controller.onWarning((w) => warnings.push(w));
 
-    await controller.startHosting();
-
-    expect(controller.getSnapshot().state).toBe('hosting');
+    // Default startHosting() must gate launch, release lock, and set error state
+    await expect(controller.startHosting()).rejects.toMatchObject({ code: 'DRIFT_DETECTED' });
+    expect(controller.getSnapshot().state).toBe('error');
+    expect(controller.getSnapshot().lastError?.code).toBe('DRIFT_DETECTED');
     expect(controller.getSnapshot().drift).toEqual({
       matches: false,
       jarChanged: true,
@@ -710,6 +723,17 @@ describe('HostController', () => {
       changedMods: ['mod-a.jar'],
     });
     expect(warnings.some((w) => w.code === 'DRIFT_DETECTED')).toBe(true);
+    expect(runner.startCalls).toHaveLength(0);
+    expect(playit.startCalls).toHaveLength(0);
+    expect(await inspectRemoteLock(storage, worldId)).toBeNull();
+
+    // Explicit allowDrift: true still emits warning and proceeds to hosting
+    warnings.length = 0;
+    await controller.startHosting({ allowDrift: true });
+    expect(controller.getSnapshot().state).toBe('hosting');
+    expect(warnings.some((w) => w.code === 'DRIFT_DETECTED')).toBe(true);
+    expect(runner.startCalls).toHaveLength(1);
+    expect(playit.startCalls).toHaveLength(1);
 
     controller.dispose();
   });
@@ -848,9 +872,7 @@ describe('HostController', () => {
     expect(controller.getSnapshot().lock).toBeNull();
 
     // Lock released from storage
-    await expect(innerStorage.getObject(getLockKey(worldId))).rejects.toMatchObject({
-      code: 'STORAGE_NOT_FOUND',
-    });
+    expect(await inspectRemoteLock(innerStorage, worldId)).toBeNull();
 
     // ConfigStore sync state updated
     const cfg = await configStore.load();
@@ -862,7 +884,7 @@ describe('HostController', () => {
   it('transitions to fenced on LOCK_LOST from heartbeat and blocks further uploads', async () => {
     const now = () => new Date('2026-05-01T12:00:00.000Z');
     const storage = new InMemoryStorageAdapter({ now });
-    const { controller, worldId } = await setupHarness({
+    const { controller, runner, playit, worldId } = await setupHarness({
       storage,
       now,
       lockHeartbeatIntervalMs: 25,
@@ -881,7 +903,9 @@ describe('HostController', () => {
     });
 
     await controller.startHosting();
+    runner.emitReady();
     expect(controller.getSnapshot().state).toBe('hosting');
+    expect(controller.getSnapshot().serverReady).toBe(true);
 
     // Bob force-steals the lock mid-session
     const bobLock = new LockManager({
@@ -898,6 +922,11 @@ describe('HostController', () => {
 
     expect(controller.getSnapshot().state).toBe('fenced');
     expect(controller.getSnapshot().lock).toBeNull();
+    expect(controller.getSnapshot().serverReady).toBe(false);
+    // Fencing must immediately kill split-brain Minecraft & playit processes
+    expect(runner.forceKillCalls).toBe(1);
+    expect(runner.isRunning()).toBe(false);
+    expect(playit.isRunning()).toBe(false);
     expect(warnings.some((w) => w.code === 'LOCK_LOST')).toBe(true);
 
     // Subsequent upload attempts are blocked
@@ -921,8 +950,8 @@ describe('HostController', () => {
     controller.dispose();
   });
 
-  it('handles STOP_TIMEOUT without auto-killing and supports explicit forceKill()', async () => {
-    const { controller, runner } = await setupHarness();
+  it('handles STOP_TIMEOUT without auto-killing, transitions to upload_failed on forceKill(), and completes via retryUpload()', async () => {
+    const { controller, runner, playit } = await setupHarness();
     const warnings: HostWarning[] = [];
     controller.onWarning((w) => warnings.push(w));
 
@@ -939,16 +968,21 @@ describe('HostController', () => {
     expect(runner.forceKillCalls).toBe(0);
     expect(warnings.some((w) => w.code === 'STOP_TIMEOUT')).toBe(true);
 
-    // Explicit forceKill() terminates the process and clears stopTimedOut
+    // Explicit forceKill() terminates runner & playit, preserves lock, and transitions to 'upload_failed'
     await controller.forceKill();
     expect(runner.forceKillCalls).toBe(1);
     expect(runner.isRunning()).toBe(false);
+    expect(playit.isRunning()).toBe(false);
     expect(controller.getSnapshot().stopTimedOut).toBe(false);
+    expect(controller.getSnapshot().state).toBe('upload_failed');
+    expect(controller.getSnapshot().lock).not.toBeNull();
+    expect(controller.getSnapshot().lastError?.code).toBe('UPLOAD_FAILED');
 
-    // Now stopAndUpload() from 'stopping' completes upload and returns to 'idle'
-    const result = await controller.stopAndUpload();
+    // Now retryUpload() completes upload, releases lock, and returns to 'idle'
+    const result = await controller.retryUpload();
     expect(result.entry.snapshotId).toBe('snap-test-1');
     expect(controller.getSnapshot().state).toBe('idle');
+    expect(controller.getSnapshot().lock).toBeNull();
 
     controller.dispose();
   });
@@ -981,23 +1015,31 @@ describe('HostController', () => {
     const innerStorage = new InMemoryStorageAdapter({
       now: () => new Date('2026-05-01T12:00:00.000Z'),
     });
-    let failLockDelete = true;
+    let failLockRelease = true;
 
-    const storageWithFailingDelete: StorageAdapter = {
+    const storageWithFailingRelease: StorageAdapter = {
       getObject: (key, opts) => innerStorage.getObject(key, opts),
       headObject: (key, opts) => innerStorage.headObject(key, opts),
-      putObject: (key, body, opts) => innerStorage.putObject(key, body, opts),
+      putObject: (key, body, opts) => {
+        if (failLockRelease && key.endsWith('/lock.json')) {
+          const text = Buffer.from(body).toString('utf8');
+          if (text.includes('"state":"released"')) {
+            return Promise.reject(new WorldPassError('STORAGE_ERROR', 'Transient release failure'));
+          }
+        }
+        return innerStorage.putObject(key, body, opts);
+      },
       listObjects: (prefix, opts) => innerStorage.listObjects(prefix, opts),
       getServerTime: (opts) => innerStorage.getServerTime(opts),
       deleteObject: (key, opts) => {
-        if (failLockDelete && key.endsWith('/lock.json')) {
+        if (failLockRelease && key.endsWith('/lock.json')) {
           return Promise.reject(new WorldPassError('STORAGE_ERROR', 'Transient delete failure'));
         }
         return innerStorage.deleteObject(key, opts);
       },
     };
 
-    const { controller } = await setupHarness({ storage: storageWithFailingDelete });
+    const { controller } = await setupHarness({ storage: storageWithFailingRelease });
     const warnings: HostWarning[] = [];
     controller.onWarning((w) => warnings.push(w));
 
@@ -1011,7 +1053,7 @@ describe('HostController', () => {
     expect(warnings.some((w) => w.code === 'LOCK_RELEASE_FAILED')).toBe(true);
 
     // Controller can cleanly start a new session afterwards
-    failLockDelete = false;
+    failLockRelease = false;
     await controller.startHosting({ force: true });
     expect(controller.getSnapshot().state).toBe('hosting');
     expect(controller.getSnapshot().lock?.epoch).toBe(2);
@@ -1116,6 +1158,184 @@ describe('HostController', () => {
       JSON.parse(Buffer.from(manifestObj.body).toString('utf8')),
     );
     expect(manifest.snapshots).toHaveLength(1);
+
+    controller.dispose();
+  });
+
+  it('transitions to upload_failed instead of wedging in stopping when lock setState(uploading) fails transiently', async () => {
+    const innerStorage = new InMemoryStorageAdapter({
+      now: () => new Date('2026-05-01T12:00:00.000Z'),
+    });
+    let failLockUpdate = false;
+
+    const flakyStorage: StorageAdapter = {
+      getObject: (key, opts) => innerStorage.getObject(key, opts),
+      headObject: (key, opts) => innerStorage.headObject(key, opts),
+      deleteObject: (key, opts) => innerStorage.deleteObject(key, opts),
+      listObjects: (prefix, opts) => innerStorage.listObjects(prefix, opts),
+      getServerTime: (opts) => innerStorage.getServerTime(opts),
+      putObject: (key, body, opts) => {
+        if (failLockUpdate && key.endsWith('/lock.json')) {
+          return Promise.reject(new WorldPassError('STORAGE_ERROR', 'Transient R2 503'));
+        }
+        return innerStorage.putObject(key, body, opts);
+      },
+    };
+
+    const { controller } = await setupHarness({ storage: flakyStorage });
+    await controller.startHosting();
+
+    failLockUpdate = true;
+    await expect(controller.stopAndUpload()).rejects.toMatchObject({ code: 'STORAGE_ERROR' });
+    expect(controller.getSnapshot().state).toBe('upload_failed');
+    expect(controller.getSnapshot().lock).not.toBeNull();
+
+    failLockUpdate = false;
+    const retryResult = await controller.retryUpload();
+    expect(retryResult.entry.snapshotId).toBe('snap-test-1');
+    expect(controller.getSnapshot().state).toBe('idle');
+
+    controller.dispose();
+  });
+
+  it('stops playit, releases lock without uploading, and enters error on unexpected Minecraft exit', async () => {
+    const { controller, runner, playit, storage, worldId } = await setupHarness();
+    const warnings: HostWarning[] = [];
+    controller.onWarning((w) => warnings.push(w));
+
+    await controller.startHosting();
+    expect(controller.getSnapshot().state).toBe('hosting');
+
+    runner.emitUnexpectedExit(137, null);
+    // Allow best-effort async lock release to settle
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(controller.getSnapshot().state).toBe('error');
+    expect(controller.getSnapshot().lastError?.code).toBe('PROCESS_START_FAILED');
+    expect(controller.getSnapshot().lock).toBeNull();
+    expect(playit.isRunning()).toBe(false);
+    expect(warnings.some((w) => w.code === 'MINECRAFT_UNEXPECTED_EXIT')).toBe(true);
+    expect(await inspectRemoteLock(storage, worldId)).toBeNull();
+    // Must NOT have uploaded a crashed snapshot
+    await expect(storage.getObject(getSnapshotManifestKey(worldId))).rejects.toMatchObject({
+      code: 'STORAGE_NOT_FOUND',
+    });
+
+    controller.dispose();
+  });
+
+  it('supports cancelConflict() by releasing lock and returning to idle', async () => {
+    const { controller, storage, worldId } = await setupHarness({
+      worldContent: 'local-conflict-world',
+      lastSyncedSnapshotId: 'snap-old',
+      lastSyncedEpoch: 1,
+    });
+
+    await seedCloudSnapshot({
+      storage,
+      worldId,
+      snapshotId: 'snap-cloud-2',
+      epoch: 2,
+      createdBy: 'Bob',
+      worldContent: 'cloud-conflict-world',
+    });
+
+    await expect(controller.cancelConflict()).rejects.toMatchObject({
+      code: 'INVALID_STATE_TRANSITION',
+    });
+
+    await controller.startHosting();
+    expect(controller.getSnapshot().state).toBe('conflict');
+
+    await controller.cancelConflict();
+    expect(controller.getSnapshot().state).toBe('idle');
+    expect(controller.getSnapshot().conflict).toBeNull();
+    expect(controller.getSnapshot().lock).toBeNull();
+    expect(await inspectRemoteLock(storage, worldId)).toBeNull();
+
+    controller.dispose();
+  });
+
+  it('inspects remote lock & metadata via refreshStatus() and clears stale fields safely', async () => {
+    const now = () => new Date('2026-05-01T12:00:00.000Z');
+    const storage = new InMemoryStorageAdapter({ now });
+    const { controller, worldId } = await setupHarness({ storage, now });
+
+    await seedCloudSnapshot({
+      storage,
+      worldId,
+      snapshotId: 'snap-meta-1',
+      epoch: 1,
+      createdBy: 'Bob',
+      worldContent: 'meta-world',
+    });
+
+    const bobLock = new LockManager({
+      storage,
+      worldId,
+      ownerId: 'client-bob',
+      ownerName: 'Bob',
+    });
+    await bobLock.acquire();
+
+    const snap = await controller.refreshStatus();
+    expect(snap.worldId).toBe(worldId);
+    expect(snap.lock).toMatchObject({
+      ownerId: 'client-bob',
+      ownerName: 'Bob',
+      epoch: 1,
+      state: 'hosting',
+    });
+    expect(snap.latestMetadata?.latestSnapshotId).toBe('snap-meta-1');
+
+    controller.clearWorldScopedState(null);
+    expect(controller.getSnapshot().worldId).toBeNull();
+    expect(controller.getSnapshot().lock).toBeNull();
+    expect(controller.getSnapshot().latestMetadata).toBeNull();
+
+    controller.dispose();
+  });
+
+  it('kills running child processes on dispose() and shutdownForQuit() and guards forceKill() states', async () => {
+    const { controller, runner, playit } = await setupHarness();
+
+    await expect(controller.forceKill()).rejects.toMatchObject({
+      code: 'INVALID_STATE_TRANSITION',
+    });
+
+    await controller.startHosting();
+    expect(runner.isRunning()).toBe(true);
+    expect(playit.isRunning()).toBe(true);
+
+    await controller.shutdownForQuit();
+    expect(runner.isRunning()).toBe(false);
+    expect(playit.isRunning()).toBe(false);
+    expect(runner.forceKillCalls).toBe(1);
+    expect(playit.stopCalls).toBe(1);
+  });
+
+  it('coordinates runExclusiveRestore() against startHosting() and concurrent restores', async () => {
+    const { controller } = await setupHarness();
+
+    let releaseRestore!: () => void;
+    const restoreGate = new Promise<void>((resolve) => {
+      releaseRestore = resolve;
+    });
+
+    const restorePromise = controller.runExclusiveRestore(async () => {
+      await restoreGate;
+      return 'restored';
+    });
+
+    await expect(controller.startHosting()).rejects.toMatchObject({
+      code: 'INVALID_STATE_TRANSITION',
+    });
+    await expect(controller.runExclusiveRestore(async () => 'dup')).rejects.toMatchObject({
+      code: 'INVALID_STATE_TRANSITION',
+    });
+
+    releaseRestore();
+    expect(await restorePromise).toBe('restored');
 
     controller.dispose();
   });

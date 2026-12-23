@@ -61,10 +61,23 @@ export function SettingsView({
   const [newServerDir, setNewServerDir] = useState('');
   const [newJavaPath, setNewJavaPath] = useState('');
   const [newPlayitPath, setNewPlayitPath] = useState('');
+  const [newHeapMinMb, setNewHeapMinMb] = useState('');
+  const [newHeapMaxMb, setNewHeapMaxMb] = useState('');
   const [newR2AccountId, setNewR2AccountId] = useState('');
   const [newR2Bucket, setNewR2Bucket] = useState('');
+  const [newR2AccessKeyId, setNewR2AccessKeyId] = useState('');
+  const [newR2SecretAccessKey, setNewR2SecretAccessKey] = useState('');
+  const [newPlayitSecretKey, setNewPlayitSecretKey] = useState('');
   const [worldBusy, setWorldBusy] = useState(false);
   const [worldFeedback, setWorldFeedback] = useState<FeedbackState | null>(null);
+
+  // Configure / Update Credentials state
+  const [credWorldSelection, setCredWorldSelection] = useState<string | null>(null);
+  const [credAccessKeyId, setCredAccessKeyId] = useState('');
+  const [credSecretAccessKey, setCredSecretAccessKey] = useState('');
+  const [credPlayitSecretKey, setCredPlayitSecretKey] = useState('');
+  const [credBusy, setCredBusy] = useState(false);
+  const [credFeedback, setCredFeedback] = useState<FeedbackState | null>(null);
 
   // Import Invite state
   const [importInviteValue, setImportInviteValue] = useState('');
@@ -86,6 +99,8 @@ export function SettingsView({
     config?.worlds.find((world) => world.worldId === config.activeWorldId) ?? null;
   const effectiveExportWorldId =
     exportWorldSelection ?? config?.activeWorldId ?? config?.worlds[0]?.worldId ?? '';
+  const effectiveCredWorldId =
+    credWorldSelection ?? config?.activeWorldId ?? config?.worlds[0]?.worldId ?? '';
 
   const notify = (message: string): void => {
     onNotify?.(message);
@@ -190,48 +205,154 @@ export function SettingsView({
 
   // --- Native Pickers ---
   const handlePickAddServerDir = async (): Promise<void> => {
-    const result = await window.worldpass.config.pickDirectory({
-      title: 'Select Minecraft Server Folder',
-    });
-    if (result.ok && result.data !== null) {
-      setNewServerDir(result.data);
+    try {
+      const result = await window.worldpass.config.pickDirectory({
+        title: 'Select Minecraft Server Folder',
+      });
+      if (!result.ok) {
+        setWorldFeedback({ kind: 'error', message: result.error.message });
+        return;
+      }
+      if (result.data !== null) {
+        setNewServerDir(result.data);
+      }
+    } catch (error) {
+      setWorldFeedback({
+        kind: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
     }
   };
 
   const handlePickJavaPath = async (): Promise<void> => {
-    const result = await window.worldpass.config.pickFile({
-      title: 'Select Java Executable',
-    });
-    if (result.ok && result.data !== null) {
-      setNewJavaPath(result.data);
+    try {
+      const result = await window.worldpass.config.pickFile({
+        title: 'Select Java Executable',
+      });
+      if (!result.ok) {
+        setWorldFeedback({ kind: 'error', message: result.error.message });
+        return;
+      }
+      if (result.data !== null) {
+        setNewJavaPath(result.data);
+      }
+    } catch (error) {
+      setWorldFeedback({
+        kind: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
     }
   };
 
   const handlePickPlayitPath = async (): Promise<void> => {
-    const result = await window.worldpass.config.pickFile({
-      title: 'Select playit.gg Executable',
-    });
-    if (result.ok && result.data !== null) {
-      setNewPlayitPath(result.data);
+    try {
+      const result = await window.worldpass.config.pickFile({
+        title: 'Select playit.gg Executable',
+      });
+      if (!result.ok) {
+        setWorldFeedback({ kind: 'error', message: result.error.message });
+        return;
+      }
+      if (result.data !== null) {
+        setNewPlayitPath(result.data);
+      }
+    } catch (error) {
+      setWorldFeedback({
+        kind: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
     }
   };
 
   const handlePickInviteFile = async (): Promise<void> => {
-    const result = await window.worldpass.config.pickFile({
-      title: 'Select .worldpass Invite File',
-      filters: [{ name: 'WorldPass Invite', extensions: ['worldpass', 'txt'] }],
-    });
-    if (result.ok && result.data !== null) {
-      setImportInviteValue(result.data);
+    try {
+      const result = await window.worldpass.config.pickFile({
+        title: 'Select .worldpass Invite File',
+        filters: [{ name: 'WorldPass Invite', extensions: ['worldpass', 'txt'] }],
+      });
+      if (!result.ok) {
+        setImportFeedback({ kind: 'error', message: result.error.message });
+        return;
+      }
+      if (result.data !== null) {
+        setImportInviteValue(result.data);
+      }
+    } catch (error) {
+      setImportFeedback({
+        kind: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
     }
   };
 
   const handlePickImportServerDir = async (): Promise<void> => {
-    const result = await window.worldpass.config.pickDirectory({
-      title: 'Select Local Server Folder',
-    });
-    if (result.ok && result.data !== null) {
-      setImportServerDir(result.data);
+    try {
+      const result = await window.worldpass.config.pickDirectory({
+        title: 'Select Local Server Folder',
+      });
+      if (!result.ok) {
+        setImportFeedback({ kind: 'error', message: result.error.message });
+        return;
+      }
+      if (result.data !== null) {
+        setImportServerDir(result.data);
+      }
+    } catch (error) {
+      setImportFeedback({
+        kind: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  // --- Configure / Update Credentials ---
+  const handleSaveCredentials = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault();
+    if (effectiveCredWorldId.length === 0) {
+      setCredFeedback({ kind: 'error', message: 'Select a world to configure credentials.' });
+      return;
+    }
+
+    const trimmedAccessKeyId = credAccessKeyId.trim();
+    const trimmedSecretAccessKey = credSecretAccessKey.trim();
+    const trimmedPlayitSecretKey = credPlayitSecretKey.trim();
+
+    if (trimmedAccessKeyId.length === 0 || trimmedSecretAccessKey.length === 0) {
+      setCredFeedback({
+        kind: 'error',
+        message: 'Both R2 Access Key ID and R2 Secret Access Key are required.',
+      });
+      return;
+    }
+
+    setCredBusy(true);
+    setCredFeedback(null);
+    try {
+      const result = await window.worldpass.worlds.setSecrets({
+        worldId: effectiveCredWorldId,
+        accessKeyId: trimmedAccessKeyId,
+        secretAccessKey: trimmedSecretAccessKey,
+        ...(trimmedPlayitSecretKey.length > 0 ? { playitSecretKey: trimmedPlayitSecretKey } : {}),
+      });
+      if (!result.ok) {
+        setCredFeedback({ kind: 'error', message: result.error.message });
+        return;
+      }
+      setCredAccessKeyId('');
+      setCredSecretAccessKey('');
+      setCredPlayitSecretKey('');
+      setCredFeedback({
+        kind: 'success',
+        message: `Saved credentials for "${effectiveCredWorldId}" to OS keyring.`,
+      });
+      notify(`Saved credentials for "${effectiveCredWorldId}".`);
+    } catch (error) {
+      setCredFeedback({
+        kind: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setCredBusy(false);
     }
   };
 
@@ -248,8 +369,13 @@ export function SettingsView({
     const trimmedDisplayName = newDisplayName.trim();
     const trimmedJavaPath = newJavaPath.trim();
     const trimmedPlayitPath = newPlayitPath.trim();
+    const trimmedHeapMin = newHeapMinMb.trim();
+    const trimmedHeapMax = newHeapMaxMb.trim();
     const trimmedAccountId = newR2AccountId.trim();
     const trimmedBucket = newR2Bucket.trim();
+    const trimmedAccessKeyId = newR2AccessKeyId.trim();
+    const trimmedSecretAccessKey = newR2SecretAccessKey.trim();
+    const trimmedPlayitSecretKey = newPlayitSecretKey.trim();
 
     if (!isValidWorldId(trimmedWorldId)) {
       setWorldFeedback({
@@ -272,10 +398,74 @@ export function SettingsView({
       return;
     }
 
+    let parsedHeapMin: number | undefined;
+    if (trimmedHeapMin.length > 0) {
+      const value = Number(trimmedHeapMin);
+      if (!Number.isInteger(value) || value < 128 || value > 131072) {
+        setWorldFeedback({
+          kind: 'error',
+          message: 'Minimum heap (MB) must be an integer between 128 and 131072.',
+        });
+        return;
+      }
+      parsedHeapMin = value;
+    }
+
+    let parsedHeapMax: number | undefined;
+    if (trimmedHeapMax.length > 0) {
+      const value = Number(trimmedHeapMax);
+      if (!Number.isInteger(value) || value < 256 || value > 131072) {
+        setWorldFeedback({
+          kind: 'error',
+          message: 'Maximum heap (MB) must be an integer between 256 and 131072.',
+        });
+        return;
+      }
+      parsedHeapMax = value;
+    }
+
+    if (
+      parsedHeapMin !== undefined &&
+      parsedHeapMax !== undefined &&
+      parsedHeapMin > parsedHeapMax
+    ) {
+      setWorldFeedback({
+        kind: 'error',
+        message: 'Minimum heap (MB) must be less than or equal to maximum heap (MB).',
+      });
+      return;
+    }
+
     if (trimmedAccountId.length > 0 !== trimmedBucket.length > 0) {
       setWorldFeedback({
         kind: 'error',
         message: 'Provide both R2 Account ID and R2 Bucket Name, or leave both blank.',
+      });
+      return;
+    }
+
+    if (trimmedAccessKeyId.length > 0 !== trimmedSecretAccessKey.length > 0) {
+      setWorldFeedback({
+        kind: 'error',
+        message: 'Provide both R2 Access Key ID and R2 Secret Access Key, or leave both blank.',
+      });
+      return;
+    }
+
+    const hasR2Secrets = trimmedAccessKeyId.length > 0 && trimmedSecretAccessKey.length > 0;
+    if (trimmedPlayitSecretKey.length > 0 && !hasR2Secrets) {
+      setWorldFeedback({
+        kind: 'error',
+        message:
+          'Provide R2 Access Key ID and R2 Secret Access Key along with playit.gg Secret Key.',
+      });
+      return;
+    }
+
+    if (hasR2Secrets && (trimmedAccountId.length === 0 || trimmedBucket.length === 0)) {
+      setWorldFeedback({
+        kind: 'error',
+        message: 'Provide R2 Account ID and R2 Bucket Name when saving R2 credentials.',
       });
       return;
     }
@@ -286,6 +476,8 @@ export function SettingsView({
       ...(trimmedDisplayName.length > 0 ? { displayName: trimmedDisplayName } : {}),
       ...(trimmedJavaPath.length > 0 ? { javaPath: trimmedJavaPath } : {}),
       ...(trimmedPlayitPath.length > 0 ? { playitPath: trimmedPlayitPath } : {}),
+      ...(parsedHeapMin !== undefined ? { heapMinMb: parsedHeapMin } : {}),
+      ...(parsedHeapMax !== undefined ? { heapMaxMb: parsedHeapMax } : {}),
       ...(trimmedAccountId.length > 0 && trimmedBucket.length > 0
         ? { r2: { accountId: trimmedAccountId, bucket: trimmedBucket } }
         : {}),
@@ -306,14 +498,53 @@ export function SettingsView({
         return;
       }
       onConfigUpdated(result.data);
+
+      if (hasR2Secrets) {
+        const secretsResult = await window.worldpass.worlds.setSecrets({
+          worldId: entry.worldId,
+          accessKeyId: trimmedAccessKeyId,
+          secretAccessKey: trimmedSecretAccessKey,
+          ...(trimmedPlayitSecretKey.length > 0 ? { playitSecretKey: trimmedPlayitSecretKey } : {}),
+        });
+        setNewR2AccessKeyId('');
+        setNewR2SecretAccessKey('');
+        setNewPlayitSecretKey('');
+        if (!secretsResult.ok) {
+          setNewWorldId('');
+          setNewDisplayName('');
+          setNewServerDir('');
+          setNewJavaPath('');
+          setNewPlayitPath('');
+          setNewHeapMinMb('');
+          setNewHeapMaxMb('');
+          setNewR2AccountId('');
+          setNewR2Bucket('');
+          setWorldFeedback({
+            kind: 'error',
+            message: `Added world "${entry.worldId}", but failed to store credentials: ${secretsResult.error.message}`,
+          });
+          return;
+        }
+      }
+
       setNewWorldId('');
       setNewDisplayName('');
       setNewServerDir('');
       setNewJavaPath('');
       setNewPlayitPath('');
+      setNewHeapMinMb('');
+      setNewHeapMaxMb('');
       setNewR2AccountId('');
       setNewR2Bucket('');
-      setWorldFeedback({ kind: 'success', message: `Added world "${entry.worldId}".` });
+      setNewR2AccessKeyId('');
+      setNewR2SecretAccessKey('');
+      setNewPlayitSecretKey('');
+      setWorldFeedback({
+        kind: 'success',
+        message: hasR2Secrets
+          ? `Added world "${entry.worldId}" and saved credentials to OS keyring.`
+          : `Added world "${entry.worldId}".`,
+      });
       notify(`Added world "${entry.worldId}".`);
     } catch (error) {
       setWorldFeedback({
@@ -462,7 +693,7 @@ export function SettingsView({
     document.body.appendChild(link);
     link.click();
     link.remove();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setExportFeedback({ kind: 'success', message: `Saved ${filename}.` });
     notify(`Saved ${filename}.`);
   };
@@ -623,6 +854,99 @@ export function SettingsView({
               )}
             </section>
 
+            <section className="wp-settings-section" aria-label="Configure or update credentials">
+              <h2>Configure / Update Credentials</h2>
+              <p className="wp-settings-section-sub">
+                Store or rotate Cloudflare R2 API credentials and your playit.gg secret key in the
+                OS keyring. Secrets are never saved in plaintext config files.
+              </p>
+              <form className="wp-form-grid" onSubmit={handleSaveCredentials}>
+                <label className="wp-field" htmlFor={`${baseId}-cred-world`}>
+                  <span className="wp-field-label">Target World</span>
+                  <select
+                    id={`${baseId}-cred-world`}
+                    className="wp-select"
+                    value={effectiveCredWorldId}
+                    onChange={(event) => setCredWorldSelection(event.target.value)}
+                    disabled={disabled || !config || config.worlds.length === 0 || credBusy}
+                  >
+                    {config && config.worlds.length > 0 ? (
+                      config.worlds.map((world) => (
+                        <option key={world.worldId} value={world.worldId}>
+                          {world.displayName ?? world.worldId} ({world.worldId})
+                        </option>
+                      ))
+                    ) : (
+                      <option value="">No worlds available</option>
+                    )}
+                  </select>
+                </label>
+
+                <label className="wp-field" htmlFor={`${baseId}-cred-access-key`}>
+                  <span className="wp-field-label">R2 Access Key ID</span>
+                  <input
+                    id={`${baseId}-cred-access-key`}
+                    className="wp-input"
+                    type="password"
+                    autoComplete="off"
+                    value={credAccessKeyId}
+                    onChange={(event) => setCredAccessKeyId(event.target.value)}
+                    placeholder="Enter R2 Access Key ID"
+                    disabled={disabled || !config || config.worlds.length === 0 || credBusy}
+                  />
+                </label>
+
+                <label className="wp-field" htmlFor={`${baseId}-cred-secret-key`}>
+                  <span className="wp-field-label">R2 Secret Access Key</span>
+                  <input
+                    id={`${baseId}-cred-secret-key`}
+                    className="wp-input"
+                    type="password"
+                    autoComplete="off"
+                    value={credSecretAccessKey}
+                    onChange={(event) => setCredSecretAccessKey(event.target.value)}
+                    placeholder="Enter R2 Secret Access Key"
+                    disabled={disabled || !config || config.worlds.length === 0 || credBusy}
+                  />
+                </label>
+
+                <label className="wp-field" htmlFor={`${baseId}-cred-playit-key`}>
+                  <span className="wp-field-label">playit.gg Secret Key (optional)</span>
+                  <input
+                    id={`${baseId}-cred-playit-key`}
+                    className="wp-input"
+                    type="password"
+                    autoComplete="off"
+                    value={credPlayitSecretKey}
+                    onChange={(event) => setCredPlayitSecretKey(event.target.value)}
+                    placeholder="Enter playit.gg Secret Key"
+                    disabled={disabled || !config || config.worlds.length === 0 || credBusy}
+                  />
+                </label>
+
+                <div className="wp-field wp-field--full">
+                  <div className="wp-actions-row">
+                    <button
+                      type="submit"
+                      className="wp-btn wp-btn--primary"
+                      disabled={disabled || !config || config.worlds.length === 0 || credBusy}
+                    >
+                      {credBusy ? 'Saving…' : 'Save Credentials'}
+                    </button>
+                  </div>
+                </div>
+              </form>
+
+              {credFeedback !== null ? (
+                <div
+                  className={`wp-feedback wp-feedback--${credFeedback.kind}`}
+                  role={credFeedback.kind === 'error' ? 'alert' : 'status'}
+                >
+                  {credFeedback.message}
+                </div>
+              ) : null}
+            </section>
+
             <section className="wp-settings-section" aria-label="Add world">
               <h2>Add World</h2>
               <form className="wp-form-grid" onSubmit={handleAddWorld}>
@@ -721,6 +1045,38 @@ export function SettingsView({
                   </div>
                 </label>
 
+                <label className="wp-field" htmlFor={`${baseId}-heap-min`}>
+                  <span className="wp-field-label">Heap Min MB (optional)</span>
+                  <input
+                    id={`${baseId}-heap-min`}
+                    className="wp-input"
+                    type="number"
+                    min={128}
+                    max={131072}
+                    step={1}
+                    value={newHeapMinMb}
+                    onChange={(event) => setNewHeapMinMb(event.target.value)}
+                    placeholder="e.g. 2048"
+                    disabled={disabled || config === null || worldBusy}
+                  />
+                </label>
+
+                <label className="wp-field" htmlFor={`${baseId}-heap-max`}>
+                  <span className="wp-field-label">Heap Max MB (optional)</span>
+                  <input
+                    id={`${baseId}-heap-max`}
+                    className="wp-input"
+                    type="number"
+                    min={256}
+                    max={131072}
+                    step={1}
+                    value={newHeapMaxMb}
+                    onChange={(event) => setNewHeapMaxMb(event.target.value)}
+                    placeholder="e.g. 4096"
+                    disabled={disabled || config === null || worldBusy}
+                  />
+                </label>
+
                 <label className="wp-field" htmlFor={`${baseId}-r2-account`}>
                   <span className="wp-field-label">R2 Account ID (optional)</span>
                   <input
@@ -743,6 +1099,51 @@ export function SettingsView({
                     value={newR2Bucket}
                     onChange={(event) => setNewR2Bucket(event.target.value)}
                     placeholder="worldpass-smp-bucket"
+                    disabled={disabled || config === null || worldBusy}
+                  />
+                </label>
+
+                <label className="wp-field" htmlFor={`${baseId}-new-r2-access-key`}>
+                  <span className="wp-field-label">R2 Access Key ID (optional)</span>
+                  <input
+                    id={`${baseId}-new-r2-access-key`}
+                    className="wp-input"
+                    type="password"
+                    autoComplete="off"
+                    value={newR2AccessKeyId}
+                    onChange={(event) => setNewR2AccessKeyId(event.target.value)}
+                    placeholder="Stored in OS keyring"
+                    disabled={disabled || config === null || worldBusy}
+                  />
+                </label>
+
+                <label className="wp-field" htmlFor={`${baseId}-new-r2-secret-key`}>
+                  <span className="wp-field-label">R2 Secret Access Key (optional)</span>
+                  <input
+                    id={`${baseId}-new-r2-secret-key`}
+                    className="wp-input"
+                    type="password"
+                    autoComplete="off"
+                    value={newR2SecretAccessKey}
+                    onChange={(event) => setNewR2SecretAccessKey(event.target.value)}
+                    placeholder="Stored in OS keyring"
+                    disabled={disabled || config === null || worldBusy}
+                  />
+                </label>
+
+                <label
+                  className="wp-field wp-field--full"
+                  htmlFor={`${baseId}-new-playit-secret-key`}
+                >
+                  <span className="wp-field-label">New World playit.gg Secret Key (optional)</span>
+                  <input
+                    id={`${baseId}-new-playit-secret-key`}
+                    className="wp-input"
+                    type="password"
+                    autoComplete="off"
+                    value={newPlayitSecretKey}
+                    onChange={(event) => setNewPlayitSecretKey(event.target.value)}
+                    placeholder="Stored in OS keyring"
                     disabled={disabled || config === null || worldBusy}
                   />
                 </label>

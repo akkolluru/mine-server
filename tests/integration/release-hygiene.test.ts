@@ -119,6 +119,13 @@ describe('Sprint 5 release hygiene', () => {
     expect(source).toMatch(/contextIsolation\s*:\s*true\b/);
     expect(source).toMatch(/nodeIntegration\s*:\s*false\b/);
     expect(source).toMatch(/sandbox\s*:\s*true\b/);
+    expect(source).toMatch(/setWindowOpenHandler\s*\(/);
+    expect(source).toMatch(/will-navigate/);
+
+    const indexHtmlPath = path.join(SRC_DIR, 'renderer', 'index.html');
+    const indexHtml = await readFile(indexHtmlPath, 'utf8');
+    expect(indexHtml).toContain('Content-Security-Policy');
+    expect(indexHtml).toContain("default-src 'self'");
   });
 
   it('exposes only typed worldpass API via contextBridge and never leaks raw ipcRenderer in src/preload/index.ts', async () => {

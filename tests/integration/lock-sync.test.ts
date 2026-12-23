@@ -193,7 +193,11 @@ describe('LockManager + Sync end-to-end integration', () => {
     await hostALock.release(lease);
     expect(onLockLost).not.toHaveBeenCalled();
     expect(hostALock.getActiveLease()).toBeNull();
-    await expectStorageNotFound(storage.getObject(getLockKey(WORLD_ID)));
+    expect(await hostALock.inspectRemoteLock()).toBeNull();
+    const releasedLockObj = await storage.getObject(getLockKey(WORLD_ID));
+    const releasedLock = LockFileSchema.parse(decodeJson(releasedLockObj.body));
+    expect(releasedLock.state).toBe('released');
+    expect(releasedLock.epoch).toBe(1);
 
     // 6. Host B downloads snapshot into directory with existing local world
     clock.advanceSeconds(5);

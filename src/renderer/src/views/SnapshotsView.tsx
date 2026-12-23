@@ -23,10 +23,15 @@ import './SnapshotsView.css';
 const NOTE_MAX_LENGTH = 280;
 
 const RESTORE_DISABLED_STATES: ReadonlySet<IpcHostState> = new Set<IpcHostState>([
-  'hosting',
+  'checking',
+  'conflict',
+  'downloading',
   'starting',
+  'hosting',
   'stopping',
   'uploading',
+  'upload_failed',
+  'fenced',
 ]);
 
 export interface SnapshotsViewProps {
@@ -35,6 +40,7 @@ export interface SnapshotsViewProps {
   readonly snapshots?: readonly SnapshotEntry[];
   readonly onSnapshotsChange?: (snapshots: SnapshotEntry[]) => void;
   readonly onNotify?: (message: string) => void;
+  readonly onRestoringChange?: ((restoring: boolean) => void) | undefined;
 }
 
 interface ScopedSnapshotResult {
@@ -100,6 +106,7 @@ export function SnapshotsView({
   snapshots,
   onSnapshotsChange,
   onNotify,
+  onRestoringChange,
 }: SnapshotsViewProps): ReactElement {
   const isControlled = snapshots !== undefined;
 
@@ -305,6 +312,9 @@ export function SnapshotsView({
   };
 
   const handleTogglePin = async (entry: SnapshotEntry): Promise<void> => {
+    if (busySnapshotId !== null || restoring) {
+      return;
+    }
     setBusySnapshotId(entry.snapshotId);
     setActionError(null);
 
@@ -337,6 +347,9 @@ export function SnapshotsView({
   };
 
   const handleStartEditNote = (entry: SnapshotEntry): void => {
+    if (busySnapshotId !== null || restoring) {
+      return;
+    }
     if (editingSnapshotId === entry.snapshotId) {
       setEditingNote(null);
       return;
@@ -414,7 +427,7 @@ export function SnapshotsView({
   };
 
   const handleOpenRestoreConfirm = (entry: SnapshotEntry): void => {
-    if (isRestoreDisabled) {
+    if (isRestoreDisabled || busySnapshotId !== null || restoring) {
       return;
     }
     setActionError(null);
@@ -447,6 +460,7 @@ export function SnapshotsView({
 
     const target = restoreTarget;
     setRestoring(true);
+    onRestoringChange?.(true);
     setActionError(null);
 
     try {
@@ -472,6 +486,7 @@ export function SnapshotsView({
       setRestoreState(null);
     } finally {
       setRestoring(false);
+      onRestoringChange?.(false);
     }
   };
 
@@ -554,7 +569,7 @@ export function SnapshotsView({
               <tbody>
                 {activeSnapshots.map((entry) => {
                   const isEditing = editingSnapshotId === entry.snapshotId;
-                  const isBusy = busySnapshotId === entry.snapshotId || restoring;
+                  const isBusy = busySnapshotId !== null || restoring;
                   const snapshotLabelId = `snapshot-id-${entry.snapshotId}`;
 
                   return (

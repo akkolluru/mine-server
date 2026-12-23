@@ -33,11 +33,15 @@ export interface MockWorldPassHandle {
     readonly hostSendCommand: Mock;
     readonly hostForceKill: Mock;
     readonly hostAcceptEula: Mock;
+    readonly hostReset: Mock;
+    readonly hostCancelConflict: Mock;
+    readonly hostRefreshStatus: Mock;
     readonly snapshotsList: Mock;
     readonly snapshotsSetPinned: Mock;
     readonly snapshotsRestore: Mock;
     readonly snapshotsUpdateNote: Mock;
     readonly worldsSelectWorld: Mock;
+    readonly worldsSetSecrets: Mock;
     readonly worldsImportInvite: Mock;
     readonly worldsExportInvite: Mock;
     readonly configGetConfig: Mock;
@@ -85,6 +89,9 @@ export function createMockWorldPass(options?: {
   const hostSendCommand = vi.fn().mockResolvedValue({ ok: true, data: undefined });
   const hostForceKill = vi.fn().mockResolvedValue({ ok: true, data: undefined });
   const hostAcceptEula = vi.fn().mockResolvedValue({ ok: true, data: undefined });
+  const hostReset = vi.fn().mockResolvedValue({ ok: true, data: initialSnapshot });
+  const hostCancelConflict = vi.fn().mockResolvedValue({ ok: true, data: initialSnapshot });
+  const hostRefreshStatus = vi.fn().mockResolvedValue({ ok: true, data: initialSnapshot });
 
   const snapshotsList = vi.fn().mockResolvedValue({ ok: true, data: [] });
   const snapshotsSetPinned = vi.fn().mockResolvedValue({
@@ -108,6 +115,7 @@ export function createMockWorldPass(options?: {
   });
 
   const worldsSelectWorld = vi.fn().mockResolvedValue({ ok: true, data: initialConfig });
+  const worldsSetSecrets = vi.fn().mockResolvedValue({ ok: true, data: undefined });
   const worldsImportInvite = vi.fn().mockResolvedValue({
     ok: true,
     data: {
@@ -156,6 +164,9 @@ export function createMockWorldPass(options?: {
       sendCommand: hostSendCommand,
       forceKill: hostForceKill,
       acceptEula: hostAcceptEula,
+      reset: hostReset,
+      cancelConflict: hostCancelConflict,
+      refreshStatus: hostRefreshStatus,
     },
     snapshots: {
       list: snapshotsList,
@@ -165,6 +176,7 @@ export function createMockWorldPass(options?: {
     },
     worlds: {
       selectWorld: worldsSelectWorld,
+      setSecrets: worldsSetSecrets,
       importInvite: worldsImportInvite,
       exportInvite: worldsExportInvite,
     },
@@ -209,11 +221,15 @@ export function createMockWorldPass(options?: {
       hostSendCommand,
       hostForceKill,
       hostAcceptEula,
+      hostReset,
+      hostCancelConflict,
+      hostRefreshStatus,
       snapshotsList,
       snapshotsSetPinned,
       snapshotsRestore,
       snapshotsUpdateNote,
       worldsSelectWorld,
+      worldsSetSecrets,
       worldsImportInvite,
       worldsExportInvite,
       configGetConfig,

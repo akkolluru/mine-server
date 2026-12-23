@@ -9,10 +9,12 @@ import {
   AES_GCM_IV_LEN,
   AES_GCM_TAG_LEN,
   INVITE_CODE_PREFIX,
+  INVITE_MAX_INPUT_BYTES,
   INVITE_MIN_PASSPHRASE_LENGTH,
   InviteEnvelopeSchema,
   InvitePayloadSchema,
   SCHEMA_VERSION,
+  SCRYPT_BOUNDS,
   SCRYPT_PARAMS,
   ValidationError,
   WorldPassError,
@@ -22,6 +24,7 @@ import {
 
 const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
 const MIN_SCRYPT_MAXMEM_BYTES = 32 * 1024 * 1024;
+const MAX_SCRYPT_MAXMEM_BYTES = SCRYPT_BOUNDS.maxMemBytes;
 const CIPHER_ALGORITHM = 'aes-256-gcm';
 const KDF_ALGORITHM = 'scrypt';
 
@@ -55,10 +58,24 @@ function parseInvitePayload(raw: unknown): InvitePayload {
   return parsed.data;
 }
 
+function assertWithinMaxInviteSize(input: string, label: string): void {
+  if (
+    input.length > INVITE_MAX_INPUT_BYTES ||
+    Buffer.byteLength(input, 'utf8') > INVITE_MAX_INPUT_BYTES
+  ) {
+    throw new WorldPassError(
+      'INVALID_INVITE_FORMAT',
+      `${label} exceeds maximum allowed size of ${INVITE_MAX_INPUT_BYTES} bytes`,
+    );
+  }
+}
+
 function parseRawEnvelope(envelopeOrJson: InviteEnvelope | string): unknown {
   if (typeof envelopeOrJson !== 'string') {
     return envelopeOrJson;
   }
+
+  assertWithinMaxInviteSize(envelopeOrJson, 'Invite envelope');
 
   try {
     return JSON.parse(envelopeOrJson) as unknown;
@@ -107,6 +124,13 @@ function validateEnvelope(raw: unknown): InviteEnvelope {
     });
   }
 
+  if (parsed.data.ciphertext.length > INVITE_MAX_INPUT_BYTES) {
+    throw new WorldPassError(
+      'INVALID_INVITE_FORMAT',
+      `Invite ciphertext exceeds maximum allowed size of ${INVITE_MAX_INPUT_BYTES} bytes`,
+    );
+  }
+
   return parsed.data;
 }
 
@@ -123,12 +147,38 @@ function decodeBase64UrlStrict(encoded: string): Buffer {
   return decoded;
 }
 
+function assertValidScryptBounds(params: ScryptDeriveParams, saltLength: number): void {
+  if (
+    params.N < SCRYPT_BOUNDS.minN ||
+    params.N > SCRYPT_BOUNDS.maxN ||
+    params.r < SCRYPT_BOUNDS.minR ||
+    params.r > SCRYPT_BOUNDS.maxR ||
+    params.p < SCRYPT_BOUNDS.minP ||
+    params.p > SCRYPT_BOUNDS.maxP ||
+    saltLength < SCRYPT_BOUNDS.minSaltLen ||
+    saltLength > SCRYPT_BOUNDS.maxSaltLen
+  ) {
+    throw new WorldPassError(
+      'INVALID_INVITE_FORMAT',
+      'Invite scrypt KDF parameters are out of allowed bounds',
+    );
+  }
+}
+
 function computeScryptMaxmem(N: number, r: number): number {
   const estimatedBytes = 128 * N * r;
-  return Math.max(MIN_SCRYPT_MAXMEM_BYTES, estimatedBytes * 2);
+  if (estimatedBytes >= MAX_SCRYPT_MAXMEM_BYTES) {
+    throw new WorldPassError(
+      'INVALID_INVITE_FORMAT',
+      `Invite scrypt parameters exceed maximum allowed memory limit (${MAX_SCRYPT_MAXMEM_BYTES} bytes)`,
+    );
+  }
+  const desired = Math.max(MIN_SCRYPT_MAXMEM_BYTES, estimatedBytes * 2);
+  return Math.min(desired, MAX_SCRYPT_MAXMEM_BYTES);
 }
 
 function deriveKey(passphrase: string, salt: Buffer, params: ScryptDeriveParams): Promise<Buffer> {
+  assertValidScryptBounds(params, salt.length);
   const maxmem = computeScryptMaxmem(params.N, params.r);
 
   return new Promise<Buffer>((resolve, reject) => {
@@ -233,7 +283,10 @@ export async function decryptInvite(
     });
     decipher.setAuthTag(tag);
     plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-  } catch {
+  } catch (error) {
+    if (error instanceof WorldPassError) {
+      throw error;
+    }
     throw new WorldPassError(
       'DECRYPTION_FAILED',
       'Failed to decrypt invite. Check the passphrase or verify the invite is not corrupted.',
@@ -256,7 +309,16 @@ export async function decryptInvite(
  * Decodes and decrypts a `WP1.<base64url>` invite code into a validated invite payload.
  */
 export async function decodeInviteCode(code: string, passphrase: string): Promise<InvitePayload> {
-  if (typeof code !== 'string' || !code.startsWith(INVITE_CODE_PREFIX)) {
+  if (typeof code !== 'string') {
+    throw new WorldPassError(
+      'INVALID_INVITE_FORMAT',
+      `Invite code must start with "${INVITE_CODE_PREFIX}"`,
+    );
+  }
+
+  assertWithinMaxInviteSize(code, 'Invite code');
+
+  if (!code.startsWith(INVITE_CODE_PREFIX)) {
     throw new WorldPassError(
       'INVALID_INVITE_FORMAT',
       `Invite code must start with "${INVITE_CODE_PREFIX}"`,

@@ -22,8 +22,22 @@ import {
 
 const CONFIG_FILENAME = 'config.json';
 const SECRETS_FILENAME = 'secrets.enc.json';
-const SECRET_FILE_MODE = 0o600;
+const PRIVATE_FILE_MODE = 0o600;
+const UNSAFE_LINUX_STORAGE_BACKENDS = new Set(['basic_text', 'unknown']);
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+class AsyncSerialQueue {
+  private tail: Promise<void> = Promise.resolve();
+
+  run<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(operation, operation);
+    this.tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+}
 
 const SyncEpochSchema = z.number().int().min(0);
 
@@ -48,6 +62,7 @@ export interface SafeStorageAdapter {
   isEncryptionAvailable(): boolean;
   encryptString(plainText: string): Buffer;
   decryptString(encrypted: Buffer): string;
+  getSelectedStorageBackend?(): string;
 }
 
 interface ElectronSafeStorageCarrier {
@@ -95,6 +110,13 @@ export function createElectronSafeStorageAdapter(): SafeStorageAdapter {
         );
       }
       return safeStorage.decryptString(encrypted);
+    },
+    getSelectedStorageBackend(): string {
+      const safeStorage = resolveElectronSafeStorage();
+      if (!safeStorage || typeof safeStorage.getSelectedStorageBackend !== 'function') {
+        return 'unknown';
+      }
+      return safeStorage.getSelectedStorageBackend();
     },
   };
 }
@@ -193,6 +215,7 @@ function createDefaultConfig(): LocalConfig {
  */
 export class ConfigStore {
   readonly configPath: string;
+  private readonly writeQueue = new AsyncSerialQueue();
 
   constructor(userDataDir: string) {
     const dir = assertNonEmptyDir(userDataDir);
@@ -207,14 +230,18 @@ export class ConfigStore {
     return loaded ?? createDefaultConfig();
   }
 
+  private async writeConfigUnlocked(config: LocalConfig): Promise<LocalConfig> {
+    const validated = parseWithSchema(LocalConfigSchema, config, CONFIG_FILENAME);
+    const serialized = `${JSON.stringify(validated, null, 2)}\n`;
+    await writeFileAtomic(this.configPath, serialized, PRIVATE_FILE_MODE);
+    return validated;
+  }
+
   /**
    * Validates and atomically persists `config.json`.
    */
   async save(config: LocalConfig): Promise<LocalConfig> {
-    const validated = parseWithSchema(LocalConfigSchema, config, CONFIG_FILENAME);
-    const serialized = `${JSON.stringify(validated, null, 2)}\n`;
-    await writeFileAtomic(this.configPath, serialized);
-    return validated;
+    return this.writeQueue.run(() => this.writeConfigUnlocked(config));
   }
 
   /**
@@ -222,17 +249,22 @@ export class ConfigStore {
    */
   async upsertWorld(entry: LocalWorldEntry): Promise<LocalConfig> {
     const validEntry = parseWithSchema(LocalWorldEntrySchema, entry, 'world entry');
-    const config = await this.load();
 
-    const existingIndex = config.worlds.findIndex((world) => world.worldId === validEntry.worldId);
-    const nextWorlds =
-      existingIndex >= 0
-        ? config.worlds.map((world, idx) => (idx === existingIndex ? validEntry : world))
-        : [...config.worlds, validEntry];
+    return this.writeQueue.run(async () => {
+      const config = await this.load();
 
-    return this.save({
-      ...config,
-      worlds: nextWorlds,
+      const existingIndex = config.worlds.findIndex(
+        (world) => world.worldId === validEntry.worldId,
+      );
+      const nextWorlds =
+        existingIndex >= 0
+          ? config.worlds.map((world, idx) => (idx === existingIndex ? validEntry : world))
+          : [...config.worlds, validEntry];
+
+      return this.writeConfigUnlocked({
+        ...config,
+        worlds: nextWorlds,
+      });
     });
   }
 
@@ -242,18 +274,21 @@ export class ConfigStore {
   async selectWorld(worldId: string | null): Promise<LocalConfig> {
     const validWorldId =
       worldId === null ? null : parseWithSchema(WorldIdSchema, worldId, 'worldId');
-    const config = await this.load();
 
-    if (validWorldId !== null && !config.worlds.some((world) => world.worldId === validWorldId)) {
-      throw new WorldPassError(
-        'WORLD_NOT_CONFIGURED',
-        `Cannot select world "${validWorldId}" because it is not configured`,
-      );
-    }
+    return this.writeQueue.run(async () => {
+      const config = await this.load();
 
-    return this.save({
-      ...config,
-      activeWorldId: validWorldId,
+      if (validWorldId !== null && !config.worlds.some((world) => world.worldId === validWorldId)) {
+        throw new WorldPassError(
+          'WORLD_NOT_CONFIGURED',
+          `Cannot select world "${validWorldId}" because it is not configured`,
+        );
+      }
+
+      return this.writeConfigUnlocked({
+        ...config,
+        activeWorldId: validWorldId,
+      });
     });
   }
 
@@ -269,28 +304,30 @@ export class ConfigStore {
     const validSnapshotId = parseWithSchema(SnapshotIdSchema.nullable(), snapshotId, 'snapshotId');
     const validEpoch = parseWithSchema(SyncEpochSchema, epoch, 'epoch');
 
-    const config = await this.load();
-    const index = config.worlds.findIndex((world) => world.worldId === validWorldId);
-    const existingWorld = config.worlds[index];
+    return this.writeQueue.run(async () => {
+      const config = await this.load();
+      const index = config.worlds.findIndex((world) => world.worldId === validWorldId);
+      const existingWorld = config.worlds[index];
 
-    if (index < 0 || existingWorld === undefined) {
-      throw new WorldPassError(
-        'WORLD_NOT_CONFIGURED',
-        `Cannot update sync state for unconfigured world "${validWorldId}"`,
-      );
-    }
+      if (index < 0 || existingWorld === undefined) {
+        throw new WorldPassError(
+          'WORLD_NOT_CONFIGURED',
+          `Cannot update sync state for unconfigured world "${validWorldId}"`,
+        );
+      }
 
-    const updatedWorld: LocalWorldEntry = {
-      ...existingWorld,
-      lastSyncedSnapshotId: validSnapshotId,
-      lastSyncedEpoch: validEpoch,
-    };
+      const updatedWorld: LocalWorldEntry = {
+        ...existingWorld,
+        lastSyncedSnapshotId: validSnapshotId,
+        lastSyncedEpoch: validEpoch,
+      };
 
-    const nextWorlds = config.worlds.map((world, idx) => (idx === index ? updatedWorld : world));
+      const nextWorlds = config.worlds.map((world, idx) => (idx === index ? updatedWorld : world));
 
-    return this.save({
-      ...config,
-      worlds: nextWorlds,
+      return this.writeConfigUnlocked({
+        ...config,
+        worlds: nextWorlds,
+      });
     });
   }
 }
@@ -302,6 +339,7 @@ export class ConfigStore {
 export class SecretStore {
   readonly secretsPath: string;
   private readonly safeStorage: SafeStorageAdapter;
+  private readonly writeQueue = new AsyncSerialQueue();
 
   constructor(userDataDir: string, safeStorage?: SafeStorageAdapter) {
     const dir = assertNonEmptyDir(userDataDir);
@@ -313,7 +351,21 @@ export class SecretStore {
    * Returns whether OS-backed encryption is currently available.
    */
   isAvailable(): boolean {
-    return this.safeStorage.isEncryptionAvailable();
+    if (!this.safeStorage.isEncryptionAvailable()) {
+      return false;
+    }
+
+    if (
+      process.platform === 'linux' &&
+      typeof this.safeStorage.getSelectedStorageBackend === 'function'
+    ) {
+      const backend = this.safeStorage.getSelectedStorageBackend();
+      if (UNSAFE_LINUX_STORAGE_BACKENDS.has(backend)) {
+        return false;
+      }
+    }
+
+    return true;
   }
 
   private assertEncryptionAvailable(): void {
@@ -342,7 +394,7 @@ export class SecretStore {
   private async saveSecretsFile(file: EncryptedSecretsFile): Promise<void> {
     const validated = parseWithSchema(EncryptedSecretsFileSchema, file, SECRETS_FILENAME);
     const serialized = `${JSON.stringify(validated, null, 2)}\n`;
-    await writeFileAtomic(this.secretsPath, serialized, SECRET_FILE_MODE);
+    await writeFileAtomic(this.secretsPath, serialized, PRIVATE_FILE_MODE);
   }
 
   /**
@@ -417,13 +469,15 @@ export class SecretStore {
     const encryptedBuffer = this.safeStorage.encryptString(JSON.stringify(validSecrets));
     const encodedCiphertext = encryptedBuffer.toString('base64');
 
-    const file = await this.loadSecretsFile();
-    await this.saveSecretsFile({
-      schemaVersion: SCHEMA_VERSION,
-      worlds: {
-        ...file.worlds,
-        [validWorldId]: encodedCiphertext,
-      },
+    return this.writeQueue.run(async () => {
+      const file = await this.loadSecretsFile();
+      await this.saveSecretsFile({
+        schemaVersion: SCHEMA_VERSION,
+        worlds: {
+          ...file.worlds,
+          [validWorldId]: encodedCiphertext,
+        },
+      });
     });
   }
 
@@ -432,25 +486,28 @@ export class SecretStore {
    */
   async deleteWorldSecrets(worldId: string): Promise<void> {
     const validWorldId = parseWithSchema(WorldIdSchema, worldId, 'worldId');
-    const file = await readValidatedJsonFile(
-      this.secretsPath,
-      EncryptedSecretsFileSchema,
-      SECRETS_FILENAME,
-    );
-    if (file === null || file.worlds[validWorldId] === undefined) {
-      return;
-    }
 
-    const remainingWorlds: Record<string, string> = {};
-    for (const [id, ciphertext] of Object.entries(file.worlds)) {
-      if (id !== validWorldId) {
-        remainingWorlds[id] = ciphertext;
+    return this.writeQueue.run(async () => {
+      const file = await readValidatedJsonFile(
+        this.secretsPath,
+        EncryptedSecretsFileSchema,
+        SECRETS_FILENAME,
+      );
+      if (file === null || file.worlds[validWorldId] === undefined) {
+        return;
       }
-    }
 
-    await this.saveSecretsFile({
-      schemaVersion: SCHEMA_VERSION,
-      worlds: remainingWorlds,
+      const remainingWorlds: Record<string, string> = {};
+      for (const [id, ciphertext] of Object.entries(file.worlds)) {
+        if (id !== validWorldId) {
+          remainingWorlds[id] = ciphertext;
+        }
+      }
+
+      await this.saveSecretsFile({
+        schemaVersion: SCHEMA_VERSION,
+        worlds: remainingWorlds,
+      });
     });
   }
 }

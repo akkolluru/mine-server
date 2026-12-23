@@ -608,5 +608,159 @@ describe('MinecraftRunner', () => {
       expect(child.kill).toHaveBeenCalledWith('SIGKILL');
       expect(runner.isRunning()).toBe(false);
     });
+
+    it('forceKill() ignores ESRCH and resolves after bounded timeout if exit event stalls', async () => {
+      vi.useFakeTimers();
+      const { runner, getServerChild } = createRunnerWithMockServer();
+      await runner.start({ serverDir });
+      const child = getServerChild();
+
+      // Simulate ESRCH on SIGKILL and a stalled OS exit event (never emits exit/close).
+      child.kill.mockImplementation(() => {
+        const esrch = Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+        throw esrch;
+      });
+
+      let resolved = false;
+      const killPromise = runner.forceKill().then(() => {
+        resolved = true;
+      });
+
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(resolved).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await killPromise;
+      expect(resolved).toBe(true);
+    });
+  });
+
+  describe('security and robustness hardening', () => {
+    it('blocks player chat and stderr spoofing of READY_MARKER while accepting valid stdout markers', async () => {
+      const { runner, getServerChild } = createRunnerWithMockServer();
+      const onReady = vi.fn();
+      runner.onReady(onReady);
+
+      await runner.start({ serverDir });
+      const child = getServerChild();
+
+      // Spoofed via player chat (signed and unsigned) and stderr
+      child.stdout.write(
+        '[12:34:56] [Server thread/INFO]: <Player> Done (1.23s)! For help, type "help"\n',
+      );
+      child.stdout.write(
+        '[12:34:56] [Server thread/INFO]: [Not Secure] <Player> Done (1.23s)! For help, type "help"\n',
+      );
+      child.stderr.write('[12:34:56] [Server thread/INFO]: Done (1.23s)! For help, type "help"\n');
+      child.stderr.write('Done (1.23s)! For help, type "help"\n');
+
+      expect(runner.isReady()).toBe(false);
+      expect(onReady).not.toHaveBeenCalled();
+
+      // Legitimate server-thread stdout line triggers ready
+      child.stdout.write('[12:34:57] [Server thread/INFO]: Done (4.56s)! For help, type "help"\n');
+      expect(runner.isReady()).toBe(true);
+      expect(onReady).toHaveBeenCalledTimes(1);
+    });
+
+    it('blocks player chat, trailing text, and stderr spoofing of SAVE_COMPLETE_MARKER', async () => {
+      const { runner, getServerChild } = createRunnerWithMockServer({ saveFlushTimeoutMs: 5_000 });
+      await runner.start({ serverDir });
+      const child = getServerChild();
+
+      let archiveCalled = false;
+      const flushPromise = runner.runWithSaveFlush(async () => {
+        archiveCalled = true;
+        return 'ok';
+      });
+
+      // Spoofed lines must not resolve the save waiter
+      child.stdout.write('[12:34:56] [Server thread/INFO]: <Player> Saved the game\n');
+      child.stdout.write('[12:34:56] [Server thread/INFO]: [Not Secure] <Player> Saved the game\n');
+      child.stdout.write('[12:34:56] [Server thread/INFO]: Saved the game extra\n');
+      child.stderr.write('[12:34:56] [Server thread/INFO]: Saved the game\n');
+
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(archiveCalled).toBe(false);
+
+      // Genuine stdout marker resolves the save flush
+      child.stdout.write('[12:34:57] [Server thread/INFO]: Saved the game\n');
+      await expect(flushPromise).resolves.toBe('ok');
+      expect(archiveCalled).toBe(true);
+    });
+
+    it('blocks newline and null-byte command injection in sendCommand()', async () => {
+      const { runner, getServerChild } = createRunnerWithMockServer();
+      await runner.start({ serverDir });
+      const child = getServerChild();
+
+      expect(() => runner.sendCommand('say hi\nop attacker')).toThrow(ValidationError);
+      expect(() => runner.sendCommand('say hi\rop attacker')).toThrow(ValidationError);
+      expect(() => runner.sendCommand('say hi\0op attacker')).toThrow(ValidationError);
+      expect(() => runner.sendCommand('say hi\n')).toThrow(ValidationError);
+      expect(() => runner.sendCommand('\nsay hi')).toThrow(ValidationError);
+
+      expect(child.writtenCommands).toEqual([]);
+    });
+
+    it('swallows EPIPE errors on child.stdin and stdin.write without uncaught exceptions', async () => {
+      const { runner, getServerChild } = createRunnerWithMockServer();
+      await runner.start({ serverDir });
+      const child = getServerChild();
+
+      // Emitting error on stdin must not throw unhandled error event
+      const epipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+      expect(() => child.stdin.emit('error', epipe)).not.toThrow();
+
+      // Simulate async write error callback
+      vi.spyOn(child.stdin, 'write').mockImplementation(((_chunk: unknown, cb?: unknown) => {
+        if (typeof cb === 'function') {
+          (cb as (err?: Error | null) => void)(epipe);
+        }
+        return false;
+      }) as typeof child.stdin.write);
+
+      expect(() => runner.sendCommand('list')).not.toThrow();
+    });
+
+    it('decodes split multi-byte UTF-8 chunks cleanly and truncates oversized partial lines', async () => {
+      const { runner, getServerChild } = createRunnerWithMockServer();
+      const lines: MinecraftLogLine[] = [];
+      runner.onLine((line) => lines.push(line));
+
+      await runner.start({ serverDir });
+      const child = getServerChild();
+
+      // Split 4-byte UTF-8 emoji across two Buffer writes
+      const emojiBuf = Buffer.from('hello 🎮 world\n', 'utf8');
+      child.stdout.write(emojiBuf.subarray(0, 8));
+      child.stdout.write(emojiBuf.subarray(8));
+
+      expect(lines).toHaveLength(1);
+      expect(lines[0]?.line).toBe('hello 🎮 world');
+
+      // Oversized partial line without newline (> 65,536 chars)
+      const hugeChunk = 'A'.repeat(70_000);
+      child.stdout.write(hugeChunk);
+
+      expect(lines).toHaveLength(2);
+      expect(lines[1]?.line.endsWith(' [TRUNCATED]')).toBe(true);
+      expect(lines[1]?.line.length).toBeLessThan(70_000);
+    });
+
+    it('caps oversized output in detectJava() without failing to parse version', async () => {
+      const hugeNoise = 'x'.repeat(100_000);
+      const { spawnFn } = createJavaVersionSpawn({
+        java: {
+          stderr: `openjdk version "21.0.2" 2024-01-16\n${hugeNoise}`,
+          code: 0,
+        },
+      });
+
+      const result = await detectJava(undefined, { spawnFn });
+      expect(result.majorVersion).toBe(21);
+      expect(result.versionRaw).toBe('openjdk version "21.0.2" 2024-01-16');
+    });
   });
 });

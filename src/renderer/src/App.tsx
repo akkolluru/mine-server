@@ -22,6 +22,7 @@ const EMPTY_WORLDS: readonly LocalWorldEntry[] = [];
 
 const ACTIVE_SESSION_STATES: ReadonlySet<IpcHostState> = new Set<IpcHostState>([
   'checking',
+  'conflict',
   'downloading',
   'starting',
   'hosting',
@@ -45,6 +46,7 @@ export function App(): ReactElement {
 
   const [activeView, setActiveView] = useState<NavView>('dashboard');
   const [busy, setBusy] = useState(false);
+  const [restoringSnapshot, setRestoringSnapshot] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -108,6 +110,17 @@ export function App(): ReactElement {
   const statusBadge = useMemo(() => getHostStatusBadge(snapshot, clientId), [snapshot, clientId]);
   const sessionActive = ACTIVE_SESSION_STATES.has(snapshot.state);
 
+  const configActiveWorldId = config?.activeWorldId ?? null;
+
+  useEffect(() => {
+    if (configActiveWorldId === null) {
+      return;
+    }
+    void window.worldpass.host
+      .refreshStatus({ worldId: configActiveWorldId })
+      .catch(() => undefined);
+  }, [configActiveWorldId]);
+
   const handleSelectWorld = useCallback(
     async (worldId: string) => {
       setBusy(true);
@@ -150,6 +163,13 @@ export function App(): ReactElement {
             setConflictDismissed(false);
             return;
           }
+          if (
+            result.error.code === 'DRIFT_DETECTED' ||
+            (snapshot.drift !== null && !snapshot.drift.matches && !options?.allowDrift)
+          ) {
+            setDriftModalOpen(true);
+            return;
+          }
           notify(result.error.message);
           return;
         }
@@ -160,7 +180,7 @@ export function App(): ReactElement {
         setBusy(false);
       }
     },
-    [activeWorldId, notify],
+    [activeWorldId, notify, snapshot.drift],
   );
 
   const handleStopHosting = useCallback(async () => {
@@ -250,6 +270,39 @@ export function App(): ReactElement {
     await handleStartHosting();
   }, [activeWorldId, handleStartHosting, notify]);
 
+  const handleCancelConflict = useCallback(async () => {
+    setBusy(true);
+    try {
+      const result = await window.worldpass.host.cancelConflict();
+      if (!result.ok) {
+        notify(result.error.message);
+        return;
+      }
+      setConflictDismissed(true);
+      notify('Conflict canceled and lock released.');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }, [notify]);
+
+  const handleResetSession = useCallback(async () => {
+    setBusy(true);
+    try {
+      const result = await window.worldpass.host.reset();
+      if (!result.ok) {
+        notify(result.error.message);
+        return;
+      }
+      notify('Session reset. Ready to host.');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }, [notify]);
+
   const handleForceKill = useCallback(async () => {
     setBusy(true);
     try {
@@ -266,11 +319,20 @@ export function App(): ReactElement {
   }, [notify]);
 
   const handleCopyAddress = useCallback(
-    (address: string) => {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        void navigator.clipboard.writeText(address).catch(() => undefined);
+    async (address: string): Promise<boolean> => {
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+        notify('Clipboard is unavailable.');
+        return false;
       }
-      notify(`Copied ${address}`);
+      try {
+        await navigator.clipboard.writeText(address);
+        notify(`Copied ${address}`);
+        return true;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        notify(`Failed to copy address: ${message}`);
+        return false;
+      }
     },
     [notify],
   );
@@ -314,7 +376,7 @@ export function App(): ReactElement {
               void handleSelectWorld(worldId);
             }}
             onSelectView={setActiveView}
-            disabledWorldSwitch={sessionActive || busy}
+            disabledWorldSwitch={sessionActive || busy || restoringSnapshot}
           />
         }
         banner={warningBanner}
@@ -330,10 +392,12 @@ export function App(): ReactElement {
             onStopHosting={handleStopHosting}
             onRetryUpload={handleRetryUpload}
             onRequestForceTakeover={() => setTakeoverModalOpen(true)}
+            onResetSession={handleResetSession}
+            onOpenForceKill={() => setForceKillDismissed(false)}
             onOpenConflict={() => setConflictDismissed(false)}
             onOpenDrift={() => setDriftModalOpen(true)}
             onCopyAddress={handleCopyAddress}
-            busy={busy}
+            busy={busy || restoringSnapshot}
           />
         )}
 
@@ -347,7 +411,12 @@ export function App(): ReactElement {
         )}
 
         {activeView === 'snapshots' && (
-          <SnapshotsView worldId={activeWorldId} hostState={snapshot.state} onNotify={notify} />
+          <SnapshotsView
+            worldId={activeWorldId}
+            hostState={snapshot.state}
+            onNotify={notify}
+            onRestoringChange={setRestoringSnapshot}
+          />
         )}
 
         {activeView === 'settings' && (
@@ -355,7 +424,7 @@ export function App(): ReactElement {
             config={config}
             onConfigUpdated={setConfig}
             onNotify={notify}
-            disabled={sessionActive}
+            disabled={sessionActive || restoringSnapshot}
           />
         )}
       </AppShell>
@@ -370,7 +439,9 @@ export function App(): ReactElement {
         onKeepLocal={() => {
           void handleResolveConflict('keep_local');
         }}
-        onCancel={() => setConflictDismissed(true)}
+        onCancel={() => {
+          void handleCancelConflict();
+        }}
       />
 
       <RetryUploadModal
