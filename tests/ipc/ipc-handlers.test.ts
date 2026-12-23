@@ -679,6 +679,16 @@ describe('registerIpcHandlers', () => {
     });
     expect(importJson.ok).toBe(true);
 
+    // 3b. Import from a .worldpass file path on disk (picked via native file dialog)
+    const inviteFilePath = path.join(serverDir, 'smp-friends.worldpass');
+    await writeFile(inviteFilePath, wp1Code, 'utf8');
+    const importFile = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+      invite: inviteFilePath,
+      passphrase: 'strong-passphrase',
+      serverDir,
+    });
+    expect(importFile.ok).toBe(true);
+
     // 4. Export invite validates min 8-char passphrase and round-trips cleanly
     const shortExport = await ipcMain.invoke(IPC_CHANNELS.worldsExportInvite, {
       passphrase: 'short',

@@ -143,4 +143,66 @@ describe('App integration', () => {
     await user.click(screen.getByRole('button', { name: /Force Kill/i }));
     expect(handle.mocks.hostForceKill).toHaveBeenCalledTimes(1);
   });
+
+  it('closes DriftWarningModal without calling host.start when already hosting', async () => {
+    const handle = createMockWorldPass({
+      initialSnapshot: {
+        ...EMPTY_HOST_SNAPSHOT,
+        state: 'hosting',
+        worldId: 'survival-smp',
+        drift: {
+          matches: false,
+          jarChanged: true,
+          addedMods: ['iris.jar'],
+          removedMods: [],
+          changedMods: [],
+        },
+      },
+    });
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole('button', { name: /Inspect Drift/i }));
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Continue Anyway/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(handle.mocks.hostStart).not.toHaveBeenCalled();
+  });
+
+  it('resets modal dismissal flags when state transitions away and re-enters', async () => {
+    const handle = createMockWorldPass();
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByRole('heading', { name: 'Survival SMP' });
+
+    act(() => {
+      handle.emitStateChange({
+        ...EMPTY_HOST_SNAPSHOT,
+        state: 'upload_failed',
+        worldId: 'survival-smp',
+        lastError: { code: 'STORAGE_TIMEOUT', message: 'First failure' },
+      });
+    });
+
+    const firstDialog = await screen.findByRole('dialog');
+    await user.click(within(firstDialog).getByRole('button', { name: /Dismiss/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    act(() => {
+      handle.emitStateChange({ ...EMPTY_HOST_SNAPSHOT, state: 'idle', worldId: 'survival-smp' });
+    });
+
+    act(() => {
+      handle.emitStateChange({
+        ...EMPTY_HOST_SNAPSHOT,
+        state: 'upload_failed',
+        worldId: 'survival-smp',
+        lastError: { code: 'STORAGE_TIMEOUT', message: 'Second failure' },
+      });
+    });
+
+    expect(await screen.findByRole('dialog')).toHaveTextContent(/Second failure/i);
+  });
 });

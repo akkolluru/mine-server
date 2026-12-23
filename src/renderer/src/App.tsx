@@ -51,10 +51,29 @@ export function App(): ReactElement {
   const [conflictDismissed, setConflictDismissed] = useState(false);
   const [retryDismissed, setRetryDismissed] = useState(false);
   const [forceKillDismissed, setForceKillDismissed] = useState(false);
+  const [prevHostState, setPrevHostState] = useState<IpcHostState>(snapshot.state);
+  const [prevStopTimedOut, setPrevStopTimedOut] = useState<boolean>(snapshot.stopTimedOut);
   const [driftModalOpen, setDriftModalOpen] = useState(false);
   const [takeoverModalOpen, setTakeoverModalOpen] = useState(false);
   const [eulaModalOpen, setEulaModalOpen] = useState(false);
   const [closeGuardModalOpen, setCloseGuardModalOpen] = useState(false);
+
+  if (prevHostState !== snapshot.state) {
+    setPrevHostState(snapshot.state);
+    if (snapshot.state !== 'conflict') {
+      setConflictDismissed(false);
+    }
+    if (snapshot.state !== 'upload_failed') {
+      setRetryDismissed(false);
+    }
+  }
+
+  if (prevStopTimedOut !== snapshot.stopTimedOut) {
+    setPrevStopTimedOut(snapshot.stopTimedOut);
+    if (!snapshot.stopTimedOut) {
+      setForceKillDismissed(false);
+    }
+  }
 
   const notify = useCallback((message: string) => {
     setToastMessage(message);
@@ -199,6 +218,7 @@ export function App(): ReactElement {
 
   const handleForceTakeover = useCallback(async () => {
     setBusy(true);
+    setConflictDismissed(false);
     try {
       const request = activeWorldId !== null ? { worldId: activeWorldId } : undefined;
       const result = await window.worldpass.host.forceTakeover(request);
@@ -369,7 +389,9 @@ export function App(): ReactElement {
         busy={busy}
         onContinueAnyway={() => {
           setDriftModalOpen(false);
-          void handleStartHosting({ allowDrift: true });
+          if (snapshot.state === 'idle' || snapshot.state === 'error') {
+            void handleStartHosting({ allowDrift: true });
+          }
         }}
         onCancel={() => setDriftModalOpen(false)}
       />
