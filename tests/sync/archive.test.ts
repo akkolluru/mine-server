@@ -1,0 +1,282 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { gzipSync } from 'node:zlib';
+import { afterEach, describe, expect, it } from 'vitest';
+import { isWorldPassError } from '../../src/shared/errors';
+import {
+  collectSnapshotPaths,
+  createSnapshotArchive,
+  extractSnapshotArchive,
+  parseLevelName,
+  validateArchiveSafety,
+} from '../../src/main/sync/archive';
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix = 'worldpass-archive-test-'): Promise<string> {
+  const dir = await mkdtemp(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeOctal(header: Buffer, offset: number, length: number, value: number): void {
+  const str = value.toString(8).padStart(length - 1, '0') + '\0';
+  header.write(str, offset, length, 'ascii');
+}
+
+function buildTarHeader(entry: {
+  path: string;
+  type: 'File' | 'Directory' | 'SymbolicLink' | 'Link';
+  size: number;
+  linkpath?: string;
+}): Buffer {
+  const header = Buffer.alloc(512, 0);
+  header.write(entry.path, 0, Math.min(100, Buffer.byteLength(entry.path, 'utf8')), 'utf8');
+  writeOctal(header, 100, 8, 0o644);
+  writeOctal(header, 108, 8, 0);
+  writeOctal(header, 116, 8, 0);
+  writeOctal(header, 124, 12, entry.size);
+  writeOctal(header, 136, 12, 0);
+  header.fill(0x20, 148, 156); // checksum placeholder spaces
+
+  const typeFlag =
+    entry.type === 'Directory'
+      ? '5'
+      : entry.type === 'SymbolicLink'
+        ? '2'
+        : entry.type === 'Link'
+          ? '1'
+          : '0';
+  header.write(typeFlag, 156, 1, 'ascii');
+
+  if (entry.linkpath !== undefined) {
+    header.write(
+      entry.linkpath,
+      157,
+      Math.min(100, Buffer.byteLength(entry.linkpath, 'utf8')),
+      'utf8',
+    );
+  }
+
+  header.write('ustar\0', 257, 6, 'ascii');
+  header.write('00', 263, 2, 'ascii');
+
+  let checksum = 0;
+  for (let i = 0; i < 512; i += 1) {
+    checksum += header[i] ?? 0;
+  }
+  const chksumStr = checksum.toString(8).padStart(6, '0') + '\0 ';
+  header.write(chksumStr, 148, 8, 'ascii');
+
+  return header;
+}
+
+async function writeSyntheticTarGz(
+  outPath: string,
+  entries: Array<{
+    path: string;
+    type?: 'File' | 'Directory' | 'SymbolicLink' | 'Link';
+    body?: string;
+    linkpath?: string;
+  }>,
+): Promise<void> {
+  const chunks: Buffer[] = [];
+
+  for (const entry of entries) {
+    const type = entry.type ?? 'File';
+    const bodyBuf = type === 'File' ? Buffer.from(entry.body ?? 'data', 'utf8') : Buffer.alloc(0);
+    chunks.push(
+      buildTarHeader({
+        path: entry.path,
+        type,
+        size: bodyBuf.byteLength,
+        ...(entry.linkpath !== undefined ? { linkpath: entry.linkpath } : {}),
+      }),
+    );
+    if (bodyBuf.byteLength > 0) {
+      chunks.push(bodyBuf);
+      const remainder = bodyBuf.byteLength % 512;
+      if (remainder !== 0) {
+        chunks.push(Buffer.alloc(512 - remainder, 0));
+      }
+    }
+  }
+
+  // Two 512-byte zero blocks terminate a tar archive.
+  chunks.push(Buffer.alloc(1024, 0));
+  await writeFile(outPath, gzipSync(Buffer.concat(chunks)));
+}
+
+async function buildMockServerDir(root: string, levelName = 'my_world'): Promise<void> {
+  await mkdir(path.join(root, levelName, 'region'), { recursive: true });
+  await mkdir(path.join(root, `${levelName}_nether`), { recursive: true });
+  await mkdir(path.join(root, `${levelName}_the_end`), { recursive: true });
+  await mkdir(path.join(root, 'mods'), { recursive: true });
+  await mkdir(path.join(root, 'logs'), { recursive: true });
+  await mkdir(path.join(root, 'cache'), { recursive: true });
+  await mkdir(path.join(root, 'libraries'), { recursive: true });
+  await mkdir(path.join(root, 'crash-reports'), { recursive: true });
+
+  await writeFile(
+    path.join(root, 'server.properties'),
+    `server-port=25565\nlevel-name=${levelName}\n`,
+  );
+  await writeFile(path.join(root, levelName, 'level.dat'), 'cloud-level-data');
+  await writeFile(path.join(root, levelName, 'region', 'r.0.0.mca'), 'chunk-data');
+  await writeFile(path.join(root, `${levelName}_nether`, 'level.dat'), 'nether');
+  await writeFile(path.join(root, `${levelName}_the_end`, 'level.dat'), 'end');
+  await writeFile(path.join(root, 'whitelist.json'), '[]');
+  await writeFile(path.join(root, 'ops.json'), '[]');
+  await writeFile(path.join(root, 'banned-players.json'), '[]');
+  await writeFile(path.join(root, 'banned-ips.json'), '[]');
+
+  await writeFile(path.join(root, 'server.jar'), 'excluded-jar');
+  await writeFile(path.join(root, 'mods', 'excluded.jar'), 'excluded-mod');
+  await writeFile(path.join(root, 'logs', 'latest.log'), 'excluded-log');
+  await writeFile(path.join(root, 'cache', 'temp.bin'), 'excluded-cache');
+  await writeFile(path.join(root, 'libraries', 'lib.jar'), 'excluded-lib');
+  await writeFile(path.join(root, 'crash-reports', 'crash.txt'), 'excluded-crash');
+}
+
+afterEach(async () => {
+  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+describe('archive engine', () => {
+  it('parses level-name with defaults, trimming, CRLF, and comments', async () => {
+    const dir = await makeTempDir();
+    expect(await parseLevelName(dir)).toBe('world');
+
+    await writeFile(
+      path.join(dir, 'server.properties'),
+      '# level-name=ignored\r\nlevel-name=   \r\n',
+    );
+    expect(await parseLevelName(dir)).toBe('world');
+
+    await writeFile(
+      path.join(dir, 'server.properties'),
+      '! comment\r\nserver-port=25565\r\nlevel-name =  realm_42  \r\n',
+    );
+    expect(await parseLevelName(dir)).toBe('realm_42');
+  });
+
+  it('collects only allowed world folders and JSON files', async () => {
+    const serverDir = await makeTempDir();
+    await buildMockServerDir(serverDir, 'smp');
+
+    const collected = await collectSnapshotPaths(serverDir);
+    expect(collected).toEqual({
+      levelName: 'smp',
+      entries: [
+        'smp',
+        'smp_nether',
+        'smp_the_end',
+        'whitelist.json',
+        'ops.json',
+        'banned-players.json',
+        'banned-ips.json',
+      ],
+    });
+  });
+
+  it('round-trips snapshot archive and backs up existing local world before extract', async () => {
+    const sourceDir = await makeTempDir();
+    const targetDir = await makeTempDir();
+    const archiveDir = await makeTempDir();
+    const archivePath = path.join(archiveDir, 'snap.tar.gz');
+
+    await buildMockServerDir(sourceDir, 'smp');
+    const info = await createSnapshotArchive(sourceDir, archivePath);
+    expect(info.levelName).toBe('smp');
+    expect(info.sizeBytes).toBeGreaterThan(0);
+    expect(info.sha256).toMatch(/^[a-f0-9]{64}$/);
+
+    // Seed existing local world & file to verify .bak-<timestamp> recovery
+    await mkdir(path.join(targetDir, 'smp'), { recursive: true });
+    await writeFile(path.join(targetDir, 'smp', 'level.dat'), 'local-progress');
+    await writeFile(path.join(targetDir, 'whitelist.json'), '[{"name":"local"}]');
+
+    const fixedNow = () => new Date('2026-12-23T04:15:30.123Z');
+    const result = await extractSnapshotArchive(archivePath, targetDir, { now: fixedNow });
+
+    const expectedStamp = '2026-12-23T04-15-30-123Z';
+    expect(result.backups).toContain(path.join(targetDir, `smp.bak-${expectedStamp}`));
+    expect(result.backups).toContain(path.join(targetDir, `whitelist.json.bak-${expectedStamp}`));
+
+    expect(await readFile(path.join(targetDir, 'smp', 'level.dat'), 'utf8')).toBe(
+      'cloud-level-data',
+    );
+    expect(
+      await readFile(path.join(targetDir, `smp.bak-${expectedStamp}`, 'level.dat'), 'utf8'),
+    ).toBe('local-progress');
+    expect(await readFile(path.join(targetDir, 'whitelist.json'), 'utf8')).toBe('[]');
+    expect(
+      await readFile(path.join(targetDir, `whitelist.json.bak-${expectedStamp}`), 'utf8'),
+    ).toBe('[{"name":"local"}]');
+  });
+
+  it('rejects absolute POSIX path, Windows drive path, zip-slip, symlinks, hardlinks, and case collisions', async () => {
+    const dir = await makeTempDir();
+
+    const cases: Array<{
+      name: string;
+      entries: Parameters<typeof writeSyntheticTarGz>[1];
+    }> = [
+      {
+        name: 'absolute POSIX path',
+        entries: [{ path: '/etc/passwd', body: 'x' }],
+      },
+      {
+        name: 'Windows drive path',
+        entries: [{ path: 'C:/Windows/win.ini', body: 'x' }],
+      },
+      {
+        name: 'Windows backslash traversal',
+        entries: [{ path: 'world\\..\\..\\evil.txt', body: 'x' }],
+      },
+      {
+        name: 'POSIX zip-slip traversal',
+        entries: [{ path: '../escape.txt', body: 'x' }],
+      },
+      {
+        name: 'symlink entry',
+        entries: [{ path: 'world/link', type: 'SymbolicLink', linkpath: '/etc/passwd' }],
+      },
+      {
+        name: 'hardlink entry',
+        entries: [{ path: 'world/hard', type: 'Link', linkpath: 'world/level.dat' }],
+      },
+      {
+        name: 'case-insensitive filename collision',
+        entries: [
+          { path: 'World/Foo.dat', body: 'a' },
+          { path: 'world/foo.dat', body: 'b' },
+        ],
+      },
+    ];
+
+    for (const [index, testCase] of cases.entries()) {
+      const archivePath = path.join(dir, `unsafe-${index}.tar.gz`);
+      await writeSyntheticTarGz(archivePath, testCase.entries);
+      await expect(validateArchiveSafety(archivePath), testCase.name).rejects.toSatisfy(
+        (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+      );
+    }
+  });
+
+  it('does not modify target directory when archive validation fails', async () => {
+    const dir = await makeTempDir();
+    const targetDir = await makeTempDir();
+    const markerPath = path.join(targetDir, 'keep.txt');
+    await writeFile(markerPath, 'untouched');
+
+    const badArchive = path.join(dir, 'bad.tar.gz');
+    await writeSyntheticTarGz(badArchive, [{ path: '../escape.txt', body: 'boom' }]);
+
+    await expect(extractSnapshotArchive(badArchive, targetDir)).rejects.toSatisfy(
+      (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+    );
+    expect(await readFile(markerPath, 'utf8')).toBe('untouched');
+  });
+});
