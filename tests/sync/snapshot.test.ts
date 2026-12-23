@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { isWorldPassError, WorldPassError } from '../../src/shared/errors';
+import { isWorldPassError, ValidationError, WorldPassError } from '../../src/shared/errors';
 import { getSnapshotArchiveKey, getSnapshotManifestKey } from '../../src/shared/keys';
 import type {
   DeleteObjectResult,
@@ -143,7 +143,8 @@ describe('snapshot sync engine', () => {
 
     expect(result.entry.snapshotId).toBe('snap-2');
     expect(result.metadata.latestSnapshotId).toBe('snap-2');
-    expect(result.prunedSnapshotIds).toEqual([]);
+    expect(result.prunedSnapshotIds).toEqual(['snap-1']);
+    expect(result.manifest.snapshots.map((s) => s.snapshotId)).toEqual(['snap-2']);
     expect(result.warnings.length).toBe(1);
     expect(result.warnings[0]).toContain('snap-1');
   });
@@ -297,5 +298,194 @@ describe('snapshot sync engine', () => {
         'utf8',
       ),
     ).toBe('local-save');
+  });
+
+  it('retries prune manifest CAS on concurrent setSnapshotPinned and preserves newly pinned snapshot', async () => {
+    let clockMs = Date.parse('2026-12-23T00:00:00.000Z');
+    const base = new InMemoryStorageAdapter({ now: () => new Date(clockMs) });
+    const serverDir = await makeTempDir();
+    const lockGuard = createLockGuard(1);
+
+    // Seed snap-1, snap-2, snap-3 without pruning
+    for (let i = 1; i <= 3; i += 1) {
+      clockMs += 60_000;
+      await seedServerDir(serverDir, `v${i}`);
+      await uploadSnapshot({
+        adapter: base,
+        worldId: 'race-world',
+        snapshotId: `snap-${i}`,
+        serverDir,
+        createdBy: 'Alice',
+        lockGuard,
+        maxUnpinnedSnapshots: 10,
+      });
+    }
+
+    // Intercept the first prune manifest putObject (2nd manifest putObject during snap-4 upload)
+    // and concurrently pin snap-1 before forwarding the stale ifMatch putObject.
+    const manifestKey = getSnapshotManifestKey('race-world');
+    let manifestPutCount = 0;
+    let concurrentPinTriggered = false;
+    const racingAdapter = Object.create(base) as InMemoryStorageAdapter;
+    const origPut = base.putObject.bind(base);
+    racingAdapter.putObject = async (
+      key: string,
+      body: Uint8Array,
+      options?: PutObjectOptions,
+    ): Promise<PutObjectResult> => {
+      if (key === manifestKey) {
+        manifestPutCount += 1;
+        if (manifestPutCount === 2 && !concurrentPinTriggered) {
+          concurrentPinTriggered = true;
+          await setSnapshotPinned({
+            adapter: base,
+            worldId: 'race-world',
+            snapshotId: 'snap-1',
+            pinned: true,
+          });
+        }
+      }
+      return await origPut(key, body, options);
+    };
+
+    clockMs += 60_000;
+    await seedServerDir(serverDir, 'v4');
+    const result = await uploadSnapshot({
+      adapter: racingAdapter,
+      worldId: 'race-world',
+      snapshotId: 'snap-4',
+      serverDir,
+      createdBy: 'Alice',
+      lockGuard,
+      maxUnpinnedSnapshots: 2,
+    });
+
+    expect(concurrentPinTriggered).toBe(true);
+    expect(result.warnings).toEqual([]);
+    // snap-1 was concurrently pinned, so snap-2 (next oldest unpinned) must be pruned instead
+    expect(result.prunedSnapshotIds).toEqual(['snap-2']);
+    expect(result.manifest.snapshots.map((s) => s.snapshotId)).toEqual([
+      'snap-1',
+      'snap-3',
+      'snap-4',
+    ]);
+    expect(result.manifest.snapshots.find((s) => s.snapshotId === 'snap-1')?.pinned).toBe(true);
+
+    // snap-1 archive must NOT have been deleted; snap-2 archive must be deleted
+    await expect(
+      base.headObject(getSnapshotArchiveKey('race-world', 'snap-1')),
+    ).resolves.toBeDefined();
+    await expect(base.headObject(getSnapshotArchiveKey('race-world', 'snap-2'))).rejects.toSatisfy(
+      (error: unknown) => isWorldPassError(error) && error.code === 'STORAGE_NOT_FOUND',
+    );
+  });
+
+  it('aborts pruning without deleting archives when lockGuard throws LOCK_LOST during pruning', async () => {
+    let clockMs = Date.parse('2026-12-23T00:00:00.000Z');
+    const base = new InMemoryStorageAdapter({ now: () => new Date(clockMs) });
+    const serverDir = await makeTempDir();
+    await seedServerDir(serverDir, 'v1');
+
+    await uploadSnapshot({
+      adapter: base,
+      worldId: 'prune-fenced',
+      snapshotId: 'snap-1',
+      serverDir,
+      createdBy: 'Alice',
+      lockGuard: createLockGuard(1),
+      maxUnpinnedSnapshots: 1,
+    });
+
+    let deleteCalls = 0;
+    const spyAdapter = Object.create(base) as InMemoryStorageAdapter;
+    const origDelete = base.deleteObject.bind(base);
+    spyAdapter.deleteObject = async (key: string): Promise<DeleteObjectResult> => {
+      deleteCalls += 1;
+      return await origDelete(key);
+    };
+
+    // assertHeld calls in uploadSnapshot:
+    // 1: start, 2: before archive put, 3: before manifest commit, 4: inside manifest commit,
+    // 5: inside metadata commit, 6: inside pruneOldUnpinnedSnapshots
+    let checks = 0;
+    const lockGuard = createLockGuard(1, async () => {
+      checks += 1;
+      if (checks >= 6) {
+        throw new WorldPassError('LOCK_LOST', 'Lock expired before pruning');
+      }
+    });
+
+    clockMs += 60_000;
+    await seedServerDir(serverDir, 'v2');
+    const result = await uploadSnapshot({
+      adapter: spyAdapter,
+      worldId: 'prune-fenced',
+      snapshotId: 'snap-2',
+      serverDir,
+      createdBy: 'Alice',
+      lockGuard,
+      maxUnpinnedSnapshots: 1,
+    });
+
+    expect(result.entry.snapshotId).toBe('snap-2');
+    expect(result.metadata.latestSnapshotId).toBe('snap-2');
+    expect(result.prunedSnapshotIds).toEqual([]);
+    expect(result.warnings.length).toBe(1);
+    expect(result.warnings[0]).toContain('Lock expired before pruning');
+    expect(deleteCalls).toBe(0);
+    expect(result.manifest.snapshots.map((s) => s.snapshotId)).toEqual(['snap-1', 'snap-2']);
+    await expect(
+      base.headObject(getSnapshotArchiveKey('prune-fenced', 'snap-1')),
+    ).resolves.toBeDefined();
+  });
+
+  it('rejects duplicate snapshotId with ValidationError without overwriting existing pinned snapshot', async () => {
+    const adapter = new InMemoryStorageAdapter();
+    const serverDir = await makeTempDir();
+    const downloadDir = await makeTempDir();
+    await seedServerDir(serverDir, 'original-v1');
+
+    const first = await uploadSnapshot({
+      adapter,
+      worldId: 'dup-world',
+      snapshotId: 'snap-pinned',
+      serverDir,
+      createdBy: 'Alice',
+      lockGuard: createLockGuard(1),
+      pinned: true,
+      note: 'Original pinned',
+    });
+
+    await seedServerDir(serverDir, 'overwrite-attempt-v2');
+    await expect(
+      uploadSnapshot({
+        adapter,
+        worldId: 'dup-world',
+        snapshotId: 'snap-pinned',
+        serverDir,
+        createdBy: 'Bob',
+        lockGuard: createLockGuard(2),
+        pinned: false,
+        note: 'Attempted overwrite',
+      }),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof ValidationError &&
+        error.code === 'VALIDATION_ERROR' &&
+        error.message.includes('snap-pinned'),
+    );
+
+    const downloaded = await downloadSnapshot({
+      adapter,
+      worldId: 'dup-world',
+      snapshotId: 'snap-pinned',
+      targetServerDir: downloadDir,
+    });
+    expect(downloaded.entry.pinned).toBe(true);
+    expect(downloaded.entry.note).toBe('Original pinned');
+    expect(downloaded.entry.sha256).toBe(first.entry.sha256);
+    expect(await readFile(path.join(downloadDir, 'world', 'level.dat'), 'utf8')).toBe(
+      'original-v1',
+    );
   });
 });
