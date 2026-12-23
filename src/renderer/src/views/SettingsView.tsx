@@ -1,0 +1,995 @@
+/// <reference types="vite/client" />
+import {
+  useId,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactElement,
+} from 'react';
+import {
+  INVITE_CODE_PREFIX,
+  INVITE_MIN_PASSPHRASE_LENGTH,
+  isValidWorldId,
+  type LocalConfig,
+  type LocalWorldEntry,
+} from '../../../shared';
+import './SettingsView.css';
+
+export interface SettingsViewProps {
+  readonly config: LocalConfig | null;
+  readonly onConfigUpdated: (config: LocalConfig) => void;
+  readonly onNotify?: ((message: string) => void) | undefined;
+  readonly disabled?: boolean | undefined;
+}
+
+type SettingsTabId = 'profile' | 'import' | 'export';
+
+interface FeedbackState {
+  readonly kind: 'success' | 'error';
+  readonly message: string;
+}
+
+const SETTINGS_TABS: ReadonlyArray<{ readonly id: SettingsTabId; readonly label: string }> = [
+  { id: 'profile', label: 'Profile & Worlds' },
+  { id: 'import', label: '.worldpass Invite Import' },
+  { id: 'export', label: '.worldpass Invite Export' },
+];
+
+export function SettingsView({
+  config,
+  onConfigUpdated,
+  onNotify,
+  disabled = false,
+}: SettingsViewProps): ReactElement {
+  const baseId = useId();
+  const [activeTab, setActiveTab] = useState<SettingsTabId>('profile');
+  const tabRefs = useRef<Record<SettingsTabId, HTMLButtonElement | null>>({
+    profile: null,
+    import: null,
+    export: null,
+  });
+
+  // Profile state
+  const [displayNameDraft, setDisplayNameDraft] = useState<string | null>(null);
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [profileFeedback, setProfileFeedback] = useState<FeedbackState | null>(null);
+
+  // Add World form state
+  const [newWorldId, setNewWorldId] = useState('');
+  const [newDisplayName, setNewDisplayName] = useState('');
+  const [newServerDir, setNewServerDir] = useState('');
+  const [newJavaPath, setNewJavaPath] = useState('');
+  const [newPlayitPath, setNewPlayitPath] = useState('');
+  const [newR2AccountId, setNewR2AccountId] = useState('');
+  const [newR2Bucket, setNewR2Bucket] = useState('');
+  const [worldBusy, setWorldBusy] = useState(false);
+  const [worldFeedback, setWorldFeedback] = useState<FeedbackState | null>(null);
+
+  // Import Invite state
+  const [importInviteValue, setImportInviteValue] = useState('');
+  const [importPassphrase, setImportPassphrase] = useState('');
+  const [importServerDir, setImportServerDir] = useState('');
+  const [importBusy, setImportBusy] = useState(false);
+  const [importFeedback, setImportFeedback] = useState<FeedbackState | null>(null);
+
+  // Export Invite state
+  const [exportWorldSelection, setExportWorldSelection] = useState<string | null>(null);
+  const [exportPassphrase, setExportPassphrase] = useState('');
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportedInviteCode, setExportedInviteCode] = useState<string | null>(null);
+  const [exportedForWorldId, setExportedForWorldId] = useState<string | null>(null);
+  const [exportFeedback, setExportFeedback] = useState<FeedbackState | null>(null);
+
+  const displayNameValue = displayNameDraft ?? config?.displayName ?? '';
+  const activeWorld =
+    config?.worlds.find((world) => world.worldId === config.activeWorldId) ?? null;
+  const effectiveExportWorldId =
+    exportWorldSelection ?? config?.activeWorldId ?? config?.worlds[0]?.worldId ?? '';
+
+  const notify = (message: string): void => {
+    onNotify?.(message);
+  };
+
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
+    const currentIndex = SETTINGS_TABS.findIndex((tab) => tab.id === activeTab);
+    if (currentIndex === -1) {
+      return;
+    }
+
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight') {
+      nextIndex = (currentIndex + 1) % SETTINGS_TABS.length;
+    } else if (event.key === 'ArrowLeft') {
+      nextIndex = (currentIndex - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = SETTINGS_TABS.length - 1;
+    }
+
+    if (nextIndex === null) {
+      return;
+    }
+
+    const nextTab = SETTINGS_TABS[nextIndex];
+    if (!nextTab) {
+      return;
+    }
+
+    event.preventDefault();
+    setActiveTab(nextTab.id);
+    tabRefs.current[nextTab.id]?.focus();
+  };
+
+  // --- Profile Save ---
+  const handleSaveProfile = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault();
+    if (!config) {
+      setProfileFeedback({ kind: 'error', message: 'Configuration is not loaded yet.' });
+      return;
+    }
+
+    const trimmedName = displayNameValue.trim();
+    if (trimmedName.length === 0) {
+      setProfileFeedback({ kind: 'error', message: 'Display name cannot be empty.' });
+      return;
+    }
+
+    setProfileBusy(true);
+    setProfileFeedback(null);
+    try {
+      const result = await window.worldpass.config.saveConfig({
+        ...config,
+        displayName: trimmedName,
+      });
+      if (!result.ok) {
+        setProfileFeedback({ kind: 'error', message: result.error.message });
+        return;
+      }
+      setDisplayNameDraft(null);
+      onConfigUpdated(result.data);
+      setProfileFeedback({ kind: 'success', message: 'Profile saved.' });
+      notify('Profile saved.');
+    } catch (error) {
+      setProfileFeedback({
+        kind: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  // --- World Selection ---
+  const handleSelectWorld = async (worldId: string): Promise<void> => {
+    if (disabled || worldBusy) {
+      return;
+    }
+
+    setWorldBusy(true);
+    setWorldFeedback(null);
+    try {
+      const result = await window.worldpass.worlds.selectWorld({ worldId });
+      if (!result.ok) {
+        setWorldFeedback({ kind: 'error', message: result.error.message });
+        return;
+      }
+      onConfigUpdated(result.data);
+      setWorldFeedback({ kind: 'success', message: `Switched active world to ${worldId}.` });
+      notify(`Switched active world to ${worldId}.`);
+    } catch (error) {
+      setWorldFeedback({
+        kind: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setWorldBusy(false);
+    }
+  };
+
+  // --- Native Pickers ---
+  const handlePickAddServerDir = async (): Promise<void> => {
+    const result = await window.worldpass.config.pickDirectory({
+      title: 'Select Minecraft Server Folder',
+    });
+    if (result.ok && result.data !== null) {
+      setNewServerDir(result.data);
+    }
+  };
+
+  const handlePickJavaPath = async (): Promise<void> => {
+    const result = await window.worldpass.config.pickFile({
+      title: 'Select Java Executable',
+    });
+    if (result.ok && result.data !== null) {
+      setNewJavaPath(result.data);
+    }
+  };
+
+  const handlePickPlayitPath = async (): Promise<void> => {
+    const result = await window.worldpass.config.pickFile({
+      title: 'Select playit.gg Executable',
+    });
+    if (result.ok && result.data !== null) {
+      setNewPlayitPath(result.data);
+    }
+  };
+
+  const handlePickInviteFile = async (): Promise<void> => {
+    const result = await window.worldpass.config.pickFile({
+      title: 'Select .worldpass Invite File',
+      filters: [{ name: 'WorldPass Invite', extensions: ['worldpass', 'txt'] }],
+    });
+    if (result.ok && result.data !== null) {
+      setImportInviteValue(result.data);
+    }
+  };
+
+  const handlePickImportServerDir = async (): Promise<void> => {
+    const result = await window.worldpass.config.pickDirectory({
+      title: 'Select Local Server Folder',
+    });
+    if (result.ok && result.data !== null) {
+      setImportServerDir(result.data);
+    }
+  };
+
+  // --- Add World ---
+  const handleAddWorld = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault();
+    if (!config) {
+      setWorldFeedback({ kind: 'error', message: 'Configuration is not loaded yet.' });
+      return;
+    }
+
+    const trimmedWorldId = newWorldId.trim();
+    const trimmedServerDir = newServerDir.trim();
+    const trimmedDisplayName = newDisplayName.trim();
+    const trimmedJavaPath = newJavaPath.trim();
+    const trimmedPlayitPath = newPlayitPath.trim();
+    const trimmedAccountId = newR2AccountId.trim();
+    const trimmedBucket = newR2Bucket.trim();
+
+    if (!isValidWorldId(trimmedWorldId)) {
+      setWorldFeedback({
+        kind: 'error',
+        message: 'World ID must be lowercase letters, numbers, or hyphens (e.g. survival-smp).',
+      });
+      return;
+    }
+
+    if (config.worlds.some((world) => world.worldId === trimmedWorldId)) {
+      setWorldFeedback({
+        kind: 'error',
+        message: `World "${trimmedWorldId}" already exists in your configuration.`,
+      });
+      return;
+    }
+
+    if (trimmedServerDir.length === 0) {
+      setWorldFeedback({ kind: 'error', message: 'Server folder path is required.' });
+      return;
+    }
+
+    if (trimmedAccountId.length > 0 !== trimmedBucket.length > 0) {
+      setWorldFeedback({
+        kind: 'error',
+        message: 'Provide both R2 Account ID and R2 Bucket Name, or leave both blank.',
+      });
+      return;
+    }
+
+    const entry: LocalWorldEntry = {
+      worldId: trimmedWorldId,
+      serverDir: trimmedServerDir,
+      ...(trimmedDisplayName.length > 0 ? { displayName: trimmedDisplayName } : {}),
+      ...(trimmedJavaPath.length > 0 ? { javaPath: trimmedJavaPath } : {}),
+      ...(trimmedPlayitPath.length > 0 ? { playitPath: trimmedPlayitPath } : {}),
+      ...(trimmedAccountId.length > 0 && trimmedBucket.length > 0
+        ? { r2: { accountId: trimmedAccountId, bucket: trimmedBucket } }
+        : {}),
+    };
+
+    const nextConfig: LocalConfig = {
+      ...config,
+      activeWorldId: config.activeWorldId ?? entry.worldId,
+      worlds: [...config.worlds, entry],
+    };
+
+    setWorldBusy(true);
+    setWorldFeedback(null);
+    try {
+      const result = await window.worldpass.config.saveConfig(nextConfig);
+      if (!result.ok) {
+        setWorldFeedback({ kind: 'error', message: result.error.message });
+        return;
+      }
+      onConfigUpdated(result.data);
+      setNewWorldId('');
+      setNewDisplayName('');
+      setNewServerDir('');
+      setNewJavaPath('');
+      setNewPlayitPath('');
+      setNewR2AccountId('');
+      setNewR2Bucket('');
+      setWorldFeedback({ kind: 'success', message: `Added world "${entry.worldId}".` });
+      notify(`Added world "${entry.worldId}".`);
+    } catch (error) {
+      setWorldFeedback({
+        kind: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setWorldBusy(false);
+    }
+  };
+
+  // --- Import Invite ---
+  const handleImportInvite = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault();
+    const trimmedInvite = importInviteValue.trim();
+    const trimmedServerDir = importServerDir.trim();
+
+    if (trimmedInvite.length === 0) {
+      setImportFeedback({
+        kind: 'error',
+        message: `Paste a ${INVITE_CODE_PREFIX}<code> invite string or pick a .worldpass file.`,
+      });
+      return;
+    }
+
+    if (importPassphrase.length === 0) {
+      setImportFeedback({ kind: 'error', message: 'Passphrase is required.' });
+      return;
+    }
+
+    if (trimmedServerDir.length === 0) {
+      setImportFeedback({ kind: 'error', message: 'Local server folder is required.' });
+      return;
+    }
+
+    setImportBusy(true);
+    setImportFeedback(null);
+    try {
+      const result = await window.worldpass.worlds.importInvite({
+        invite: trimmedInvite,
+        passphrase: importPassphrase,
+        serverDir: trimmedServerDir,
+        selectAfterImport: true,
+      });
+      if (!result.ok) {
+        setImportFeedback({ kind: 'error', message: result.error.message });
+        return;
+      }
+      onConfigUpdated(result.data.config);
+      setImportInviteValue('');
+      setImportPassphrase('');
+      setImportServerDir('');
+      const importedLabel = result.data.world.displayName ?? result.data.world.worldId;
+      setImportFeedback({
+        kind: 'success',
+        message: `Imported world "${importedLabel}" successfully.`,
+      });
+      notify(`Imported world "${importedLabel}".`);
+    } catch (error) {
+      setImportFeedback({
+        kind: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  // --- Export Invite ---
+  const exportPassphraseTooShort =
+    exportPassphrase.length > 0 && exportPassphrase.length < INVITE_MIN_PASSPHRASE_LENGTH;
+
+  const handleExportInvite = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault();
+    if (effectiveExportWorldId.length === 0) {
+      setExportFeedback({ kind: 'error', message: 'Select a world to export.' });
+      return;
+    }
+
+    if (exportPassphrase.length < INVITE_MIN_PASSPHRASE_LENGTH) {
+      setExportFeedback({
+        kind: 'error',
+        message: `Passphrase must be at least ${INVITE_MIN_PASSPHRASE_LENGTH} characters.`,
+      });
+      return;
+    }
+
+    setExportBusy(true);
+    setExportFeedback(null);
+    try {
+      const result = await window.worldpass.worlds.exportInvite({
+        worldId: effectiveExportWorldId,
+        passphrase: exportPassphrase,
+      });
+      if (!result.ok) {
+        setExportFeedback({ kind: 'error', message: result.error.message });
+        return;
+      }
+      setExportedInviteCode(result.data.inviteCode);
+      setExportedForWorldId(effectiveExportWorldId);
+      setExportFeedback({
+        kind: 'success',
+        message: `Encrypted invite generated for "${effectiveExportWorldId}".`,
+      });
+      notify('Encrypted invite generated.');
+    } catch (error) {
+      setExportFeedback({
+        kind: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
+  const handleCopyInviteCode = async (): Promise<void> => {
+    if (!exportedInviteCode) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(exportedInviteCode);
+      setExportFeedback({ kind: 'success', message: 'Invite code copied to clipboard.' });
+      notify('Invite code copied to clipboard.');
+    } catch (error) {
+      setExportFeedback({
+        kind: 'error',
+        message:
+          error instanceof Error
+            ? `Failed to copy invite code: ${error.message}`
+            : 'Failed to copy invite code.',
+      });
+    }
+  };
+
+  const handleSaveInviteFile = (): void => {
+    if (!exportedInviteCode) {
+      return;
+    }
+    const worldSlug = exportedForWorldId ?? (effectiveExportWorldId || 'world');
+    const filename = `${worldSlug}.worldpass`;
+    const blob = new Blob([exportedInviteCode], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    setExportFeedback({ kind: 'success', message: `Saved ${filename}.` });
+    notify(`Saved ${filename}.`);
+  };
+
+  return (
+    <section className="wp-settings" aria-label="Settings">
+      <header className="wp-settings-header">
+        <h1>Settings &amp; Onboarding</h1>
+        <p>
+          Configure your display profile, local Minecraft worlds, and encrypted{' '}
+          <code>.worldpass</code> friend invites.
+        </p>
+      </header>
+
+      <div className="wp-settings-banner">
+        <strong>Security Reminder:</strong> Always scope your Cloudflare R2 API token to a single
+        bucket. Secrets are stored encrypted in your OS keyring.
+        {disabled ? ' Destructive world changes are disabled while hosting.' : ''}
+      </div>
+
+      <div className="wp-settings-card">
+        <div
+          className="wp-settings-tablist"
+          role="tablist"
+          aria-label="Settings sections"
+          onKeyDown={handleTabKeyDown}
+        >
+          {SETTINGS_TABS.map((tab) => {
+            const selected = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                ref={(node) => {
+                  tabRefs.current[tab.id] = node;
+                }}
+                id={`${baseId}-tab-${tab.id}`}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                tabIndex={selected ? 0 : -1}
+                className="wp-settings-tab"
+                onClick={() => setActiveTab(tab.id)}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Tab 1: Profile & Worlds */}
+        <div
+          role="tabpanel"
+          aria-labelledby={`${baseId}-tab-profile`}
+          hidden={activeTab !== 'profile'}
+        >
+          <div className="wp-settings-panel-inner">
+            <section className="wp-settings-section" aria-label="Local profile">
+              <h2>Local Profile</h2>
+              <form className="wp-form-grid" onSubmit={handleSaveProfile}>
+                <label className="wp-field" htmlFor={`${baseId}-display-name`}>
+                  <span className="wp-field-label">Display Name</span>
+                  <input
+                    id={`${baseId}-display-name`}
+                    className="wp-input"
+                    type="text"
+                    value={displayNameValue}
+                    onChange={(event) => setDisplayNameDraft(event.target.value)}
+                    placeholder="Your display name"
+                    disabled={config === null || profileBusy}
+                  />
+                </label>
+
+                <div className="wp-field" style={{ justifyContent: 'flex-end' }}>
+                  <button
+                    type="submit"
+                    className="wp-btn wp-btn--primary"
+                    disabled={config === null || profileBusy}
+                  >
+                    {profileBusy ? 'Saving…' : 'Save Profile'}
+                  </button>
+                </div>
+              </form>
+
+              {profileFeedback !== null ? (
+                <div
+                  className={`wp-feedback wp-feedback--${profileFeedback.kind}`}
+                  role={profileFeedback.kind === 'error' ? 'alert' : 'status'}
+                >
+                  {profileFeedback.message}
+                </div>
+              ) : null}
+            </section>
+
+            <section className="wp-settings-section" aria-label="Keyring and R2 status">
+              <h2>Keyring &amp; R2 Connection Status</h2>
+              <div className="wp-settings-status-row" data-testid="r2-status">
+                <div>
+                  {activeWorld?.r2 ? (
+                    <>
+                      <strong>R2 Bucket:</strong> <code>{activeWorld.r2.bucket}</code> &middot;{' '}
+                      <strong>Account:</strong> <code>{activeWorld.r2.accountId}</code>
+                    </>
+                  ) : (
+                    <span>Not configured</span>
+                  )}
+                </div>
+                <span
+                  className={`wp-settings-pill ${
+                    activeWorld?.r2 ? 'wp-settings-pill--ok' : 'wp-settings-pill--muted'
+                  }`}
+                >
+                  {activeWorld?.r2 ? 'Keyring Ready' : 'Not Configured'}
+                </span>
+              </div>
+            </section>
+
+            <section className="wp-settings-section" aria-label="Configured worlds">
+              <h2>Configured Worlds</h2>
+              {config && config.worlds.length > 0 ? (
+                <ul className="wp-worlds-list">
+                  {config.worlds.map((world) => {
+                    const isActive = config.activeWorldId === world.worldId;
+                    return (
+                      <li
+                        key={world.worldId}
+                        className={`wp-world-item ${isActive ? 'wp-world-item--active' : ''}`}
+                      >
+                        <div className="wp-world-meta">
+                          <span className="wp-world-name">
+                            {world.displayName ?? world.worldId}
+                          </span>
+                          <span className="wp-world-detail">
+                            {world.worldId} &middot; {world.serverDir}
+                            {world.r2 ? ` · R2: ${world.r2.bucket}` : ''}
+                          </span>
+                        </div>
+                        {isActive ? (
+                          <span className="wp-settings-pill wp-settings-pill--ok">Active</span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="wp-btn"
+                            disabled={disabled || worldBusy}
+                            onClick={() => void handleSelectWorld(world.worldId)}
+                          >
+                            Select World
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                <p className="wp-settings-section-sub">
+                  No worlds configured yet. Add a world below or import a <code>.worldpass</code>{' '}
+                  invite.
+                </p>
+              )}
+            </section>
+
+            <section className="wp-settings-section" aria-label="Add world">
+              <h2>Add World</h2>
+              <form className="wp-form-grid" onSubmit={handleAddWorld}>
+                <label className="wp-field" htmlFor={`${baseId}-world-id`}>
+                  <span className="wp-field-label">World ID (slug)</span>
+                  <input
+                    id={`${baseId}-world-id`}
+                    className="wp-input"
+                    type="text"
+                    value={newWorldId}
+                    onChange={(event) => setNewWorldId(event.target.value)}
+                    placeholder="e.g. create-modded"
+                    disabled={disabled || config === null || worldBusy}
+                  />
+                </label>
+
+                <label className="wp-field" htmlFor={`${baseId}-world-display-name`}>
+                  <span className="wp-field-label">World Display Name</span>
+                  <input
+                    id={`${baseId}-world-display-name`}
+                    className="wp-input"
+                    type="text"
+                    value={newDisplayName}
+                    onChange={(event) => setNewDisplayName(event.target.value)}
+                    placeholder="e.g. Create Modded"
+                    disabled={disabled || config === null || worldBusy}
+                  />
+                </label>
+
+                <label className="wp-field wp-field--full" htmlFor={`${baseId}-server-dir`}>
+                  <span className="wp-field-label">Server Directory</span>
+                  <div className="wp-input-row">
+                    <input
+                      id={`${baseId}-server-dir`}
+                      className="wp-input"
+                      type="text"
+                      value={newServerDir}
+                      onChange={(event) => setNewServerDir(event.target.value)}
+                      placeholder="/path/to/minecraft-server"
+                      disabled={disabled || config === null || worldBusy}
+                    />
+                    <button
+                      type="button"
+                      className="wp-btn"
+                      onClick={() => void handlePickAddServerDir()}
+                      disabled={disabled || config === null || worldBusy}
+                    >
+                      Browse Folder
+                    </button>
+                  </div>
+                </label>
+
+                <label className="wp-field" htmlFor={`${baseId}-java-path`}>
+                  <span className="wp-field-label">Java Path (optional)</span>
+                  <div className="wp-input-row">
+                    <input
+                      id={`${baseId}-java-path`}
+                      className="wp-input"
+                      type="text"
+                      value={newJavaPath}
+                      onChange={(event) => setNewJavaPath(event.target.value)}
+                      placeholder="Auto-detect java"
+                      disabled={disabled || config === null || worldBusy}
+                    />
+                    <button
+                      type="button"
+                      className="wp-btn"
+                      onClick={() => void handlePickJavaPath()}
+                      disabled={disabled || config === null || worldBusy}
+                    >
+                      Browse Java
+                    </button>
+                  </div>
+                </label>
+
+                <label className="wp-field" htmlFor={`${baseId}-playit-path`}>
+                  <span className="wp-field-label">playit.gg Path (optional)</span>
+                  <div className="wp-input-row">
+                    <input
+                      id={`${baseId}-playit-path`}
+                      className="wp-input"
+                      type="text"
+                      value={newPlayitPath}
+                      onChange={(event) => setNewPlayitPath(event.target.value)}
+                      placeholder="Auto-detect playit"
+                      disabled={disabled || config === null || worldBusy}
+                    />
+                    <button
+                      type="button"
+                      className="wp-btn"
+                      onClick={() => void handlePickPlayitPath()}
+                      disabled={disabled || config === null || worldBusy}
+                    >
+                      Browse playit
+                    </button>
+                  </div>
+                </label>
+
+                <label className="wp-field" htmlFor={`${baseId}-r2-account`}>
+                  <span className="wp-field-label">R2 Account ID (optional)</span>
+                  <input
+                    id={`${baseId}-r2-account`}
+                    className="wp-input"
+                    type="text"
+                    value={newR2AccountId}
+                    onChange={(event) => setNewR2AccountId(event.target.value)}
+                    placeholder="Cloudflare account ID"
+                    disabled={disabled || config === null || worldBusy}
+                  />
+                </label>
+
+                <label className="wp-field" htmlFor={`${baseId}-r2-bucket`}>
+                  <span className="wp-field-label">R2 Bucket (optional)</span>
+                  <input
+                    id={`${baseId}-r2-bucket`}
+                    className="wp-input"
+                    type="text"
+                    value={newR2Bucket}
+                    onChange={(event) => setNewR2Bucket(event.target.value)}
+                    placeholder="worldpass-smp-bucket"
+                    disabled={disabled || config === null || worldBusy}
+                  />
+                </label>
+
+                <div className="wp-field wp-field--full">
+                  <div className="wp-actions-row">
+                    <button
+                      type="submit"
+                      className="wp-btn wp-btn--primary"
+                      disabled={disabled || config === null || worldBusy}
+                    >
+                      {worldBusy ? 'Adding…' : 'Add World'}
+                    </button>
+                  </div>
+                </div>
+              </form>
+
+              {worldFeedback !== null ? (
+                <div
+                  className={`wp-feedback wp-feedback--${worldFeedback.kind}`}
+                  role={worldFeedback.kind === 'error' ? 'alert' : 'status'}
+                >
+                  {worldFeedback.message}
+                </div>
+              ) : null}
+            </section>
+          </div>
+        </div>
+
+        {/* Tab 2: .worldpass Invite Import */}
+        <div
+          role="tabpanel"
+          aria-labelledby={`${baseId}-tab-import`}
+          hidden={activeTab !== 'import'}
+        >
+          <div className="wp-settings-panel-inner">
+            <section className="wp-settings-section" aria-label="Import .worldpass invite">
+              <h2>Import .worldpass Invite</h2>
+              <p className="wp-settings-section-sub">
+                Paste a <code>{INVITE_CODE_PREFIX}&lt;code&gt;</code> string or pick a{' '}
+                <code>.worldpass</code> file, enter the shared passphrase, and choose your local
+                Minecraft server folder.
+              </p>
+
+              <form className="wp-form-grid" onSubmit={handleImportInvite}>
+                <label className="wp-field wp-field--full" htmlFor={`${baseId}-import-invite`}>
+                  <span className="wp-field-label">Invite Code or .worldpass File</span>
+                  <div className="wp-input-row">
+                    <textarea
+                      id={`${baseId}-import-invite`}
+                      className="wp-textarea"
+                      value={importInviteValue}
+                      onChange={(event) => setImportInviteValue(event.target.value)}
+                      placeholder={`${INVITE_CODE_PREFIX}... or pick a .worldpass file`}
+                      disabled={disabled || importBusy}
+                    />
+                  </div>
+                  <div className="wp-actions-row">
+                    <button
+                      type="button"
+                      className="wp-btn"
+                      onClick={() => void handlePickInviteFile()}
+                      disabled={disabled || importBusy}
+                    >
+                      Pick .worldpass File
+                    </button>
+                  </div>
+                </label>
+
+                <label className="wp-field" htmlFor={`${baseId}-import-passphrase`}>
+                  <span className="wp-field-label">Invite Passphrase</span>
+                  <input
+                    id={`${baseId}-import-passphrase`}
+                    className="wp-input"
+                    type="password"
+                    value={importPassphrase}
+                    onChange={(event) => setImportPassphrase(event.target.value)}
+                    placeholder="Enter shared passphrase"
+                    disabled={disabled || importBusy}
+                  />
+                </label>
+
+                <label className="wp-field" htmlFor={`${baseId}-import-server-dir`}>
+                  <span className="wp-field-label">Destination Server Directory</span>
+                  <div className="wp-input-row">
+                    <input
+                      id={`${baseId}-import-server-dir`}
+                      className="wp-input"
+                      type="text"
+                      value={importServerDir}
+                      onChange={(event) => setImportServerDir(event.target.value)}
+                      placeholder="/path/to/minecraft-server"
+                      disabled={disabled || importBusy}
+                    />
+                    <button
+                      type="button"
+                      className="wp-btn"
+                      onClick={() => void handlePickImportServerDir()}
+                      disabled={disabled || importBusy}
+                    >
+                      Browse Destination
+                    </button>
+                  </div>
+                </label>
+
+                <div className="wp-field wp-field--full">
+                  <div className="wp-actions-row">
+                    <button
+                      type="submit"
+                      className="wp-btn wp-btn--primary"
+                      disabled={disabled || importBusy}
+                    >
+                      {importBusy ? 'Importing…' : 'Import Invite'}
+                    </button>
+                  </div>
+                </div>
+              </form>
+
+              {importFeedback !== null ? (
+                <div
+                  className={`wp-feedback wp-feedback--${importFeedback.kind}`}
+                  role={importFeedback.kind === 'error' ? 'alert' : 'status'}
+                >
+                  {importFeedback.message}
+                </div>
+              ) : null}
+            </section>
+          </div>
+        </div>
+
+        {/* Tab 3: .worldpass Invite Export */}
+        <div
+          role="tabpanel"
+          aria-labelledby={`${baseId}-tab-export`}
+          hidden={activeTab !== 'export'}
+        >
+          <div className="wp-settings-panel-inner">
+            <section className="wp-settings-section" aria-label="Export .worldpass invite">
+              <h2>Export .worldpass Invite</h2>
+              <p className="wp-settings-section-sub">
+                Encrypt your world&apos;s R2 credentials and shared tunnel configuration into a
+                password-protected <code>{INVITE_CODE_PREFIX}</code> invite code or{' '}
+                <code>.worldpass</code> file.
+              </p>
+
+              <form className="wp-form-grid" onSubmit={handleExportInvite}>
+                <label className="wp-field" htmlFor={`${baseId}-export-world`}>
+                  <span className="wp-field-label">World to Export</span>
+                  <select
+                    id={`${baseId}-export-world`}
+                    className="wp-select"
+                    value={effectiveExportWorldId}
+                    onChange={(event) => setExportWorldSelection(event.target.value)}
+                    disabled={!config || config.worlds.length === 0 || exportBusy}
+                  >
+                    {config && config.worlds.length > 0 ? (
+                      config.worlds.map((world) => (
+                        <option key={world.worldId} value={world.worldId}>
+                          {world.displayName ?? world.worldId} ({world.worldId})
+                        </option>
+                      ))
+                    ) : (
+                      <option value="">No worlds available</option>
+                    )}
+                  </select>
+                </label>
+
+                <label className="wp-field" htmlFor={`${baseId}-export-passphrase`}>
+                  <span className="wp-field-label">
+                    Encryption Passphrase (min {INVITE_MIN_PASSPHRASE_LENGTH} chars)
+                  </span>
+                  <input
+                    id={`${baseId}-export-passphrase`}
+                    className="wp-input"
+                    type="password"
+                    value={exportPassphrase}
+                    onChange={(event) => setExportPassphrase(event.target.value)}
+                    placeholder={`At least ${INVITE_MIN_PASSPHRASE_LENGTH} characters`}
+                    disabled={!config || config.worlds.length === 0 || exportBusy}
+                  />
+                  {exportPassphraseTooShort ? (
+                    <span className="wp-hint wp-hint--error" role="alert">
+                      Passphrase must be at least {INVITE_MIN_PASSPHRASE_LENGTH} characters.
+                    </span>
+                  ) : (
+                    <span className="wp-hint">
+                      Encrypted with AES-256-GCM + scrypt. Share the passphrase separately.
+                    </span>
+                  )}
+                </label>
+
+                <div className="wp-field wp-field--full">
+                  <div className="wp-actions-row">
+                    <button
+                      type="submit"
+                      className="wp-btn wp-btn--primary"
+                      disabled={
+                        !config ||
+                        config.worlds.length === 0 ||
+                        exportBusy ||
+                        exportPassphrase.length < INVITE_MIN_PASSPHRASE_LENGTH
+                      }
+                    >
+                      {exportBusy ? 'Generating…' : 'Generate Invite'}
+                    </button>
+                  </div>
+                </div>
+              </form>
+
+              {exportedInviteCode !== null ? (
+                <div className="wp-export-box">
+                  <label className="wp-field" htmlFor={`${baseId}-exported-code`}>
+                    <span className="wp-field-label">Generated Invite Code</span>
+                    <textarea
+                      id={`${baseId}-exported-code`}
+                      className="wp-textarea"
+                      readOnly
+                      value={exportedInviteCode}
+                    />
+                  </label>
+                  <div className="wp-actions-row">
+                    <button
+                      type="button"
+                      className="wp-btn wp-btn--primary"
+                      onClick={() => void handleCopyInviteCode()}
+                    >
+                      Copy Invite Code
+                    </button>
+                    <button type="button" className="wp-btn" onClick={handleSaveInviteFile}>
+                      Save .worldpass File
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {exportFeedback !== null ? (
+                <div
+                  className={`wp-feedback wp-feedback--${exportFeedback.kind}`}
+                  role={exportFeedback.kind === 'error' ? 'alert' : 'status'}
+                >
+                  {exportFeedback.message}
+                </div>
+              ) : null}
+            </section>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
