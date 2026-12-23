@@ -314,6 +314,13 @@ export function createCloseGuardStopAction(
   };
 }
 
+const CLOSE_GUARD_STOPPABLE_STATES: ReadonlySet<HostState> = new Set<HostState>([
+  'hosting',
+  'stopping',
+  'uploading',
+  'upload_failed',
+]);
+
 /**
  * Default Electron message-box prompt for the Close Guard.
  */
@@ -323,23 +330,44 @@ export async function promptCloseGuardDialog(
   state: HostState,
 ): Promise<CloseGuardAction> {
   const statusLabel = getTrayStatusLabel(state);
+  const canStopAndUpload = CLOSE_GUARD_STOPPABLE_STATES.has(state);
+
+  if (canStopAndUpload) {
+    const result = await dialog.showMessageBox(window, {
+      type: 'warning',
+      title: 'WorldPass is Active',
+      message: `WorldPass is currently "${statusLabel}".`,
+      detail:
+        'Closing the app now could interrupt your Minecraft server or lose unsaved world progress. Choose how you want to proceed:',
+      buttons: ['Hide to Tray', 'Stop & Upload', 'Cancel'],
+      defaultId: 0,
+      cancelId: 2,
+      noLink: true,
+    });
+
+    if (result.response === 0) {
+      return 'hide';
+    }
+    if (result.response === 1) {
+      return 'stop_and_upload';
+    }
+    return 'cancel';
+  }
+
   const result = await dialog.showMessageBox(window, {
     type: 'warning',
     title: 'WorldPass is Active',
     message: `WorldPass is currently "${statusLabel}".`,
     detail:
-      'Closing the app now could interrupt your Minecraft server or lose unsaved world progress. Choose how you want to proceed:',
-    buttons: ['Hide to Tray', 'Stop & Upload', 'Cancel'],
+      'Closing the app now could interrupt an active operation. Choose how you want to proceed:',
+    buttons: ['Hide to Tray', 'Cancel'],
     defaultId: 0,
-    cancelId: 2,
+    cancelId: 1,
     noLink: true,
   });
 
   if (result.response === 0) {
     return 'hide';
-  }
-  if (result.response === 1) {
-    return 'stop_and_upload';
   }
   return 'cancel';
 }

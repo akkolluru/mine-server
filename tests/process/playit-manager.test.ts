@@ -766,5 +766,87 @@ describe('PlayitManager', () => {
       runProc?.emitClose(0, 'SIGTERM');
       await stopPromise;
     });
+
+    it('notifies onTunnelAddressChange on initial detection, updates while connected, and clearing on stop/exit', async () => {
+      let runProc: MockChildProcess | undefined;
+      const spawnFn: PlayitSpawnFn = (_command, args) => {
+        if (args[0] === '--version') {
+          return createVersionSuccessProc();
+        }
+        runProc = new MockChildProcess();
+        return runProc;
+      };
+
+      const manager = new PlayitManager({ spawn: spawnFn });
+      const addresses: Array<string | null> = [];
+      const unsubscribe = manager.onTunnelAddressChange((addr) => addresses.push(addr));
+
+      await manager.start();
+      runProc?.stdout.write('tunnels running\n');
+      expect(manager.getStatus()).toBe('connected');
+      expect(addresses).toEqual([]);
+
+      // Delayed address arrives after already connected
+      runProc?.stdout.write('assigned: first-host.gl.joinmc.link => 127.0.0.1:25565\n');
+      // Updated address while still connected
+      runProc?.stdout.write('assigned: second-host.gl.at.ply.gg:19132 => 127.0.0.1:25565\n');
+      // Duplicate address should not re-emit
+      runProc?.stdout.write('assigned: second-host.gl.at.ply.gg:19132 => 127.0.0.1:25565\n');
+
+      const stopPromise = manager.stop();
+      runProc?.emitClose(0, 'SIGTERM');
+      await stopPromise;
+
+      expect(addresses).toEqual([
+        'first-host.gl.joinmc.link',
+        'second-host.gl.at.ply.gg:19132',
+        null,
+      ]);
+      unsubscribe();
+    });
+
+    it('resolves stop() via post-SIGKILL fallback timer when child never closes stdio', async () => {
+      vi.useFakeTimers();
+      expect(() => new PlayitManager({ forceKillTimeoutMs: 0 })).toThrow(ValidationError);
+
+      let runProc: MockChildProcess | undefined;
+      const spawnFn: PlayitSpawnFn = (_command, args) => {
+        if (args[0] === '--version') {
+          return createVersionSuccessProc();
+        }
+        runProc = new MockChildProcess();
+        return runProc;
+      };
+
+      const manager = new PlayitManager({
+        spawn: spawnFn,
+        stopTimeoutMs: 1_000,
+        forceKillTimeoutMs: 2_000,
+      });
+
+      const startPromise = manager.start();
+      await vi.advanceTimersByTimeAsync(0);
+      await startPromise;
+
+      let stopResolved = false;
+      const stopPromise = manager.stop().then(() => {
+        stopResolved = true;
+      });
+
+      expect(runProc?.killSignals).toEqual(['SIGTERM']);
+
+      // Advance past stopTimeoutMs -> SIGKILL sent, but child never emits close/exit
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(runProc?.killSignals).toEqual(['SIGTERM', 'SIGKILL']);
+      expect(stopResolved).toBe(false);
+
+      // Advance past forceKillTimeoutMs -> fallback timer resolves stop()
+      await vi.advanceTimersByTimeAsync(2_000);
+      await stopPromise;
+      expect(stopResolved).toBe(true);
+      expect(manager.isRunning()).toBe(false);
+      expect(manager.getStatus()).toBe('stopped');
+      vi.useRealTimers();
+    });
   });
 });

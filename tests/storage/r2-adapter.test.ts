@@ -670,4 +670,60 @@ describe('R2StorageAdapter', () => {
     const serverDate = await adapter.getServerTime();
     expect(serverDate.getTime()).toBe(SERVER_DATE.getTime());
   });
+
+  it('maps 404 from HeadBucketCommand in getServerTime() to STORAGE_ERROR (not STORAGE_NOT_FOUND)', async () => {
+    const adapter = new R2StorageAdapter({
+      accountId: 'acc123',
+      bucket: 'my-bucket',
+      accessKeyId: 'id',
+      secretAccessKey: 'secret',
+      client: createMockClient(async () => {
+        throw { $metadata: { httpStatusCode: 404 }, name: 'NotFound', message: 'Bucket not found' };
+      }),
+    });
+
+    await expect(adapter.getServerTime()).rejects.toMatchObject({
+      code: 'STORAGE_ERROR',
+    });
+  });
+
+  it('throws STORAGE_ERROR when ETag header is missing or empty in getObject, headObject, and putObject', async () => {
+    for (const badEtag of [undefined, '', '""']) {
+      const adapter = new R2StorageAdapter({
+        accountId: 'acc123',
+        bucket: 'my-bucket',
+        accessKeyId: 'id',
+        secretAccessKey: 'secret',
+        client: createMockClient(async (command) => {
+          if (command instanceof GetObjectCommand) {
+            return {
+              Body: { transformToByteArray: async () => new Uint8Array([1]) },
+              ETag: badEtag,
+              $metadata: { httpHeaders: { date: SERVER_DATE_RFC } },
+            };
+          }
+          if (command instanceof HeadObjectCommand) {
+            return {
+              ETag: badEtag,
+              ContentLength: 1,
+              $metadata: { httpHeaders: { date: SERVER_DATE_RFC } },
+            };
+          }
+          if (command instanceof PutObjectCommand) {
+            return {
+              ETag: badEtag,
+              $metadata: { httpHeaders: { date: SERVER_DATE_RFC } },
+            };
+          }
+          throw new Error('Unexpected command');
+        }),
+      });
+
+      await expect(adapter.getObject('k')).rejects.toMatchObject({ code: 'STORAGE_ERROR' });
+      await expect(adapter.headObject('k')).rejects.toMatchObject({ code: 'STORAGE_ERROR' });
+      await expect(adapter.putObject('k', new Uint8Array([1]))).rejects.toMatchObject({
+        code: 'STORAGE_ERROR',
+      });
+    }
+  });
 });

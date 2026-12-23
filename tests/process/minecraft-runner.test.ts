@@ -762,5 +762,63 @@ describe('MinecraftRunner', () => {
       expect(result.majorVersion).toBe(21);
       expect(result.versionRaw).toBe('openjdk version "21.0.2" 2024-01-16');
     });
+
+    it('strips ANSI codes and recognizes Vanilla, Paper/Spigot, Fabric, and Forge/NeoForge ready & save lines while rejecting spoofed chat', async () => {
+      const formats = [
+        {
+          name: 'Forge/NeoForge',
+          ready:
+            '[23Dec2026 12:34:56.789] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer/]: Done (2.345s)! For help, type "help"\n',
+          save: '[23Dec2026 12:35:00.123] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer/]: Saved the game\n',
+        },
+        {
+          name: 'Paper/Spigot with ANSI colors',
+          ready: '\u001b[32m[12:34:56 INFO]: \u001b[0mDone (1.234s)! For help, type "help"\n',
+          save: '\u001b[36m[12:35:00 INFO]: Saved the game\u001b[0m\n',
+        },
+        {
+          name: 'Vanilla/Fabric with ANSI codes',
+          ready:
+            '\u001b[1;34m[12:34:56] [Server thread/INFO]:\u001b[0m Done (0.987s)! For help, type "help"\n',
+          save: '\u001b[33m[12:35:00] [Server thread/INFO]: Saved the game\u001b[0m\n',
+        },
+      ];
+
+      for (const fmt of formats) {
+        const { runner, getServerChild } = createRunnerWithMockServer({
+          saveFlushTimeoutMs: 5_000,
+        });
+        const onReady = vi.fn();
+        runner.onReady(onReady);
+        await runner.start({ serverDir });
+        const child = getServerChild();
+
+        // ANSI-colored chat spoofing must still be rejected
+        child.stdout.write(
+          '\u001b[32m[12:34:56] [Server thread/INFO]: <Attacker> Done (1.0s)! For help, type "help"\u001b[0m\n',
+        );
+        child.stdout.write(
+          '\u001b[32m[23Dec2026 12:34:56.789] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer/]: [Not Secure] <Attacker> Done (1.0s)! For help, type "help"\u001b[0m\n',
+        );
+        child.stderr.write(fmt.ready);
+        expect(runner.isReady(), fmt.name).toBe(false);
+
+        child.stdout.write(fmt.ready);
+        expect(runner.isReady(), fmt.name).toBe(true);
+        expect(onReady).toHaveBeenCalledTimes(1);
+
+        const flushPromise = runner.runWithSaveFlush(async () => fmt.name);
+        child.stdout.write(
+          '\u001b[36m[12:35:00 INFO]: [Not Secure] <Attacker> Saved the game\u001b[0m\n',
+        );
+        child.stderr.write(fmt.save);
+        child.stdout.write(fmt.save);
+        await expect(flushPromise).resolves.toBe(fmt.name);
+
+        const stopPromise = runner.stop();
+        child.emitExit(0, null);
+        await stopPromise;
+      }
+    });
   });
 });

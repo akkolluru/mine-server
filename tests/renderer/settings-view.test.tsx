@@ -379,4 +379,138 @@ describe('SettingsView', () => {
     await user.click(screen.getByRole('button', { name: 'Browse Java' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Native dialog crashed');
   });
+
+  it('displays R2 Configured badge instead of Keyring Ready when R2 is configured', () => {
+    createMockWorldPass();
+    render(<SettingsView config={DEFAULT_TEST_CONFIG} onConfigUpdated={vi.fn()} />);
+
+    const r2Status = screen.getByTestId('r2-status');
+    expect(r2Status).toHaveTextContent('R2 Configured');
+    expect(r2Status).not.toHaveTextContent('Keyring Ready');
+  });
+
+  it('disables Local Profile inputs and Edit/Remove world buttons when disabled is true', () => {
+    createMockWorldPass();
+    render(<SettingsView config={DEFAULT_TEST_CONFIG} onConfigUpdated={vi.fn()} disabled />);
+
+    expect(screen.getByLabelText('Display Name')).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Save Profile' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Remove' })).toBeDisabled();
+  });
+
+  it('edits an existing world inline, validates heapMinMb <= heapMaxMb, and preserves sync metadata', async () => {
+    const user = userEvent.setup();
+    const syncedConfig: LocalConfig = {
+      ...DEFAULT_TEST_CONFIG,
+      worlds: [
+        {
+          worldId: 'survival-smp',
+          displayName: 'Survival SMP',
+          serverDir: '/mc/survival-smp',
+          heapMinMb: 2048,
+          heapMaxMb: 4096,
+          r2: { accountId: 'acc123', bucket: 'worldpass-smp' },
+          lastSyncedSnapshotId: 'snap-042',
+          lastSyncedEpoch: 42,
+        },
+      ],
+    };
+    const mock = createMockWorldPass({ initialConfig: syncedConfig });
+    mock.mocks.configSaveConfig.mockImplementation(async (cfg: LocalConfig) => ({
+      ok: true,
+      data: cfg,
+    }));
+
+    const onConfigUpdated = vi.fn();
+    render(<SettingsView config={syncedConfig} onConfigUpdated={onConfigUpdated} />);
+
+    await user.click(screen.getByRole('button', { name: 'Edit' }));
+
+    const displayNameInput = screen.getByLabelText('Edit Display Name');
+    const heapMinInput = screen.getByLabelText('Edit Heap Min MB');
+    const heapMaxInput = screen.getByLabelText('Edit Heap Max MB');
+
+    expect(displayNameInput).toHaveValue('Survival SMP');
+    expect(heapMinInput).toHaveValue(2048);
+    expect(heapMaxInput).toHaveValue(4096);
+
+    // Invalid heap range rejected before saving
+    await user.clear(heapMinInput);
+    await user.type(heapMinInput, '8192');
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /Minimum heap \(MB\) must be less than or equal to maximum heap \(MB\)/i,
+    );
+    expect(mock.mocks.configSaveConfig).not.toHaveBeenCalled();
+
+    // Valid edit preserves lastSyncedSnapshotId and lastSyncedEpoch
+    await user.clear(heapMinInput);
+    await user.type(heapMinInput, '3072');
+    await user.clear(displayNameInput);
+    await user.type(displayNameInput, 'Survival SMP v2');
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }));
+
+    await waitFor(() => {
+      expect(mock.mocks.configSaveConfig).toHaveBeenCalledTimes(1);
+    });
+
+    const saved = mock.mocks.configSaveConfig.mock.calls[0]?.[0] as LocalConfig;
+    expect(saved.worlds[0]).toEqual({
+      worldId: 'survival-smp',
+      displayName: 'Survival SMP v2',
+      serverDir: '/mc/survival-smp',
+      heapMinMb: 3072,
+      heapMaxMb: 4096,
+      r2: { accountId: 'acc123', bucket: 'worldpass-smp' },
+      lastSyncedSnapshotId: 'snap-042',
+      lastSyncedEpoch: 42,
+    });
+    expect(onConfigUpdated).toHaveBeenCalledWith(saved);
+  });
+
+  it('removes a world after inline confirmation and updates activeWorldId', async () => {
+    const user = userEvent.setup();
+    const multiWorldConfig: LocalConfig = {
+      ...DEFAULT_TEST_CONFIG,
+      activeWorldId: 'survival-smp',
+      worlds: [
+        ...DEFAULT_TEST_CONFIG.worlds,
+        {
+          worldId: 'create-modded',
+          displayName: 'Create Modded',
+          serverDir: '/mc/create-modded',
+        },
+      ],
+    };
+    const mock = createMockWorldPass({ initialConfig: multiWorldConfig });
+    mock.mocks.configSaveConfig.mockImplementation(async (cfg: LocalConfig) => ({
+      ok: true,
+      data: cfg,
+    }));
+
+    const onConfigUpdated = vi.fn();
+    render(<SettingsView config={multiWorldConfig} onConfigUpdated={onConfigUpdated} />);
+
+    const removeButtons = screen.getAllByRole('button', { name: 'Remove' });
+    await user.click(removeButtons[0]!);
+
+    // Cancel does not call saveConfig
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(mock.mocks.configSaveConfig).not.toHaveBeenCalled();
+
+    // Confirm Remove removes the active world and promotes the next remaining world
+    await user.click(screen.getAllByRole('button', { name: 'Remove' })[0]!);
+    await user.click(screen.getByRole('button', { name: 'Confirm Remove' }));
+
+    await waitFor(() => {
+      expect(mock.mocks.configSaveConfig).toHaveBeenCalledTimes(1);
+    });
+
+    const saved = mock.mocks.configSaveConfig.mock.calls[0]?.[0] as LocalConfig;
+    expect(saved.activeWorldId).toBe('create-modded');
+    expect(saved.worlds).toHaveLength(1);
+    expect(saved.worlds[0]?.worldId).toBe('create-modded');
+    expect(onConfigUpdated).toHaveBeenCalledWith(saved);
+  });
 });

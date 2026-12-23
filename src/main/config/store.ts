@@ -391,6 +391,23 @@ export class SecretStore {
     );
   }
 
+  private async loadOrRecoverSecretsFile(): Promise<EncryptedSecretsFile> {
+    try {
+      return await this.loadSecretsFile();
+    } catch (error) {
+      if (error instanceof ValidationError) {
+        await rename(this.secretsPath, `${this.secretsPath}.corrupt-${Date.now()}`).catch(
+          () => undefined,
+        );
+        return {
+          schemaVersion: SCHEMA_VERSION,
+          worlds: {},
+        };
+      }
+      throw error;
+    }
+  }
+
   private async saveSecretsFile(file: EncryptedSecretsFile): Promise<void> {
     const validated = parseWithSchema(EncryptedSecretsFileSchema, file, SECRETS_FILENAME);
     const serialized = `${JSON.stringify(validated, null, 2)}\n`;
@@ -470,7 +487,7 @@ export class SecretStore {
     const encodedCiphertext = encryptedBuffer.toString('base64');
 
     return this.writeQueue.run(async () => {
-      const file = await this.loadSecretsFile();
+      const file = await this.loadOrRecoverSecretsFile();
       await this.saveSecretsFile({
         schemaVersion: SCHEMA_VERSION,
         worlds: {
@@ -488,11 +505,27 @@ export class SecretStore {
     const validWorldId = parseWithSchema(WorldIdSchema, worldId, 'worldId');
 
     return this.writeQueue.run(async () => {
-      const file = await readValidatedJsonFile(
-        this.secretsPath,
-        EncryptedSecretsFileSchema,
-        SECRETS_FILENAME,
-      );
+      let file: EncryptedSecretsFile | null;
+      try {
+        file = await readValidatedJsonFile(
+          this.secretsPath,
+          EncryptedSecretsFileSchema,
+          SECRETS_FILENAME,
+        );
+      } catch (error) {
+        if (error instanceof ValidationError) {
+          await rename(this.secretsPath, `${this.secretsPath}.corrupt-${Date.now()}`).catch(
+            () => undefined,
+          );
+          await this.saveSecretsFile({
+            schemaVersion: SCHEMA_VERSION,
+            worlds: {},
+          });
+          return;
+        }
+        throw error;
+      }
+
       if (file === null || file.worlds[validWorldId] === undefined) {
         return;
       }

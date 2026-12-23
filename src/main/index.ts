@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Tray } from 'electron';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ConfigStore, createElectronSafeStorageAdapter, SecretStore } from './config';
 import { HostController } from './controller';
 import { registerIpcHandlers, type IpcHandlerRegistration } from './ipc';
@@ -139,20 +140,32 @@ function createMainWindow(): BrowserWindow {
       : null;
   const allowedDevOrigin = allowedDevUrl !== null ? new URL(allowedDevUrl).origin : null;
 
-  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  win.webContents.on('will-navigate', (event, targetUrl) => {
+  const packagedRendererPath = resolve(__dirname, '../renderer/index.html');
+  const isAllowedNavigationUrl = (targetUrl: string): boolean => {
     try {
       const parsed = new URL(targetUrl);
+      if (!app.isPackaged) {
+        return allowedDevOrigin !== null && parsed.origin === allowedDevOrigin;
+      }
       if (parsed.protocol === 'file:') {
-        return;
+        return resolve(fileURLToPath(parsed)) === packagedRendererPath;
       }
-      if (!app.isPackaged && allowedDevOrigin !== null && parsed.origin === allowedDevOrigin) {
-        return;
-      }
+      return false;
     } catch {
-      // Invalid URL; fall through to block.
+      return false;
     }
-    event.preventDefault();
+  };
+
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isAllowedNavigationUrl(targetUrl)) {
+      event.preventDefault();
+    }
+  });
+  win.webContents.on('will-redirect', (event, targetUrl) => {
+    if (!isAllowedNavigationUrl(targetUrl)) {
+      event.preventDefault();
+    }
   });
 
   if (allowedDevUrl !== null) {

@@ -4,7 +4,7 @@
  */
 
 import type { OpenDialogOptions, OpenDialogReturnValue } from 'electron';
-import { readFile, stat } from 'node:fs/promises';
+import { lstat, open } from 'node:fs/promises';
 import type { z } from 'zod';
 import {
   ConfigSaveRequestSchema,
@@ -19,6 +19,7 @@ import {
   HostStartRequestSchema,
   HostStopRequestSchema,
   INVITE_CODE_PREFIX,
+  INVITE_MAX_INPUT_BYTES,
   IPC_CHANNELS,
   SCHEMA_VERSION,
   serializeIpcError,
@@ -76,6 +77,7 @@ export interface MainWindowLike {
   isDestroyed(): boolean;
   readonly webContents: {
     send(channel: string, ...args: unknown[]): void;
+    readonly mainFrame?: unknown;
   };
 }
 
@@ -234,16 +236,30 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
   const registeredChannels: string[] = [];
 
   const assertAuthorizedSender = (event: unknown): void => {
-    const mainWindow = deps.getMainWindow();
-    if (mainWindow === null || mainWindow.isDestroyed()) {
+    const hasSenderProp = typeof event === 'object' && event !== null && 'sender' in event;
+    const sender = hasSenderProp ? (event as { readonly sender?: unknown }).sender : undefined;
+    if (!hasSenderProp && sender === undefined) {
       return;
     }
-    const sender =
-      typeof event === 'object' && event !== null && 'sender' in event
-        ? (event as { readonly sender?: unknown }).sender
-        : undefined;
-    if (sender !== undefined && sender !== mainWindow.webContents) {
+
+    const mainWindow = deps.getMainWindow();
+    if (mainWindow === null || mainWindow.isDestroyed() || sender !== mainWindow.webContents) {
       throw new WorldPassError('VALIDATION_ERROR', 'IPC request rejected: unauthorized sender.');
+    }
+
+    const senderFrame =
+      'senderFrame' in (event as object)
+        ? (event as { readonly senderFrame?: unknown }).senderFrame
+        : undefined;
+    if (
+      senderFrame !== undefined &&
+      mainWindow.webContents.mainFrame !== undefined &&
+      senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new WorldPassError(
+        'VALIDATION_ERROR',
+        'IPC request rejected: unauthorized sender frame.',
+      );
     }
   };
 
@@ -484,7 +500,32 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
           `Cannot save configuration while host controller is in state "${currentState}".`,
         );
       }
-      return await deps.configStore.save(config);
+      const existing = await deps.configStore.load();
+      const existingWorldsById = new Map(existing.worlds.map((world) => [world.worldId, world]));
+      const sanitizedWorlds: LocalWorldEntry[] = config.worlds.map((world) => {
+        const persisted = existingWorldsById.get(world.worldId);
+        if (persisted === undefined) {
+          return world;
+        }
+        const merged: LocalWorldEntry = { ...world };
+        if (persisted.lastSyncedSnapshotId !== undefined) {
+          merged.lastSyncedSnapshotId = persisted.lastSyncedSnapshotId;
+        } else {
+          delete merged.lastSyncedSnapshotId;
+        }
+        if (persisted.lastSyncedEpoch !== undefined) {
+          merged.lastSyncedEpoch = persisted.lastSyncedEpoch;
+        } else {
+          delete merged.lastSyncedEpoch;
+        }
+        return merged;
+      });
+      const sanitizedConfig: LocalConfig = {
+        ...config,
+        clientId: existing.clientId,
+        worlds: sanitizedWorlds,
+      };
+      return await deps.configStore.save(sanitizedConfig);
     },
   );
 
@@ -556,18 +597,82 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
         !rawInvite.includes('\0') &&
         rawInvite.toLowerCase().endsWith('.worldpass');
       if (isWorldPassFilePath) {
+        let linkInfo: Awaited<ReturnType<typeof lstat>> | null = null;
         try {
-          const info = await stat(rawInvite);
-          if (info.isFile() && info.size <= 1_048_576) {
-            rawInvite = (await readFile(rawInvite, 'utf8')).trim();
-          }
+          linkInfo = await lstat(rawInvite);
         } catch {
           // Not a readable local file; fall through to decryptInvite for standard validation error.
+        }
+
+        if (linkInfo !== null) {
+          if (linkInfo.isSymbolicLink()) {
+            throw new WorldPassError(
+              'INVALID_INVITE_FORMAT',
+              'Invite file cannot be a symbolic link.',
+            );
+          }
+          if (linkInfo.isFile()) {
+            const fh = await open(rawInvite, 'r');
+            try {
+              const fileInfo = await fh.stat();
+              if (!fileInfo.isFile()) {
+                throw new WorldPassError(
+                  'INVALID_INVITE_FORMAT',
+                  'Invite path must reference a regular file.',
+                );
+              }
+              if (fileInfo.size > INVITE_MAX_INPUT_BYTES) {
+                throw new WorldPassError(
+                  'INVALID_INVITE_FORMAT',
+                  `Invite file exceeds maximum allowed size of ${INVITE_MAX_INPUT_BYTES} bytes.`,
+                );
+              }
+              const buffer = Buffer.allocUnsafe(INVITE_MAX_INPUT_BYTES + 1);
+              let totalRead = 0;
+              while (totalRead < buffer.length) {
+                const { bytesRead } = await fh.read(
+                  buffer,
+                  totalRead,
+                  buffer.length - totalRead,
+                  null,
+                );
+                if (bytesRead === 0) {
+                  break;
+                }
+                totalRead += bytesRead;
+              }
+              if (totalRead > INVITE_MAX_INPUT_BYTES) {
+                throw new WorldPassError(
+                  'INVALID_INVITE_FORMAT',
+                  `Invite file exceeds maximum allowed size of ${INVITE_MAX_INPUT_BYTES} bytes.`,
+                );
+              }
+              rawInvite = buffer.subarray(0, totalRead).toString('utf8').trim();
+            } finally {
+              await fh.close();
+            }
+          }
         }
       }
       const payload = rawInvite.startsWith(INVITE_CODE_PREFIX)
         ? await decodeInviteCode(rawInvite, req.passphrase)
         : await decryptInvite(rawInvite, req.passphrase);
+
+      const existingConfig = await deps.configStore.load();
+      const willSelect =
+        req.selectAfterImport === true ||
+        (req.selectAfterImport !== false && existingConfig.activeWorldId === null);
+      const overwritesActiveWorld = existingConfig.activeWorldId === payload.worldId;
+
+      if (willSelect || overwritesActiveWorld) {
+        const currentState = deps.hostController.getSnapshot().state;
+        if (currentState !== 'idle' && currentState !== 'error') {
+          throw new WorldPassError(
+            'INVALID_STATE_TRANSITION',
+            `Cannot import world while host controller is in state "${currentState}".`,
+          );
+        }
+      }
 
       const secrets: WorldSecrets = {
         accessKeyId: payload.r2.accessKeyId,
@@ -581,7 +686,6 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
       // so we never write plaintext secrets or partial config state.
       await deps.secretStore.setWorldSecrets(payload.worldId, secrets);
 
-      const existingConfig = await deps.configStore.load();
       const existingWorld = existingConfig.worlds.find((w) => w.worldId === payload.worldId);
 
       const worldEntry: LocalWorldEntry = {
@@ -598,10 +702,11 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
       let finalConfig = await deps.configStore.upsertWorld(worldEntry);
       const shouldSelect =
         req.selectAfterImport === true ||
-        (req.selectAfterImport === undefined && finalConfig.activeWorldId === null);
+        (req.selectAfterImport !== false && finalConfig.activeWorldId === null);
 
       if (shouldSelect) {
         finalConfig = await deps.configStore.selectWorld(payload.worldId);
+        deps.hostController.clearWorldScopedState?.(payload.worldId);
       }
 
       return {

@@ -17,8 +17,32 @@ const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/
 const R2_ACCOUNT_ID_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const R2_BUCKET_PATTERN = /^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$/;
 const CONTROL_PATH_CHARS_PATTERN = /[\0\r\n]/;
+const WINDOWS_DRIVE_ABS_PATTERN = /^[a-zA-Z]:[\\/]/;
+const WINDOWS_UNC_PREFIX_PATTERN = /^\\\\[^\\/]+\\[^\\/]+/;
 const MAX_LOCAL_PATH_LENGTH = 4096;
 const MAX_HEAP_MB = 131072;
+
+function isAbsoluteNonRootPath(value: string): boolean {
+  if (WINDOWS_DRIVE_ABS_PATTERN.test(value)) {
+    const rest = value.slice(2);
+    return !/^[\\/]+$/.test(rest);
+  }
+
+  if (value.startsWith('\\\\')) {
+    const match = WINDOWS_UNC_PREFIX_PATTERN.exec(value);
+    if (match === null) {
+      return false;
+    }
+    const rest = value.slice(match[0].length);
+    return /^[\\/]+[^\\/]/.test(rest);
+  }
+
+  if (value.startsWith('/')) {
+    return !/^\/+$/.test(value);
+  }
+
+  return false;
+}
 
 function decodeBase64ByteLength(value: string): number | null {
   if (value.length === 0 || !BASE64_PATTERN.test(value)) {
@@ -73,12 +97,16 @@ const InviteKdfSaltSchema = z.string().refine((value) => {
 
 const SafePathStringSchema = z
   .string()
-  .min(1)
-  .max(MAX_LOCAL_PATH_LENGTH)
   .refine(
     (value) => !CONTROL_PATH_CHARS_PATTERN.test(value),
     'Path must not contain NUL or newline characters',
-  );
+  )
+  .pipe(z.string().trim().min(1).max(MAX_LOCAL_PATH_LENGTH));
+
+export const SafeAbsoluteNonRootPathSchema = SafePathStringSchema.refine(
+  isAbsoluteNonRootPath,
+  'Path must be an absolute non-root directory path',
+);
 
 // ---------------------------------------------------------------------------
 // 4.1 Primitives
@@ -181,12 +209,29 @@ export const SnapshotEntrySchema = z.object({
   driftFingerprint: DriftFingerprintSchema.nullable(),
 });
 
-export const SnapshotManifestSchema = z.object({
-  schemaVersion: z.literal(SCHEMA_VERSION),
-  worldId: WorldIdSchema,
-  snapshots: z.array(SnapshotEntrySchema),
-  updatedAt: IsoTimestampSchema,
-});
+export const SnapshotManifestSchema = z
+  .object({
+    schemaVersion: z.literal(SCHEMA_VERSION),
+    worldId: WorldIdSchema,
+    snapshots: z.array(SnapshotEntrySchema),
+    updatedAt: IsoTimestampSchema,
+  })
+  .refine(
+    (manifest) => {
+      const seen = new Set<string>();
+      for (const entry of manifest.snapshots) {
+        if (seen.has(entry.snapshotId)) {
+          return false;
+        }
+        seen.add(entry.snapshotId);
+      }
+      return true;
+    },
+    {
+      message: 'snapshots must not contain duplicate snapshotId entries',
+      path: ['snapshots'],
+    },
+  );
 
 // ---------------------------------------------------------------------------
 // 4.6 .worldpass Invite Payload & Envelope
@@ -246,7 +291,7 @@ export const LocalWorldEntrySchema = z
   .object({
     worldId: WorldIdSchema,
     displayName: z.string().min(1).optional(),
-    serverDir: SafePathStringSchema,
+    serverDir: SafeAbsoluteNonRootPathSchema,
     javaPath: SafePathStringSchema.optional(),
     playitPath: SafePathStringSchema.optional(),
     heapMinMb: z.number().int().min(128).max(MAX_HEAP_MB).optional(),
@@ -269,8 +314,8 @@ export const LocalWorldEntrySchema = z
 export const LocalConfigSchema = z
   .object({
     schemaVersion: z.literal(SCHEMA_VERSION),
-    clientId: z.string().min(1),
-    displayName: z.string().min(1),
+    clientId: z.string().trim().min(1),
+    displayName: z.string().trim().min(1),
     activeWorldId: WorldIdSchema.nullable(),
     worlds: z.array(LocalWorldEntrySchema),
   })

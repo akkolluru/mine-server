@@ -41,6 +41,7 @@ export interface SnapshotsViewProps {
   readonly onSnapshotsChange?: (snapshots: SnapshotEntry[]) => void;
   readonly onNotify?: (message: string) => void;
   readonly onRestoringChange?: ((restoring: boolean) => void) | undefined;
+  readonly onSnapshotRestored?: (() => void) | undefined;
 }
 
 interface ScopedSnapshotResult {
@@ -107,6 +108,7 @@ export function SnapshotsView({
   onSnapshotsChange,
   onNotify,
   onRestoringChange,
+  onSnapshotRestored,
 }: SnapshotsViewProps): ReactElement {
   const isControlled = snapshots !== undefined;
 
@@ -121,6 +123,15 @@ export function SnapshotsView({
   const [restoreState, setRestoreState] = useState<ScopedRestoreTarget | null>(null);
   const [restoring, setRestoring] = useState<boolean>(false);
 
+  const [prevWorldId, setPrevWorldId] = useState<string | null>(worldId);
+  if (prevWorldId !== worldId) {
+    setPrevWorldId(worldId);
+    setRefreshing(false);
+    setBusySnapshotId(null);
+    setSavingNote(false);
+  }
+
+  const currentWorldIdRef = useRef<string | null>(worldId);
   const listRequestIdRef = useRef<number>(0);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
 
@@ -152,13 +163,15 @@ export function SnapshotsView({
       : (currentWorldResult?.error ?? null);
 
   useEffect(() => {
+    currentWorldIdRef.current = worldId;
+    const requestId = listRequestIdRef.current + 1;
+    listRequestIdRef.current = requestId;
+
     if (isControlled || worldId === null) {
       return;
     }
 
     let cancelled = false;
-    const requestId = listRequestIdRef.current + 1;
-    listRequestIdRef.current = requestId;
 
     window.worldpass.snapshots
       .list({ worldId })
@@ -315,18 +328,22 @@ export function SnapshotsView({
     if (busySnapshotId !== null || restoring) {
       return;
     }
+    const targetWorldId = worldId;
     setBusySnapshotId(entry.snapshotId);
     setActionError(null);
 
     try {
       const request =
-        worldId !== null
-          ? { worldId, snapshotId: entry.snapshotId, pinned: !entry.pinned }
+        targetWorldId !== null
+          ? { worldId: targetWorldId, snapshotId: entry.snapshotId, pinned: !entry.pinned }
           : { snapshotId: entry.snapshotId, pinned: !entry.pinned };
 
       const result = await window.worldpass.snapshots.setPinned(request);
+      if (currentWorldIdRef.current !== targetWorldId) {
+        return;
+      }
       if (!result.ok) {
-        setActionError({ worldId, message: result.error.message });
+        setActionError({ worldId: targetWorldId, message: result.error.message });
         return;
       }
 
@@ -337,12 +354,17 @@ export function SnapshotsView({
           : `Unpinned ${entry.snapshotId}.`,
       );
     } catch (error) {
+      if (currentWorldIdRef.current !== targetWorldId) {
+        return;
+      }
       setActionError({
-        worldId,
+        worldId: targetWorldId,
         message: error instanceof Error ? error.message : 'Failed to update pin status.',
       });
     } finally {
-      setBusySnapshotId(null);
+      if (currentWorldIdRef.current === targetWorldId) {
+        setBusySnapshotId(null);
+      }
     }
   };
 
@@ -389,6 +411,7 @@ export function SnapshotsView({
       return;
     }
 
+    const targetWorldId = worldId;
     const trimmed = noteDraft.trim();
     const nextNote = trimmed.length > 0 ? trimmed : null;
 
@@ -398,13 +421,16 @@ export function SnapshotsView({
 
     try {
       const request =
-        worldId !== null
-          ? { worldId, snapshotId: entry.snapshotId, note: nextNote }
+        targetWorldId !== null
+          ? { worldId: targetWorldId, snapshotId: entry.snapshotId, note: nextNote }
           : { snapshotId: entry.snapshotId, note: nextNote };
 
       const result = await window.worldpass.snapshots.updateNote(request);
+      if (currentWorldIdRef.current !== targetWorldId) {
+        return;
+      }
       if (!result.ok) {
-        setActionError({ worldId, message: result.error.message });
+        setActionError({ worldId: targetWorldId, message: result.error.message });
         return;
       }
 
@@ -416,13 +442,18 @@ export function SnapshotsView({
           : `Cleared note for ${entry.snapshotId}.`,
       );
     } catch (error) {
+      if (currentWorldIdRef.current !== targetWorldId) {
+        return;
+      }
       setActionError({
-        worldId,
+        worldId: targetWorldId,
         message: error instanceof Error ? error.message : 'Failed to update note.',
       });
     } finally {
-      setSavingNote(false);
-      setBusySnapshotId(null);
+      if (currentWorldIdRef.current === targetWorldId) {
+        setSavingNote(false);
+        setBusySnapshotId(null);
+      }
     }
   };
 
@@ -477,6 +508,7 @@ export function SnapshotsView({
       }
 
       setRestoreState(null);
+      onSnapshotRestored?.();
       onNotify?.(`Restored ${target.snapshotId} (previous local files backed up to .bak).`);
     } catch (error) {
       setActionError({

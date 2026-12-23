@@ -468,10 +468,32 @@ export async function uploadSnapshot(params: UploadSnapshotParams): Promise<Uplo
         maxCasRetries,
       );
     } catch (commitError) {
-      try {
-        await params.adapter.deleteObject(archiveKey);
-      } catch {
-        // Best-effort orphan archive cleanup; preserve original commit error.
+      const isGuaranteedPreCommit =
+        isWorldPassError(commitError) &&
+        (commitError.code === 'LOCK_LOST' ||
+          commitError.code === 'VALIDATION_ERROR' ||
+          commitError.code === 'STORAGE_PRECONDITION_FAILED');
+
+      let shouldDeleteOrphan = isGuaranteedPreCommit;
+      if (!shouldDeleteOrphan) {
+        try {
+          const currentManifest = await readManifest(params.adapter, worldId);
+          const isCommitted =
+            currentManifest.manifest?.snapshots.some((item) => item.snapshotId === snapshotId) ??
+            false;
+          shouldDeleteOrphan = !isCommitted;
+        } catch {
+          // Ambiguous manifest state: do not delete archive if we cannot confirm absence.
+          shouldDeleteOrphan = false;
+        }
+      }
+
+      if (shouldDeleteOrphan) {
+        try {
+          await params.adapter.deleteObject(archiveKey);
+        } catch {
+          // Best-effort orphan archive cleanup; preserve original commit error.
+        }
       }
       throw commitError;
     }
@@ -667,6 +689,13 @@ export async function downloadSnapshot(
 
   try {
     const object = await params.adapter.getObject(getSnapshotArchiveKey(worldId, snapshotId));
+    if (object.body.byteLength !== entry.sizeBytes) {
+      throw new WorldPassError(
+        'SNAPSHOT_CHECKSUM_MISMATCH',
+        `Snapshot "${snapshotId}" size mismatch: expected ${entry.sizeBytes} bytes, got ${object.body.byteLength} bytes`,
+      );
+    }
+
     await writeFile(tempArchivePath, object.body);
 
     const actualSha256 = await sha256File(tempArchivePath);

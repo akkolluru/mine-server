@@ -219,7 +219,9 @@ class FakePlayitManager implements PlayitManagerLike {
 
   private readonly lineListeners = new Set<PlayitLineListener>();
   private readonly statusListeners = new Set<PlayitStatusListener>();
+  private readonly tunnelAddressListeners = new Set<(address: string | null) => void>();
   private readonly unexpectedExitListeners = new Set<PlayitUnexpectedExitListener>();
+  stopGate: Promise<void> | null = null;
 
   isRunning(): boolean {
     return this.running;
@@ -243,6 +245,18 @@ class FakePlayitManager implements PlayitManagerLike {
     return () => this.statusListeners.delete(callback);
   }
 
+  onTunnelAddressChange(callback: (address: string | null) => void): () => void {
+    this.tunnelAddressListeners.add(callback);
+    return () => this.tunnelAddressListeners.delete(callback);
+  }
+
+  emitTunnelAddress(address: string | null): void {
+    this.tunnelAddress = address;
+    for (const listener of [...this.tunnelAddressListeners]) {
+      listener(address);
+    }
+  }
+
   onUnexpectedExit(callback: PlayitUnexpectedExitListener): () => void {
     this.unexpectedExitListeners.add(callback);
     return () => this.unexpectedExitListeners.delete(callback);
@@ -261,6 +275,9 @@ class FakePlayitManager implements PlayitManagerLike {
 
   async stop(): Promise<void> {
     this.stopCalls += 1;
+    if (this.stopGate !== null) {
+      await this.stopGate;
+    }
     this.running = false;
     this.tunnelAddress = null;
     this.setStatus('stopped');
@@ -1338,5 +1355,246 @@ describe('HostController', () => {
     expect(await restorePromise).toBe('restored');
 
     controller.dispose();
+  });
+
+  describe('iteration 2 hardening regressions', () => {
+    it('never overwrites fenced state with upload_failed during stopAndUpload or forceKill', async () => {
+      const now = () => new Date('2026-05-01T12:00:00.000Z');
+      const storage = new InMemoryStorageAdapter({ now });
+      const { controller, runner, worldId } = await setupHarness({
+        storage,
+        now,
+        lockHeartbeatIntervalMs: 20,
+      });
+
+      await controller.startHosting();
+      expect(controller.getSnapshot().state).toBe('hosting');
+
+      // Simulate stop timeout so we enter stopping with stopTimedOut=true
+      runner.failNextStopWithTimeout = true;
+      await expect(controller.stopAndUpload()).rejects.toMatchObject({ code: 'STOP_TIMEOUT' });
+      expect(controller.getSnapshot().state).toBe('stopping');
+      expect(controller.getSnapshot().stopTimedOut).toBe(true);
+
+      // Hijack the remote lock so heartbeat fences the controller
+      const intruder = new LockManager({
+        storage,
+        worldId,
+        ownerId: 'client-intruder',
+        ownerName: 'Intruder',
+      });
+      await intruder.acquire({ force: true });
+
+      // Wait for heartbeat to detect lock loss and enter fenced
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(controller.getSnapshot().state).toBe('fenced');
+
+      // forceKill while fenced must not overwrite fenced with upload_failed
+      await controller.forceKill();
+      expect(controller.getSnapshot().state).toBe('fenced');
+
+      // resetFromErrorOrFenced recovers cleanly
+      await controller.resetFromErrorOrFenced();
+      expect(controller.getSnapshot().state).toBe('idle');
+
+      controller.dispose();
+    });
+
+    it('rejects forceKill during active graceful stop before timeout, and transitions hosting -> error cleanly', async () => {
+      const { controller, runner, playit, storage, worldId } = await setupHarness();
+
+      await controller.startHosting();
+      expect(controller.getSnapshot().state).toBe('hosting');
+
+      // Block runner.stop() without timeout
+      let releaseStop!: () => void;
+      runner.stopGate = new Promise<void>((resolve) => {
+        releaseStop = resolve;
+      });
+      const stopPromise = controller.stopAndUpload();
+      await Promise.resolve();
+      expect(controller.getSnapshot().state).toBe('stopping');
+
+      // forceKill before STOP_TIMEOUT must be rejected
+      await expect(controller.forceKill()).rejects.toMatchObject({
+        code: 'INVALID_STATE_TRANSITION',
+      });
+
+      releaseStop();
+      runner.stopGate = null;
+      await stopPromise;
+      expect(controller.getSnapshot().state).toBe('idle');
+
+      // Now start again and forceKill directly from hosting -> must release lock & enter error
+      await controller.startHosting();
+      expect(controller.getSnapshot().state).toBe('hosting');
+
+      await controller.forceKill();
+      expect(controller.getSnapshot().state).toBe('error');
+      expect(controller.getSnapshot().lastError).toEqual({
+        code: 'PROCESS_START_FAILED',
+        message: 'Server was force-killed.',
+      });
+      expect(runner.isRunning()).toBe(false);
+      expect(playit.isRunning()).toBe(false);
+      expect(await inspectRemoteLock(storage, worldId)).toBeNull();
+
+      controller.dispose();
+    });
+
+    it('fails startup if Minecraft exits immediately during runner.start() and awaits pendingExitCleanup on restart', async () => {
+      const { controller, runner, playit } = await setupHarness();
+
+      // Case 1: runner exits immediately before runner.start() resolves
+      const origStart = runner.start.bind(runner);
+      runner.start = async (opts) => {
+        const res = await origStart(opts);
+        runner.running = false;
+        return res;
+      };
+
+      await expect(controller.startHosting()).rejects.toMatchObject({
+        code: 'PROCESS_START_FAILED',
+      });
+      expect(controller.getSnapshot().state).toBe('error');
+
+      // Restore normal runner.start
+      runner.start = origStart;
+      await controller.resetFromErrorOrFenced();
+      await controller.startHosting();
+      expect(controller.getSnapshot().state).toBe('hosting');
+
+      // Case 2: unexpected exit triggers async playit.stop() cleanup; immediate reset must await it
+      let cleanupFinished = false;
+      let releaseCleanup!: () => void;
+      playit.stopGate = new Promise<void>((resolve) => {
+        releaseCleanup = () => {
+          cleanupFinished = true;
+          resolve();
+        };
+      });
+
+      runner.emitUnexpectedExit(1, null);
+      expect(controller.getSnapshot().state).toBe('error');
+
+      let resetDone = false;
+      const resetPromise = controller.resetFromErrorOrFenced().then(() => {
+        resetDone = true;
+      });
+
+      // Concurrent reset and startHosting during in-flight reset must be rejected
+      await expect(controller.resetFromErrorOrFenced()).rejects.toMatchObject({
+        code: 'INVALID_STATE_TRANSITION',
+      });
+      await expect(controller.startHosting()).rejects.toMatchObject({
+        code: 'INVALID_STATE_TRANSITION',
+      });
+
+      await Promise.resolve();
+      expect(resetDone).toBe(false);
+
+      releaseCleanup();
+      playit.stopGate = null;
+      await resetPromise;
+      expect(cleanupFinished).toBe(true);
+      expect(resetDone).toBe(true);
+      expect(controller.getSnapshot().state).toBe('idle');
+
+      controller.dispose();
+    });
+
+    it('drops stale refreshStatus() results when invalidated by clearWorldScopedState or startHosting', async () => {
+      const now = () => new Date('2026-05-01T12:00:00.000Z');
+      const storage = new InMemoryStorageAdapter({ now });
+      const { controller, worldId } = await setupHarness({ storage, now });
+
+      await seedCloudSnapshot({
+        storage,
+        worldId,
+        snapshotId: 'snap-slow-1',
+        epoch: 1,
+        createdBy: 'Bob',
+        worldContent: 'slow-world',
+      });
+
+      // Delay getObject so refreshStatus hangs in flight
+      let releaseGet!: () => void;
+      const getGate = new Promise<void>((resolve) => {
+        releaseGet = resolve;
+      });
+      const origGet = storage.getObject.bind(storage);
+      storage.getObject = async (key: string) => {
+        await getGate;
+        return origGet(key);
+      };
+
+      const staleRefresh = controller.refreshStatus();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Invalidate with clearWorldScopedState before the slow R2 fetch finishes
+      controller.clearWorldScopedState(null);
+      releaseGet();
+      await staleRefresh;
+
+      expect(controller.getSnapshot().worldId).toBeNull();
+      expect(controller.getSnapshot().latestMetadata).toBeNull();
+
+      controller.dispose();
+    });
+
+    it('sets remote lock state to uploading in retryUpload() after STOP_TIMEOUT + forceKill', async () => {
+      const now = () => new Date('2026-05-01T12:00:00.000Z');
+      const storage = new InMemoryStorageAdapter({ now });
+      const { controller, runner, worldId } = await setupHarness({ storage, now });
+
+      await controller.startHosting();
+
+      runner.failNextStopWithTimeout = true;
+      await expect(controller.stopAndUpload()).rejects.toMatchObject({ code: 'STOP_TIMEOUT' });
+      await controller.forceKill();
+      expect(controller.getSnapshot().state).toBe('upload_failed');
+
+      // Remote lock is still in 'hosting' state before retryUpload
+      const beforeRetry = await inspectRemoteLock(storage, worldId);
+      expect(beforeRetry?.lock.state).toBe('hosting');
+
+      const seenLockStates: string[] = [];
+      const origPut = storage.putObject.bind(storage);
+      storage.putObject = async (
+        key: string,
+        body: Uint8Array,
+        opts?: PutObjectOptions,
+      ): Promise<PutObjectResult> => {
+        if (key === getLockKey(worldId)) {
+          const parsed = JSON.parse(Buffer.from(body).toString('utf8')) as { state: string };
+          seenLockStates.push(parsed.state);
+        }
+        return origPut(key, body, opts);
+      };
+
+      await controller.retryUpload();
+      expect(seenLockStates).toContain('uploading');
+      expect(controller.getSnapshot().state).toBe('idle');
+
+      controller.dispose();
+    });
+
+    it('updates tunnelAddress and emits state when playit reports a delayed or changed tunnel address', async () => {
+      const { controller, playit } = await setupHarness();
+      const snapshots: HostControllerSnapshot[] = [];
+      controller.onStateChange((snap) => snapshots.push(snap));
+
+      await controller.startHosting();
+      expect(controller.getSnapshot().tunnelAddress).toBe('demo-world.gl.joinmc.link');
+
+      playit.emitTunnelAddress('updated-realm.gl.at.ply.gg:25565');
+      expect(controller.getSnapshot().tunnelAddress).toBe('updated-realm.gl.at.ply.gg:25565');
+      expect(snapshots[snapshots.length - 1]?.tunnelAddress).toBe(
+        'updated-realm.gl.at.ply.gg:25565',
+      );
+
+      controller.dispose();
+    });
   });
 });

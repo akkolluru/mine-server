@@ -98,6 +98,19 @@ export function ConsoleView({
     outputRef.current.scrollTop = outputRef.current.scrollHeight;
   }, [autoScroll, logs]);
 
+  const handleOutputScroll = (): void => {
+    const el = outputRef.current;
+    if (!el) {
+      return;
+    }
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom > 24) {
+      setAutoScroll(false);
+    } else {
+      setAutoScroll(true);
+    }
+  };
+
   const handleSaveLog = (): void => {
     if (isLogEmpty) {
       return;
@@ -193,6 +206,7 @@ export function ConsoleView({
         aria-label="Console log output"
         aria-live="off"
         tabIndex={0}
+        onScroll={handleOutputScroll}
       >
         {isLogEmpty ? (
           <div className="console-empty">

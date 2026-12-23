@@ -1,4 +1,4 @@
-import type { MenuItemConstructorOptions } from 'electron';
+import type { BrowserWindow, Dialog, MenuItemConstructorOptions } from 'electron';
 import { describe, expect, it, vi } from 'vitest';
 import type { HostControllerSnapshot, HostState } from '../../src/main/controller';
 import {
@@ -8,6 +8,7 @@ import {
   getTrayStatusLabel,
   handleCloseGuard,
   isCloseGuardActive,
+  promptCloseGuardDialog,
   type CloseGuardAction,
   type CloseGuardControllerLike,
   type TrayHostControllerLike,
@@ -517,6 +518,68 @@ describe('createCloseGuardStopAction (state-aware Close Guard stop/upload)', () 
       const mock = createMockCloseGuardController(makeSnapshot(state));
       await expect(createCloseGuardStopAction(mock.controller)()).rejects.toThrow(
         new RegExp(`state "${state}"`),
+      );
+    }
+  });
+});
+
+describe('promptCloseGuardDialog', () => {
+  const fakeWindow = {} as BrowserWindow;
+
+  it('offers Hide to Tray, Stop & Upload, Cancel for stoppable states', async () => {
+    const stoppableStates: HostState[] = ['hosting', 'stopping', 'uploading', 'upload_failed'];
+
+    for (const state of stoppableStates) {
+      const showMessageBox = vi
+        .fn()
+        .mockResolvedValueOnce({ response: 0, checkboxChecked: false })
+        .mockResolvedValueOnce({ response: 1, checkboxChecked: false })
+        .mockResolvedValueOnce({ response: 2, checkboxChecked: false });
+      const fakeDialog = {
+        showMessageBox: showMessageBox as unknown as Dialog['showMessageBox'],
+      };
+
+      expect(await promptCloseGuardDialog(fakeDialog, fakeWindow, state)).toBe('hide');
+      expect(await promptCloseGuardDialog(fakeDialog, fakeWindow, state)).toBe('stop_and_upload');
+      expect(await promptCloseGuardDialog(fakeDialog, fakeWindow, state)).toBe('cancel');
+
+      expect(showMessageBox).toHaveBeenCalledWith(
+        fakeWindow,
+        expect.objectContaining({
+          buttons: ['Hide to Tray', 'Stop & Upload', 'Cancel'],
+          cancelId: 2,
+        }),
+      );
+    }
+  });
+
+  it('offers only Hide to Tray and Cancel for non-stoppable guarded states', async () => {
+    const nonStoppableGuardedStates: HostState[] = [
+      'checking',
+      'conflict',
+      'downloading',
+      'starting',
+      'fenced',
+    ];
+
+    for (const state of nonStoppableGuardedStates) {
+      const showMessageBox = vi
+        .fn()
+        .mockResolvedValueOnce({ response: 0, checkboxChecked: false })
+        .mockResolvedValueOnce({ response: 1, checkboxChecked: false });
+      const fakeDialog = {
+        showMessageBox: showMessageBox as unknown as Dialog['showMessageBox'],
+      };
+
+      expect(await promptCloseGuardDialog(fakeDialog, fakeWindow, state)).toBe('hide');
+      expect(await promptCloseGuardDialog(fakeDialog, fakeWindow, state)).toBe('cancel');
+
+      expect(showMessageBox).toHaveBeenCalledWith(
+        fakeWindow,
+        expect.objectContaining({
+          buttons: ['Hide to Tray', 'Cancel'],
+          cancelId: 1,
+        }),
       );
     }
   });

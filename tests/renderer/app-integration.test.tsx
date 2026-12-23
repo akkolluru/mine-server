@@ -396,4 +396,217 @@ describe('App integration', () => {
       expect(screen.queryByText('World A log line')).not.toBeInTheDocument();
     });
   });
+
+  it('refreshes config after host.start, host.stop, and snapshot restore', async () => {
+    const handle = createMockWorldPass();
+    handle.mocks.hostStart.mockResolvedValueOnce({
+      ok: true,
+      data: { ...EMPTY_HOST_SNAPSHOT, state: 'hosting', worldId: 'survival-smp' },
+    });
+    handle.mocks.snapshotsList.mockResolvedValueOnce({
+      ok: true,
+      data: [
+        {
+          snapshotId: 'snap-050',
+          epoch: 50,
+          createdAt: '2026-12-23T10:00:00.000Z',
+          createdBy: 'Kaushik',
+          sizeBytes: 1024,
+          sha256: 'a'.repeat(64),
+          pinned: false,
+          driftFingerprint: null,
+        },
+      ],
+    });
+    handle.mocks.snapshotsRestore.mockResolvedValueOnce({
+      ok: true,
+      data: { entry: { snapshotId: 'snap-050' }, backups: [] },
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByRole('heading', { name: 'Survival SMP' });
+    const initialCalls = handle.mocks.configGetConfig.mock.calls.length;
+
+    // 1) host.start refreshes config
+    await user.click(screen.getByRole('button', { name: /Start Hosting/i }));
+    await waitFor(() => {
+      expect(handle.mocks.configGetConfig.mock.calls.length).toBeGreaterThan(initialCalls);
+    });
+    const afterStartCalls = handle.mocks.configGetConfig.mock.calls.length;
+
+    // 2) host.stop refreshes config
+    act(() => {
+      handle.emitStateChange({
+        ...EMPTY_HOST_SNAPSHOT,
+        state: 'hosting',
+        worldId: 'survival-smp',
+      });
+    });
+    await user.click(await screen.findByRole('button', { name: /Stop & Upload/i }));
+    await waitFor(() => {
+      expect(handle.mocks.configGetConfig.mock.calls.length).toBeGreaterThan(afterStartCalls);
+    });
+    const afterStopCalls = handle.mocks.configGetConfig.mock.calls.length;
+
+    // 3) snapshot restore refreshes config
+    act(() => {
+      handle.emitStateChange({
+        ...EMPTY_HOST_SNAPSHOT,
+        state: 'idle',
+        worldId: 'survival-smp',
+      });
+    });
+    await user.click(screen.getByRole('button', { name: 'Snapshots' }));
+    expect(await screen.findByText('snap-050')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Restore' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm Restore' }));
+
+    await waitFor(() => {
+      expect(handle.mocks.configGetConfig.mock.calls.length).toBeGreaterThan(afterStopCalls);
+    });
+  });
+
+  it('handles DRIFT_DETECTED during forceTakeover and retries forceTakeover with allowDrift: true', async () => {
+    const staleLock = {
+      ownerId: 'client-friend',
+      ownerName: 'Rohan',
+      epoch: 4,
+      leaseExpiresAt: '2026-12-23T10:02:00Z',
+      state: 'hosting' as const,
+      serverDateIso: '2026-12-23T10:10:00Z',
+    };
+    const handle = createMockWorldPass({
+      initialSnapshot: {
+        ...EMPTY_HOST_SNAPSHOT,
+        state: 'idle',
+        worldId: 'survival-smp',
+        lock: staleLock,
+      },
+    });
+
+    handle.mocks.hostForceTakeover
+      .mockImplementationOnce(async () => {
+        handle.emitStateChange({
+          ...EMPTY_HOST_SNAPSHOT,
+          state: 'idle',
+          worldId: 'survival-smp',
+          lock: staleLock,
+          drift: {
+            matches: false,
+            jarChanged: true,
+            addedMods: ['lithium.jar'],
+            removedMods: [],
+            changedMods: [],
+          },
+        });
+        return {
+          ok: false,
+          error: { code: 'DRIFT_DETECTED', message: 'Local server files differ from cloud.' },
+        };
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        data: { ...EMPTY_HOST_SNAPSHOT, state: 'hosting', worldId: 'survival-smp' },
+      });
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole('button', { name: /Force Takeover/i }));
+    const takeoverDialog = await screen.findByRole('dialog');
+    await user.click(within(takeoverDialog).getByRole('checkbox'));
+    await user.click(within(takeoverDialog).getByRole('button', { name: /Force Takeover/i }));
+
+    // ForceTakeoverModal closes and DriftWarningModal opens
+    const driftDialog = await screen.findByTestId('drift-warning-modal');
+    expect(driftDialog).toHaveTextContent(/lithium\.jar/i);
+
+    await user.click(within(driftDialog).getByRole('button', { name: /Continue Anyway/i }));
+
+    await waitFor(() => {
+      expect(handle.mocks.hostForceTakeover).toHaveBeenNthCalledWith(2, {
+        worldId: 'survival-smp',
+        allowDrift: true,
+      });
+    });
+    expect(handle.mocks.hostStart).not.toHaveBeenCalled();
+  });
+
+  it('handles EULA_NOT_ACCEPTED during forceTakeover and retries forceTakeover after EULA acceptance', async () => {
+    const staleLock = {
+      ownerId: 'client-friend',
+      ownerName: 'Rohan',
+      epoch: 4,
+      leaseExpiresAt: '2026-12-23T10:02:00Z',
+      state: 'hosting' as const,
+      serverDateIso: '2026-12-23T10:10:00Z',
+    };
+    const handle = createMockWorldPass({
+      initialSnapshot: {
+        ...EMPTY_HOST_SNAPSHOT,
+        state: 'idle',
+        worldId: 'survival-smp',
+        lock: staleLock,
+      },
+    });
+
+    handle.mocks.hostForceTakeover
+      .mockResolvedValueOnce({
+        ok: false,
+        error: { code: 'EULA_NOT_ACCEPTED', message: 'eula.txt not accepted' },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        data: { ...EMPTY_HOST_SNAPSHOT, state: 'hosting', worldId: 'survival-smp' },
+      });
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole('button', { name: /Force Takeover/i }));
+    const takeoverDialog = await screen.findByRole('dialog');
+    await user.click(within(takeoverDialog).getByRole('checkbox'));
+    await user.click(within(takeoverDialog).getByRole('button', { name: /Force Takeover/i }));
+
+    const eulaDialog = await screen.findByRole('dialog', { name: /Accept Minecraft EULA/i });
+    await user.click(within(eulaDialog).getByRole('button', { name: /Accept EULA/i }));
+
+    await waitFor(() => {
+      expect(handle.mocks.hostAcceptEula).toHaveBeenCalledWith({ worldId: 'survival-smp' });
+      expect(handle.mocks.hostForceTakeover).toHaveBeenCalledTimes(2);
+    });
+    expect(handle.mocks.hostStart).not.toHaveBeenCalled();
+  });
+
+  it('does not swallow non-drift host.start errors into DriftWarningModal after a prior drift failure', async () => {
+    const handle = createMockWorldPass({
+      initialSnapshot: {
+        ...EMPTY_HOST_SNAPSHOT,
+        state: 'idle',
+        worldId: 'survival-smp',
+        drift: {
+          matches: false,
+          jarChanged: true,
+          addedMods: ['sodium.jar'],
+          removedMods: [],
+          changedMods: [],
+        },
+      },
+    });
+
+    handle.mocks.hostStart.mockResolvedValueOnce({
+      ok: false,
+      error: { code: 'STORAGE_ERROR', message: 'R2 credentials missing' },
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole('button', { name: /Start Hosting/i }));
+
+    expect(await screen.findByText('R2 credentials missing')).toBeInTheDocument();
+    expect(screen.queryByTestId('drift-warning-modal')).not.toBeInTheDocument();
+  });
 });

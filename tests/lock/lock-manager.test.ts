@@ -789,6 +789,136 @@ describe('LockManager', () => {
       expect(hostA.getActiveLease()).toBeNull();
     });
 
+    it('never resurrects an expired lease in heartbeat() or setState()', async () => {
+      const clock = createClock('2026-06-01T12:00:00.000Z');
+      const storage = new InMemoryStorageAdapter({ now: clock.now });
+      const hostA = createManager(storage, 'host-a', 'Alice', { leaseTtlSeconds: 60 });
+      const onLost = vi.fn();
+      hostA.onLockLost(onLost);
+
+      const lease1 = await hostA.acquire();
+      const putSpy = vi.spyOn(storage, 'putObject');
+      clock.advanceSeconds(61);
+
+      await expect(hostA.heartbeat(lease1)).rejects.toMatchObject({ code: 'LOCK_LOST' });
+      expect(putSpy).not.toHaveBeenCalled();
+      expect(onLost).toHaveBeenCalledTimes(1);
+      expect(hostA.getActiveLease()).toBeNull();
+
+      // Test setState() also refuses to resurrect an expired lease.
+      const hostB = createManager(storage, 'host-b', 'Bob', { leaseTtlSeconds: 60 });
+      const onLostB = vi.fn();
+      hostB.onLockLost(onLostB);
+
+      const leaseB = await hostB.acquire();
+      putSpy.mockClear();
+      clock.advanceSeconds(61);
+
+      await expect(hostB.setState(leaseB, 'uploading')).rejects.toMatchObject({
+        code: 'LOCK_LOST',
+      });
+      expect(putSpy).not.toHaveBeenCalled();
+      expect(onLostB).toHaveBeenCalledTimes(1);
+      expect(hostB.getActiveLease()).toBeNull();
+    });
+
+    it('fences immediately when slow putObject completes at or after leaseExpiresAt', async () => {
+      const clock = createClock('2026-06-01T12:00:00.000Z');
+      const storage = new InMemoryStorageAdapter({ now: clock.now });
+      const hostA = createManager(storage, 'host-a', 'Alice', { leaseTtlSeconds: 30 });
+      const onLost = vi.fn();
+      hostA.onLockLost(onLost);
+
+      // Slow acquire PUT: clock advances 35s during putObject.
+      const originalPut = storage.putObject.bind(storage);
+      vi.spyOn(storage, 'putObject').mockImplementationOnce(async (key, body, options) => {
+        clock.advanceSeconds(35);
+        return originalPut(key, body, options);
+      });
+
+      await expect(hostA.acquire()).rejects.toMatchObject({ code: 'LOCK_LOST' });
+      expect(hostA.getActiveLease()).toBeNull();
+      expect(onLost).toHaveBeenCalledTimes(1);
+
+      // Normal acquire, then slow heartbeat PUT.
+      const hostB = createManager(storage, 'host-b', 'Bob', { leaseTtlSeconds: 30 });
+      const onLostB = vi.fn();
+      hostB.onLockLost(onLostB);
+      const leaseB = await hostB.acquire();
+
+      vi.spyOn(storage, 'putObject').mockImplementationOnce(async (key, body, options) => {
+        clock.advanceSeconds(31);
+        return originalPut(key, body, options);
+      });
+
+      await expect(hostB.heartbeat(leaseB)).rejects.toMatchObject({ code: 'LOCK_LOST' });
+      expect(hostB.getActiveLease()).toBeNull();
+      expect(onLostB).toHaveBeenCalledTimes(1);
+    });
+
+    it('uses monotonic deadline watchdog unaffected by backward Date.now() wall-clock jumps', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-06-01T12:00:00.000Z'));
+      const clock = createClock('2026-06-01T12:00:00.000Z');
+      const storage = new InMemoryStorageAdapter({ now: clock.now });
+      const hostA = createManager(storage, 'host-a', 'Alice', {
+        leaseTtlSeconds: 10,
+        heartbeatIntervalMs: 4000,
+      });
+      const onLost = vi.fn();
+      hostA.onLockLost(onLost);
+
+      const lease = await hostA.acquire();
+      hostA.startHeartbeat(lease);
+
+      vi.spyOn(storage, 'getObject').mockRejectedValue(
+        new WorldPassError('STORAGE_TIMEOUT', 'Network down'),
+      );
+
+      // Jump wall-clock Date.now() backwards by 1 hour while monotonic performance.now() advances.
+      const dateNowSpy = vi
+        .spyOn(Date, 'now')
+        .mockReturnValue(Date.parse('2026-06-01T11:00:00.000Z'));
+      try {
+        await vi.advanceTimersByTimeAsync(8000);
+        expect(onLost).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(4000);
+        expect(onLost).toHaveBeenCalledTimes(1);
+        expect(onLost.mock.calls[0]?.[0].code).toBe('LOCK_LOST');
+        expect(hostA.getActiveLease()).toBeNull();
+      } finally {
+        dateNowSpy.mockRestore();
+      }
+    });
+
+    it('rejects setState(..., "released") at runtime with ValidationError', async () => {
+      const clock = createClock('2026-06-01T12:00:00.000Z');
+      const storage = new InMemoryStorageAdapter({ now: clock.now });
+      const hostA = createManager(storage, 'host-a', 'Alice');
+      const lease = await hostA.acquire();
+
+      await expect(hostA.setState(lease, 'released' as never)).rejects.toBeInstanceOf(
+        ValidationError,
+      );
+      expect(hostA.getActiveLease()).toEqual(lease);
+    });
+
+    it('fences local activeLease in release() finally block even when storage throws', async () => {
+      const clock = createClock('2026-06-01T12:00:00.000Z');
+      const storage = new InMemoryStorageAdapter({ now: clock.now });
+      const hostA = createManager(storage, 'host-a', 'Alice');
+      const lease = await hostA.acquire();
+
+      vi.spyOn(storage, 'getObject').mockRejectedValueOnce(
+        new WorldPassError('STORAGE_ERROR', 'Transient network failure'),
+      );
+
+      await expect(hostA.release(lease)).rejects.toMatchObject({ code: 'STORAGE_ERROR' });
+      expect(hostA.getActiveLease()).toBeNull();
+      await expect(hostA.verifyFencing(lease)).rejects.toMatchObject({ code: 'LOCK_LOST' });
+    });
+
     it('inspectRemoteLock returns null when missing or released, and details with expired flag when active', async () => {
       const clock = createClock('2026-06-01T12:00:00.000Z');
       const storage = new InMemoryStorageAdapter({ now: clock.now });

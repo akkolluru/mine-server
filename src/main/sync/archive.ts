@@ -58,6 +58,17 @@ const DISALLOWED_EXECUTABLE_EXTENSIONS = [
   '.bat',
   '.cmd',
   '.ps1',
+  '.py',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.vbs',
+  '.command',
+  '.msi',
+  '.lnk',
+  '.scr',
+  '.com',
+  '.class',
 ] as const;
 
 const ALLOWED_ENTRY_TYPES = new Set(['File', 'Directory']);
@@ -434,77 +445,57 @@ export async function validateArchiveSafety(
     options.allowedTopLevelDirs !== undefined ? new Set(options.allowedTopLevelDirs) : null;
 
   const seenPaths = new Map<string, { originalPath: string; isDir: boolean }>();
-  let unsafeError: WorldPassError | null = null;
   let entryCount = 0;
+  let validEntryCount = 0;
   let totalBytes = 0;
 
   await tar.list({
     file: archivePath,
     onReadEntry(entry) {
-      if (unsafeError !== null) {
-        return;
-      }
-
       entryCount += 1;
       if (entryCount > maxEntries) {
-        unsafeError = new WorldPassError(
+        throw new WorldPassError(
           'ARCHIVE_UNSAFE_ENTRY',
           `Archive exceeds maximum entry count (${maxEntries})`,
         );
-        return;
       }
 
       const entrySize = entry.size ?? 0;
       if (entrySize < 0 || entrySize > maxEntrySizeBytes) {
-        unsafeError = new WorldPassError(
+        throw new WorldPassError(
           'ARCHIVE_UNSAFE_ENTRY',
           `Archive entry "${entry.path}" exceeds maximum single entry size (${maxEntrySizeBytes} bytes)`,
         );
-        return;
       }
 
       totalBytes += entrySize;
       if (totalBytes > maxTotalSizeBytes) {
-        unsafeError = new WorldPassError(
+        throw new WorldPassError(
           'ARCHIVE_UNSAFE_ENTRY',
           `Archive exceeds maximum total uncompressed size (${maxTotalSizeBytes} bytes)`,
         );
-        return;
       }
 
       if (!ALLOWED_ENTRY_TYPES.has(entry.type)) {
-        unsafeError = new WorldPassError(
+        throw new WorldPassError(
           'ARCHIVE_UNSAFE_ENTRY',
           `Archive contains disallowed entry type "${entry.type}": "${entry.path}"`,
         );
-        return;
       }
 
-      let normalized: string;
-      try {
-        normalized = validateEntryPath(entry.path);
-      } catch (error) {
-        if (error instanceof WorldPassError) {
-          unsafeError = error;
-          return;
-        }
-        throw error;
-      }
-
+      const normalized = validateEntryPath(entry.path);
       if (normalized.length === 0 || normalized === '.') {
+        if (entry.type !== 'Directory') {
+          throw new WorldPassError(
+            'ARCHIVE_UNSAFE_ENTRY',
+            `Archive contains non-directory root entry "${entry.path}" of type "${entry.type}"`,
+          );
+        }
         return;
       }
 
       const isDir = entry.type === 'Directory';
-      try {
-        validateTopLevelEntry(normalized, isDir, allowedTopLevelDirsSet);
-      } catch (error) {
-        if (error instanceof WorldPassError) {
-          unsafeError = error;
-          return;
-        }
-        throw error;
-      }
+      validateTopLevelEntry(normalized, isDir, allowedTopLevelDirsSet);
 
       const parts = normalized.split('/');
 
@@ -516,11 +507,10 @@ export async function validateArchiveSafety(
 
         if (existingPrefix !== undefined) {
           if (existingPrefix.originalPath !== prefix || !existingPrefix.isDir) {
-            unsafeError = new WorldPassError(
+            throw new WorldPassError(
               'ARCHIVE_UNSAFE_ENTRY',
               `Archive contains directory-prefix collision: "${existingPrefix.originalPath}" vs "${prefix}"`,
             );
-            return;
           }
         } else {
           seenPaths.set(prefixKey, { originalPath: prefix, isDir: true });
@@ -533,20 +523,20 @@ export async function validateArchiveSafety(
         const isMatchingExplicitDir =
           isDir && existing.isDir && existing.originalPath === normalized;
         if (!isMatchingExplicitDir) {
-          unsafeError = new WorldPassError(
+          throw new WorldPassError(
             'ARCHIVE_UNSAFE_ENTRY',
             `Archive contains path or case-insensitive collision: "${existing.originalPath}" vs "${normalized}"`,
           );
-          return;
         }
       }
 
       seenPaths.set(entryKey, { originalPath: normalized, isDir });
+      validEntryCount += 1;
     },
   });
 
-  if (unsafeError !== null) {
-    throw unsafeError;
+  if (validEntryCount === 0) {
+    throw new WorldPassError('ARCHIVE_UNSAFE_ENTRY', 'Archive contains no valid snapshot entries');
   }
 }
 
@@ -599,6 +589,22 @@ export async function extractSnapshotArchive(
   const allowedTopLevelDirsSet =
     allowedTopLevelDirs !== undefined ? new Set(allowedTopLevelDirs) : null;
 
+  // Best-effort sweep of stale staging directories left behind by prior crashes.
+  try {
+    const existingDirEntries = await readdir(resolvedTargetDir);
+    await Promise.all(
+      existingDirEntries
+        .filter((name) => name.startsWith('.worldpass-stage-'))
+        .map((name) =>
+          rm(path.join(resolvedTargetDir, name), { recursive: true, force: true }).catch(
+            () => undefined,
+          ),
+        ),
+    );
+  } catch {
+    // Ignore errors while sweeping stale staging directories.
+  }
+
   const stagingDir = await mkdtemp(path.join(resolvedTargetDir, '.worldpass-stage-'));
   const backupExisting = options.backupExisting ?? true;
   const now = options.now ?? (() => new Date());
@@ -610,7 +616,6 @@ export async function extractSnapshotArchive(
   try {
     let extractEntryCount = 0;
     let extractTotalBytes = 0;
-    let filterError: WorldPassError | null = null;
 
     await tar.extract({
       file: archivePath,
@@ -618,67 +623,53 @@ export async function extractSnapshotArchive(
       preserveOwner: false,
       preservePaths: false,
       noChmod: true,
-      filter(entryPath, entry) {
-        if (filterError !== null) {
-          return false;
-        }
-
+      onReadEntry(entry) {
         extractEntryCount += 1;
         if (extractEntryCount > maxEntries) {
-          filterError = new WorldPassError(
+          throw new WorldPassError(
             'ARCHIVE_UNSAFE_ENTRY',
             `Archive exceeds maximum entry count (${maxEntries}) during extraction`,
           );
-          return false;
         }
 
-        const entryType = 'type' in entry && typeof entry.type === 'string' ? entry.type : '';
+        const entryType = typeof entry.type === 'string' ? entry.type : '';
         if (!ALLOWED_ENTRY_TYPES.has(entryType)) {
-          filterError = new WorldPassError(
+          throw new WorldPassError(
             'ARCHIVE_UNSAFE_ENTRY',
-            `Archive contains disallowed entry type "${entryType}": "${entryPath}"`,
+            `Archive contains disallowed entry type "${entryType}": "${entry.path}"`,
           );
-          return false;
         }
 
-        const entrySize = 'size' in entry && typeof entry.size === 'number' ? entry.size : 0;
+        const entrySize = typeof entry.size === 'number' ? entry.size : 0;
         if (entrySize < 0 || entrySize > maxEntrySizeBytes) {
-          filterError = new WorldPassError(
+          throw new WorldPassError(
             'ARCHIVE_UNSAFE_ENTRY',
-            `Archive entry "${entryPath}" exceeds maximum single entry size (${maxEntrySizeBytes} bytes)`,
+            `Archive entry "${entry.path}" exceeds maximum single entry size (${maxEntrySizeBytes} bytes)`,
           );
-          return false;
         }
 
         extractTotalBytes += entrySize;
         if (extractTotalBytes > maxTotalSizeBytes) {
-          filterError = new WorldPassError(
+          throw new WorldPassError(
             'ARCHIVE_UNSAFE_ENTRY',
             `Archive exceeds maximum total uncompressed size (${maxTotalSizeBytes} bytes)`,
           );
-          return false;
         }
 
-        try {
-          const normalized = validateEntryPath(entryPath);
-          if (normalized.length > 0 && normalized !== '.') {
-            validateTopLevelEntry(normalized, entryType === 'Directory', allowedTopLevelDirsSet);
+        const normalized = validateEntryPath(entry.path);
+        if (normalized.length === 0 || normalized === '.') {
+          if (entryType !== 'Directory') {
+            throw new WorldPassError(
+              'ARCHIVE_UNSAFE_ENTRY',
+              `Archive contains non-directory root entry "${entry.path}" of type "${entryType}"`,
+            );
           }
-        } catch (error) {
-          if (error instanceof WorldPassError) {
-            filterError = error;
-            return false;
-          }
-          throw error;
+          return;
         }
 
-        return true;
+        validateTopLevelEntry(normalized, entryType === 'Directory', allowedTopLevelDirsSet);
       },
     });
-
-    if (filterError !== null) {
-      throw filterError;
-    }
 
     const stagedEntries = (await readdir(stagingDir))
       .filter((name) => !name.startsWith('.worldpass-stage-'))
@@ -701,13 +692,31 @@ export async function extractSnapshotArchive(
 
         let backupPath: string | undefined;
         if (targetExists) {
-          const candidateBackupPath = backupExisting
-            ? `${targetPath}.bak-${timestamp}`
-            : `${targetPath}.bak-${timestamp}-${randomUUID().slice(0, 8)}`;
+          let backupName = backupExisting
+            ? `${name}.bak-${timestamp}`
+            : `${name}.bak-${timestamp}-${randomUUID().slice(0, 8)}`;
+          let candidateBackupPath = path.join(resolvedTargetDir, backupName);
+
+          if (backupExisting) {
+            let backupCollision = false;
+            try {
+              await lstat(candidateBackupPath);
+              backupCollision = true;
+            } catch (error) {
+              if (!isEnoent(error)) {
+                throw error;
+              }
+            }
+            if (backupCollision) {
+              backupName = `${name}.bak-${timestamp}-${randomUUID().slice(0, 8)}`;
+              candidateBackupPath = path.join(resolvedTargetDir, backupName);
+            }
+          }
+
           await rename(targetPath, candidateBackupPath);
           backupPath = candidateBackupPath;
           if (backupExisting) {
-            backups.push(path.join(initialTargetDir, `${name}.bak-${timestamp}`));
+            backups.push(path.join(initialTargetDir, backupName));
           } else {
             tempBackups.push(backupPath);
           }
@@ -752,12 +761,14 @@ export async function extractSnapshotArchive(
 
     if (tempBackups.length > 0) {
       await Promise.all(
-        tempBackups.map((tempPath) => rm(tempPath, { recursive: true, force: true })),
+        tempBackups.map((tempPath) =>
+          rm(tempPath, { recursive: true, force: true }).catch(() => undefined),
+        ),
       );
     }
 
     return { backups };
   } finally {
-    await rm(stagingDir, { recursive: true, force: true });
+    await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
   }
 }

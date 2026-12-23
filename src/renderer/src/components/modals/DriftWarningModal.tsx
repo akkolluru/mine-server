@@ -17,7 +17,7 @@ export function DriftWarningModal({
   onContinueAnyway,
   onCancel,
 }: DriftWarningModalProps): ReactElement | null {
-  if (!open || drift === null) {
+  if (!open || drift === null || drift.matches) {
     return null;
   }
 

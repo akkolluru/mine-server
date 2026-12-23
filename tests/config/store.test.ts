@@ -434,5 +434,47 @@ describe('ConfigStore & SecretStore', () => {
         });
       }
     });
+
+    it('quarantines corrupted secrets.enc.json and recovers on setWorldSecrets and deleteWorldSecrets while getWorldSecrets still throws ValidationError', async () => {
+      const userDataDir = await createTempUserDataDir();
+      const secretStore = new SecretStore(userDataDir, createMockSafeStorage(true));
+
+      // Write malformed JSON to secrets.enc.json
+      await writeFile(secretStore.secretsPath, '{ broken json !!!', 'utf8');
+
+      // getWorldSecrets must still surface ValidationError
+      await expect(secretStore.getWorldSecrets('smp-2026')).rejects.toBeInstanceOf(ValidationError);
+
+      // setWorldSecrets must quarantine the broken file and recover cleanly
+      await secretStore.setWorldSecrets('smp-2026', {
+        accessKeyId: 'recovered-key',
+        secretAccessKey: 'recovered-secret',
+      });
+
+      expect(await secretStore.getWorldSecrets('smp-2026')).toEqual({
+        accessKeyId: 'recovered-key',
+        secretAccessKey: 'recovered-secret',
+      });
+      const entriesAfterSet = await readdir(userDataDir);
+      expect(entriesAfterSet).toContain('secrets.enc.json');
+      expect(entriesAfterSet.some((name) => name.startsWith('secrets.enc.json.corrupt-'))).toBe(
+        true,
+      );
+
+      // Corrupt schema on disk and verify deleteWorldSecrets also quarantines and re-initializes
+      await writeFile(
+        secretStore.secretsPath,
+        JSON.stringify({ schemaVersion: 999, worlds: {} }),
+        'utf8',
+      );
+      await expect(secretStore.getWorldSecrets('smp-2026')).rejects.toBeInstanceOf(ValidationError);
+
+      await secretStore.deleteWorldSecrets('smp-2026');
+      expect(await secretStore.getWorldSecrets('smp-2026')).toBeNull();
+      const entriesAfterDelete = await readdir(userDataDir);
+      expect(
+        entriesAfterDelete.filter((name) => name.startsWith('secrets.enc.json.corrupt-')).length,
+      ).toBeGreaterThanOrEqual(1);
+    });
   });
 });

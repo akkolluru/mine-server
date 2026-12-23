@@ -23,9 +23,11 @@ const MAX_LINE_BUFFER_CHARS = 65_536;
 const MAX_JAVA_PROBE_OUTPUT_BYTES = 65_536;
 const TRUNCATED_LINE_SUFFIX = ' [TRUNCATED]';
 
+const ANSI_ESCAPE_PATTERN = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*[a-zA-Z]`, 'g');
 const SAVE_COMPLETE_MARKER = 'Saved the game';
-const SERVER_INFO_PREFIX =
-  '(?:\\[\\d{2}:\\d{2}:\\d{2}\\]\\s+\\[[^\\]]*INFO[^\\]]*\\](?:\\s+\\[[^\\]]+\\])?:\\s+|\\[\\d{2}:\\d{2}:\\d{2}\\s+INFO\\]:\\s+|\\[\\d{2}:\\d{2}:\\d{2}\\]\\s+)';
+const TIMESTAMP_PART =
+  '(?:(?:\\d{1,2}[A-Za-z]{3}\\d{4}|\\d{4}-\\d{2}-\\d{2})\\s+)?\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?';
+const SERVER_INFO_PREFIX = `(?:\\[${TIMESTAMP_PART}\\]\\s+\\[[^\\]]*INFO[^\\]]*\\](?:\\s+\\[[^\\]]+\\])?:\\s+|\\[${TIMESTAMP_PART}\\s+INFO\\]:\\s+|\\[${TIMESTAMP_PART}\\]\\s+)`;
 const READY_LINE_PATTERN = new RegExp(
   `^(?:${SERVER_INFO_PREFIX})?Done \\([^)]+\\)! For help, type "help"`,
 );
@@ -827,14 +829,16 @@ export class MinecraftRunner {
       return;
     }
 
-    if (!this.ready && READY_LINE_PATTERN.test(line)) {
+    const cleanLine = line.replace(ANSI_ESCAPE_PATTERN, '');
+
+    if (!this.ready && READY_LINE_PATTERN.test(cleanLine)) {
       this.ready = true;
       for (const listener of [...this.readyListeners]) {
         listener();
       }
     }
 
-    if (this.pendingSaveWaiter !== null && SAVE_COMPLETE_LINE_PATTERN.test(line)) {
+    if (this.pendingSaveWaiter !== null && SAVE_COMPLETE_LINE_PATTERN.test(cleanLine)) {
       const waiter = this.pendingSaveWaiter;
       this.pendingSaveWaiter = null;
       waiter.resolve();

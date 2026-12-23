@@ -55,6 +55,21 @@ export function SettingsView({
   const [profileBusy, setProfileBusy] = useState(false);
   const [profileFeedback, setProfileFeedback] = useState<FeedbackState | null>(null);
 
+  // Edit & Remove World state
+  const [editingWorldId, setEditingWorldId] = useState<string | null>(null);
+  const [editDisplayName, setEditDisplayName] = useState('');
+  const [editServerDir, setEditServerDir] = useState('');
+  const [editJavaPath, setEditJavaPath] = useState('');
+  const [editPlayitPath, setEditPlayitPath] = useState('');
+  const [editHeapMinMb, setEditHeapMinMb] = useState('');
+  const [editHeapMaxMb, setEditHeapMaxMb] = useState('');
+  const [editR2AccountId, setEditR2AccountId] = useState('');
+  const [editR2Bucket, setEditR2Bucket] = useState('');
+  const [confirmRemoveWorldId, setConfirmRemoveWorldId] = useState<string | null>(null);
+  const [configuredWorldFeedback, setConfiguredWorldFeedback] = useState<FeedbackState | null>(
+    null,
+  );
+
   // Add World form state
   const [newWorldId, setNewWorldId] = useState('');
   const [newDisplayName, setNewDisplayName] = useState('');
@@ -140,6 +155,9 @@ export function SettingsView({
   // --- Profile Save ---
   const handleSaveProfile = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
+    if (disabled) {
+      return;
+    }
     if (!config) {
       setProfileFeedback({ kind: 'error', message: 'Configuration is not loaded yet.' });
       return;
@@ -195,6 +213,261 @@ export function SettingsView({
       notify(`Switched active world to ${worldId}.`);
     } catch (error) {
       setWorldFeedback({
+        kind: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setWorldBusy(false);
+    }
+  };
+
+  // --- World Edit & Remove ---
+  const handleStartEditWorld = (world: LocalWorldEntry): void => {
+    if (disabled || worldBusy) {
+      return;
+    }
+    setConfirmRemoveWorldId(null);
+    setConfiguredWorldFeedback(null);
+    setEditingWorldId(world.worldId);
+    setEditDisplayName(world.displayName ?? '');
+    setEditServerDir(world.serverDir);
+    setEditJavaPath(world.javaPath ?? '');
+    setEditPlayitPath(world.playitPath ?? '');
+    setEditHeapMinMb(world.heapMinMb !== undefined ? String(world.heapMinMb) : '');
+    setEditHeapMaxMb(world.heapMaxMb !== undefined ? String(world.heapMaxMb) : '');
+    setEditR2AccountId(world.r2?.accountId ?? '');
+    setEditR2Bucket(world.r2?.bucket ?? '');
+  };
+
+  const handleCancelEditWorld = (): void => {
+    if (worldBusy) {
+      return;
+    }
+    setEditingWorldId(null);
+    setConfiguredWorldFeedback(null);
+  };
+
+  const handlePickEditServerDir = async (): Promise<void> => {
+    try {
+      const result = await window.worldpass.config.pickDirectory({
+        title: 'Select Minecraft Server Folder',
+      });
+      if (!result.ok) {
+        setConfiguredWorldFeedback({ kind: 'error', message: result.error.message });
+        return;
+      }
+      if (result.data !== null) {
+        setEditServerDir(result.data);
+      }
+    } catch (error) {
+      setConfiguredWorldFeedback({
+        kind: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  const handlePickEditJavaPath = async (): Promise<void> => {
+    try {
+      const result = await window.worldpass.config.pickFile({
+        title: 'Select Java Executable',
+      });
+      if (!result.ok) {
+        setConfiguredWorldFeedback({ kind: 'error', message: result.error.message });
+        return;
+      }
+      if (result.data !== null) {
+        setEditJavaPath(result.data);
+      }
+    } catch (error) {
+      setConfiguredWorldFeedback({
+        kind: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  const handlePickEditPlayitPath = async (): Promise<void> => {
+    try {
+      const result = await window.worldpass.config.pickFile({
+        title: 'Select playit.gg Executable',
+      });
+      if (!result.ok) {
+        setConfiguredWorldFeedback({ kind: 'error', message: result.error.message });
+        return;
+      }
+      if (result.data !== null) {
+        setEditPlayitPath(result.data);
+      }
+    } catch (error) {
+      setConfiguredWorldFeedback({
+        kind: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  const handleSaveEditWorld = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault();
+    if (disabled || worldBusy || !config || editingWorldId === null) {
+      return;
+    }
+
+    const existingWorld = config.worlds.find((world) => world.worldId === editingWorldId);
+    if (!existingWorld) {
+      setConfiguredWorldFeedback({ kind: 'error', message: 'Selected world no longer exists.' });
+      setEditingWorldId(null);
+      return;
+    }
+
+    const trimmedServerDir = editServerDir.trim();
+    const trimmedDisplayName = editDisplayName.trim();
+    const trimmedJavaPath = editJavaPath.trim();
+    const trimmedPlayitPath = editPlayitPath.trim();
+    const trimmedHeapMin = editHeapMinMb.trim();
+    const trimmedHeapMax = editHeapMaxMb.trim();
+    const trimmedAccountId = editR2AccountId.trim();
+    const trimmedBucket = editR2Bucket.trim();
+
+    if (trimmedServerDir.length === 0) {
+      setConfiguredWorldFeedback({ kind: 'error', message: 'Server folder path is required.' });
+      return;
+    }
+
+    let parsedHeapMin: number | undefined;
+    if (trimmedHeapMin.length > 0) {
+      const value = Number(trimmedHeapMin);
+      if (!Number.isInteger(value) || value < 128 || value > 131072) {
+        setConfiguredWorldFeedback({
+          kind: 'error',
+          message: 'Minimum heap (MB) must be an integer between 128 and 131072.',
+        });
+        return;
+      }
+      parsedHeapMin = value;
+    }
+
+    let parsedHeapMax: number | undefined;
+    if (trimmedHeapMax.length > 0) {
+      const value = Number(trimmedHeapMax);
+      if (!Number.isInteger(value) || value < 256 || value > 131072) {
+        setConfiguredWorldFeedback({
+          kind: 'error',
+          message: 'Maximum heap (MB) must be an integer between 256 and 131072.',
+        });
+        return;
+      }
+      parsedHeapMax = value;
+    }
+
+    if (
+      parsedHeapMin !== undefined &&
+      parsedHeapMax !== undefined &&
+      parsedHeapMin > parsedHeapMax
+    ) {
+      setConfiguredWorldFeedback({
+        kind: 'error',
+        message: 'Minimum heap (MB) must be less than or equal to maximum heap (MB).',
+      });
+      return;
+    }
+
+    if (trimmedAccountId.length > 0 !== trimmedBucket.length > 0) {
+      setConfiguredWorldFeedback({
+        kind: 'error',
+        message: 'Provide both R2 Account ID and R2 Bucket Name, or leave both blank.',
+      });
+      return;
+    }
+
+    const updatedWorld: LocalWorldEntry = {
+      worldId: existingWorld.worldId,
+      serverDir: trimmedServerDir,
+      ...(trimmedDisplayName.length > 0 ? { displayName: trimmedDisplayName } : {}),
+      ...(trimmedJavaPath.length > 0 ? { javaPath: trimmedJavaPath } : {}),
+      ...(trimmedPlayitPath.length > 0 ? { playitPath: trimmedPlayitPath } : {}),
+      ...(parsedHeapMin !== undefined ? { heapMinMb: parsedHeapMin } : {}),
+      ...(parsedHeapMax !== undefined ? { heapMaxMb: parsedHeapMax } : {}),
+      ...(trimmedAccountId.length > 0 && trimmedBucket.length > 0
+        ? { r2: { accountId: trimmedAccountId, bucket: trimmedBucket } }
+        : {}),
+      ...(existingWorld.lastSyncedSnapshotId !== undefined
+        ? { lastSyncedSnapshotId: existingWorld.lastSyncedSnapshotId }
+        : {}),
+      ...(existingWorld.lastSyncedEpoch !== undefined
+        ? { lastSyncedEpoch: existingWorld.lastSyncedEpoch }
+        : {}),
+    };
+
+    const nextConfig: LocalConfig = {
+      ...config,
+      worlds: config.worlds.map((world) =>
+        world.worldId === existingWorld.worldId ? updatedWorld : world,
+      ),
+    };
+
+    setWorldBusy(true);
+    setConfiguredWorldFeedback(null);
+    try {
+      const result = await window.worldpass.config.saveConfig(nextConfig);
+      if (!result.ok) {
+        setConfiguredWorldFeedback({ kind: 'error', message: result.error.message });
+        return;
+      }
+      onConfigUpdated(result.data);
+      setEditingWorldId(null);
+      setConfiguredWorldFeedback({
+        kind: 'success',
+        message: `Updated world "${existingWorld.worldId}".`,
+      });
+      notify(`Updated world "${existingWorld.worldId}".`);
+    } catch (error) {
+      setConfiguredWorldFeedback({
+        kind: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setWorldBusy(false);
+    }
+  };
+
+  const handleConfirmRemoveWorld = async (worldId: string): Promise<void> => {
+    if (disabled || worldBusy || !config) {
+      return;
+    }
+
+    const remainingWorlds = config.worlds.filter((world) => world.worldId !== worldId);
+    const nextActiveWorldId =
+      config.activeWorldId === worldId
+        ? (remainingWorlds[0]?.worldId ?? null)
+        : config.activeWorldId;
+
+    const nextConfig: LocalConfig = {
+      ...config,
+      activeWorldId: nextActiveWorldId,
+      worlds: remainingWorlds,
+    };
+
+    setWorldBusy(true);
+    setConfiguredWorldFeedback(null);
+    try {
+      const result = await window.worldpass.config.saveConfig(nextConfig);
+      if (!result.ok) {
+        setConfiguredWorldFeedback({ kind: 'error', message: result.error.message });
+        return;
+      }
+      onConfigUpdated(result.data);
+      setConfirmRemoveWorldId(null);
+      if (editingWorldId === worldId) {
+        setEditingWorldId(null);
+      }
+      setConfiguredWorldFeedback({
+        kind: 'success',
+        message: `Removed world "${worldId}".`,
+      });
+      notify(`Removed world "${worldId}".`);
+    } catch (error) {
+      setConfiguredWorldFeedback({
         kind: 'error',
         message: error instanceof Error ? error.message : String(error),
       });
@@ -762,7 +1035,7 @@ export function SettingsView({
                     value={displayNameValue}
                     onChange={(event) => setDisplayNameDraft(event.target.value)}
                     placeholder="Your display name"
-                    disabled={config === null || profileBusy}
+                    disabled={disabled || config === null || profileBusy}
                   />
                 </label>
 
@@ -770,7 +1043,7 @@ export function SettingsView({
                   <button
                     type="submit"
                     className="wp-btn wp-btn--primary"
-                    disabled={config === null || profileBusy}
+                    disabled={disabled || config === null || profileBusy}
                   >
                     {profileBusy ? 'Saving…' : 'Save Profile'}
                   </button>
@@ -805,7 +1078,7 @@ export function SettingsView({
                     activeWorld?.r2 ? 'wp-settings-pill--ok' : 'wp-settings-pill--muted'
                   }`}
                 >
-                  {activeWorld?.r2 ? 'Keyring Ready' : 'Not Configured'}
+                  {activeWorld?.r2 ? 'R2 Configured' : 'Not Configured'}
                 </span>
               </div>
             </section>
@@ -816,32 +1089,271 @@ export function SettingsView({
                 <ul className="wp-worlds-list">
                   {config.worlds.map((world) => {
                     const isActive = config.activeWorldId === world.worldId;
+                    const isEditing = editingWorldId === world.worldId;
+                    const isConfirmingRemove = confirmRemoveWorldId === world.worldId;
                     return (
                       <li
                         key={world.worldId}
                         className={`wp-world-item ${isActive ? 'wp-world-item--active' : ''}`}
                       >
-                        <div className="wp-world-meta">
-                          <span className="wp-world-name">
-                            {world.displayName ?? world.worldId}
-                          </span>
-                          <span className="wp-world-detail">
-                            {world.worldId} &middot; {world.serverDir}
-                            {world.r2 ? ` · R2: ${world.r2.bucket}` : ''}
-                          </span>
+                        <div className="wp-world-item-header">
+                          <div className="wp-world-meta">
+                            <span className="wp-world-name">
+                              {world.displayName ?? world.worldId}
+                            </span>
+                            <span className="wp-world-detail">
+                              {world.worldId} &middot; {world.serverDir}
+                              {world.r2 ? ` · R2: ${world.r2.bucket}` : ''}
+                            </span>
+                          </div>
+                          <div className="wp-world-actions">
+                            {isActive ? (
+                              <span className="wp-settings-pill wp-settings-pill--ok">Active</span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="wp-btn"
+                                disabled={disabled || worldBusy}
+                                onClick={() => void handleSelectWorld(world.worldId)}
+                              >
+                                Select World
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="wp-btn"
+                              disabled={disabled || worldBusy}
+                              onClick={() => handleStartEditWorld(world)}
+                            >
+                              Edit
+                            </button>
+                            {isConfirmingRemove ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="wp-btn wp-btn--danger"
+                                  disabled={disabled || worldBusy}
+                                  onClick={() => void handleConfirmRemoveWorld(world.worldId)}
+                                >
+                                  Confirm Remove
+                                </button>
+                                <button
+                                  type="button"
+                                  className="wp-btn"
+                                  disabled={worldBusy}
+                                  onClick={() => setConfirmRemoveWorldId(null)}
+                                >
+                                  Cancel
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="wp-btn wp-btn--danger"
+                                disabled={disabled || worldBusy}
+                                onClick={() => {
+                                  setEditingWorldId(null);
+                                  setConfiguredWorldFeedback(null);
+                                  setConfirmRemoveWorldId(world.worldId);
+                                }}
+                              >
+                                Remove
+                              </button>
+                            )}
+                          </div>
                         </div>
-                        {isActive ? (
-                          <span className="wp-settings-pill wp-settings-pill--ok">Active</span>
-                        ) : (
-                          <button
-                            type="button"
-                            className="wp-btn"
-                            disabled={disabled || worldBusy}
-                            onClick={() => void handleSelectWorld(world.worldId)}
+
+                        {isEditing ? (
+                          <form
+                            className="wp-form-grid wp-world-edit-form"
+                            aria-label={`Edit world ${world.worldId}`}
+                            onSubmit={handleSaveEditWorld}
                           >
-                            Select World
-                          </button>
-                        )}
+                            <label
+                              className="wp-field"
+                              htmlFor={`${baseId}-edit-display-name-${world.worldId}`}
+                            >
+                              <span className="wp-field-label">Edit Display Name</span>
+                              <input
+                                id={`${baseId}-edit-display-name-${world.worldId}`}
+                                className="wp-input"
+                                type="text"
+                                value={editDisplayName}
+                                onChange={(event) => setEditDisplayName(event.target.value)}
+                                placeholder="e.g. Create Modded"
+                                disabled={disabled || worldBusy}
+                              />
+                            </label>
+
+                            <label
+                              className="wp-field wp-field--full"
+                              htmlFor={`${baseId}-edit-server-dir-${world.worldId}`}
+                            >
+                              <span className="wp-field-label">Edit Server Directory</span>
+                              <div className="wp-input-row">
+                                <input
+                                  id={`${baseId}-edit-server-dir-${world.worldId}`}
+                                  className="wp-input"
+                                  type="text"
+                                  value={editServerDir}
+                                  onChange={(event) => setEditServerDir(event.target.value)}
+                                  placeholder="/path/to/minecraft-server"
+                                  disabled={disabled || worldBusy}
+                                />
+                                <button
+                                  type="button"
+                                  className="wp-btn"
+                                  onClick={() => void handlePickEditServerDir()}
+                                  disabled={disabled || worldBusy}
+                                >
+                                  Browse Folder
+                                </button>
+                              </div>
+                            </label>
+
+                            <label
+                              className="wp-field"
+                              htmlFor={`${baseId}-edit-java-path-${world.worldId}`}
+                            >
+                              <span className="wp-field-label">Edit Java Path</span>
+                              <div className="wp-input-row">
+                                <input
+                                  id={`${baseId}-edit-java-path-${world.worldId}`}
+                                  className="wp-input"
+                                  type="text"
+                                  value={editJavaPath}
+                                  onChange={(event) => setEditJavaPath(event.target.value)}
+                                  placeholder="Auto-detect java"
+                                  disabled={disabled || worldBusy}
+                                />
+                                <button
+                                  type="button"
+                                  className="wp-btn"
+                                  onClick={() => void handlePickEditJavaPath()}
+                                  disabled={disabled || worldBusy}
+                                >
+                                  Browse Java
+                                </button>
+                              </div>
+                            </label>
+
+                            <label
+                              className="wp-field"
+                              htmlFor={`${baseId}-edit-playit-path-${world.worldId}`}
+                            >
+                              <span className="wp-field-label">Edit playit.gg Path</span>
+                              <div className="wp-input-row">
+                                <input
+                                  id={`${baseId}-edit-playit-path-${world.worldId}`}
+                                  className="wp-input"
+                                  type="text"
+                                  value={editPlayitPath}
+                                  onChange={(event) => setEditPlayitPath(event.target.value)}
+                                  placeholder="Auto-detect playit"
+                                  disabled={disabled || worldBusy}
+                                />
+                                <button
+                                  type="button"
+                                  className="wp-btn"
+                                  onClick={() => void handlePickEditPlayitPath()}
+                                  disabled={disabled || worldBusy}
+                                >
+                                  Browse playit
+                                </button>
+                              </div>
+                            </label>
+
+                            <label
+                              className="wp-field"
+                              htmlFor={`${baseId}-edit-heap-min-${world.worldId}`}
+                            >
+                              <span className="wp-field-label">Edit Heap Min MB</span>
+                              <input
+                                id={`${baseId}-edit-heap-min-${world.worldId}`}
+                                className="wp-input"
+                                type="number"
+                                min={128}
+                                max={131072}
+                                step={1}
+                                value={editHeapMinMb}
+                                onChange={(event) => setEditHeapMinMb(event.target.value)}
+                                placeholder="e.g. 2048"
+                                disabled={disabled || worldBusy}
+                              />
+                            </label>
+
+                            <label
+                              className="wp-field"
+                              htmlFor={`${baseId}-edit-heap-max-${world.worldId}`}
+                            >
+                              <span className="wp-field-label">Edit Heap Max MB</span>
+                              <input
+                                id={`${baseId}-edit-heap-max-${world.worldId}`}
+                                className="wp-input"
+                                type="number"
+                                min={256}
+                                max={131072}
+                                step={1}
+                                value={editHeapMaxMb}
+                                onChange={(event) => setEditHeapMaxMb(event.target.value)}
+                                placeholder="e.g. 4096"
+                                disabled={disabled || worldBusy}
+                              />
+                            </label>
+
+                            <label
+                              className="wp-field"
+                              htmlFor={`${baseId}-edit-r2-account-${world.worldId}`}
+                            >
+                              <span className="wp-field-label">Edit R2 Account ID</span>
+                              <input
+                                id={`${baseId}-edit-r2-account-${world.worldId}`}
+                                className="wp-input"
+                                type="text"
+                                value={editR2AccountId}
+                                onChange={(event) => setEditR2AccountId(event.target.value)}
+                                placeholder="Cloudflare account ID"
+                                disabled={disabled || worldBusy}
+                              />
+                            </label>
+
+                            <label
+                              className="wp-field"
+                              htmlFor={`${baseId}-edit-r2-bucket-${world.worldId}`}
+                            >
+                              <span className="wp-field-label">Edit R2 Bucket</span>
+                              <input
+                                id={`${baseId}-edit-r2-bucket-${world.worldId}`}
+                                className="wp-input"
+                                type="text"
+                                value={editR2Bucket}
+                                onChange={(event) => setEditR2Bucket(event.target.value)}
+                                placeholder="worldpass-smp-bucket"
+                                disabled={disabled || worldBusy}
+                              />
+                            </label>
+
+                            <div className="wp-field wp-field--full">
+                              <div className="wp-actions-row">
+                                <button
+                                  type="submit"
+                                  className="wp-btn wp-btn--primary"
+                                  disabled={disabled || worldBusy}
+                                >
+                                  {worldBusy ? 'Saving…' : 'Save Changes'}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="wp-btn"
+                                  disabled={worldBusy}
+                                  onClick={handleCancelEditWorld}
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          </form>
+                        ) : null}
                       </li>
                     );
                   })}
@@ -852,6 +1364,15 @@ export function SettingsView({
                   invite.
                 </p>
               )}
+
+              {configuredWorldFeedback !== null ? (
+                <div
+                  className={`wp-feedback wp-feedback--${configuredWorldFeedback.kind}`}
+                  role={configuredWorldFeedback.kind === 'error' ? 'alert' : 'status'}
+                >
+                  {configuredWorldFeedback.message}
+                </div>
+              ) : null}
             </section>
 
             <section className="wp-settings-section" aria-label="Configure or update credentials">

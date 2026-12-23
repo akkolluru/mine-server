@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { IpcHostLogEntry, IpcHostState } from '../../src/shared';
@@ -317,5 +317,32 @@ describe('ConsoleView', () => {
     // Editing input clears the stale error
     await user.type(input, '!');
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('pauses auto-scroll when scrolled up away from bottom and resumes when scrolled back to bottom', () => {
+    render(
+      <ConsoleView
+        logs={[makeLogEntry(1), makeLogEntry(2), makeLogEntry(3)]}
+        hostState="hosting"
+        onClear={vi.fn()}
+      />,
+    );
+
+    const viewport = screen.getByRole('log', { name: 'Console log output' });
+    const autoScrollBtn = screen.getByRole('button', { name: 'Auto-scroll' });
+    expect(autoScrollBtn).toHaveAttribute('aria-pressed', 'true');
+
+    Object.defineProperty(viewport, 'scrollHeight', { value: 1000, configurable: true });
+    Object.defineProperty(viewport, 'clientHeight', { value: 300, configurable: true });
+
+    // Scroll up away from bottom: 1000 - 400 - 300 = 300 (> 24)
+    viewport.scrollTop = 400;
+    fireEvent.scroll(viewport);
+    expect(autoScrollBtn).toHaveAttribute('aria-pressed', 'false');
+
+    // Scroll back near bottom: 1000 - 680 - 300 = 20 (<= 24)
+    viewport.scrollTop = 680;
+    fireEvent.scroll(viewport);
+    expect(autoScrollBtn).toHaveAttribute('aria-pressed', 'true');
   });
 });

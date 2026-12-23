@@ -1,9 +1,10 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
+  INVITE_MAX_INPUT_BYTES,
   IPC_CHANNELS,
   SCHEMA_VERSION,
   ValidationError,
@@ -899,6 +900,182 @@ describe('registerIpcHandlers', () => {
       serverDir,
     });
     expect(blockedFileRead.ok).toBe(false);
+
+    reg.dispose();
+  });
+
+  it('preserves persisted clientId & sync state in config:save, fails closed on sender/frame checks, and hardens worlds:importInvite', async () => {
+    const userDataDir = await makeTempDir('worldpass-user-hardened-');
+    const serverDir = await makeTempDir('worldpass-srv-hardened-');
+    const ipcMain = new FakeIpcMain();
+    const mock = createMockHostController('idle');
+    const configStore = new ConfigStore(userDataDir);
+    const secretStore = new SecretStore(userDataDir, createFakeSafeStorage(true));
+
+    await configStore.save({
+      schemaVersion: SCHEMA_VERSION,
+      clientId: 'persisted-client-id',
+      displayName: 'Alice',
+      activeWorldId: 'smp-main',
+      worlds: [
+        {
+          worldId: 'smp-main',
+          displayName: 'SMP Main',
+          serverDir,
+          lastSyncedSnapshotId: 'snap-server-managed',
+          lastSyncedEpoch: 42,
+        },
+      ],
+    });
+
+    const mainFrameToken = { id: 'main-frame' };
+    const subFrameToken = { id: 'sub-frame' };
+    let destroyed = false;
+    let currentWindow: MainWindowLike | null = {
+      isDestroyed: () => destroyed,
+      webContents: {
+        send: vi.fn(),
+        mainFrame: mainFrameToken,
+      },
+    };
+
+    const reg = registerIpcHandlers({
+      ipcMain,
+      dialog: {
+        showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })),
+      },
+      hostController: mock.controller,
+      configStore,
+      secretStore,
+      getMainWindow: () => currentWindow,
+    });
+
+    // 1. config:save preserves persisted clientId and server-managed sync state for existing worlds
+    const tamperedSave = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configSave, {
+      schemaVersion: SCHEMA_VERSION,
+      clientId: 'spoofed-client-id',
+      displayName: 'Alice Updated',
+      activeWorldId: 'smp-main',
+      worlds: [
+        {
+          worldId: 'smp-main',
+          displayName: 'SMP Main Renamed',
+          serverDir,
+          lastSyncedSnapshotId: 'spoofed-snap',
+          lastSyncedEpoch: 999,
+        },
+        {
+          worldId: 'smp-new',
+          displayName: 'New World',
+          serverDir,
+        },
+      ],
+    });
+    expect(tamperedSave.ok).toBe(true);
+    if (tamperedSave.ok) {
+      expect(tamperedSave.data.clientId).toBe('persisted-client-id');
+      expect(tamperedSave.data.displayName).toBe('Alice Updated');
+      const mainWorld = tamperedSave.data.worlds.find((w) => w.worldId === 'smp-main');
+      expect(mainWorld?.displayName).toBe('SMP Main Renamed');
+      expect(mainWorld?.lastSyncedSnapshotId).toBe('snap-server-managed');
+      expect(mainWorld?.lastSyncedEpoch).toBe(42);
+      expect(tamperedSave.data.worlds.find((w) => w.worldId === 'smp-new')).toBeDefined();
+    }
+
+    // 2. Fail-closed assertAuthorizedSender: subframe, destroyed window, and null window rejected
+    const wrongFrame = await ipcMain.invoke(IPC_CHANNELS.stateGet, undefined, {
+      sender: currentWindow.webContents,
+      senderFrame: subFrameToken,
+    });
+    expect(wrongFrame.ok).toBe(false);
+
+    const rightFrame = await ipcMain.invoke(IPC_CHANNELS.stateGet, undefined, {
+      sender: currentWindow.webContents,
+      senderFrame: mainFrameToken,
+    });
+    expect(rightFrame.ok).toBe(true);
+
+    destroyed = true;
+    const afterDestroy = await ipcMain.invoke(IPC_CHANNELS.stateGet, undefined, {
+      sender: currentWindow.webContents,
+      senderFrame: mainFrameToken,
+    });
+    expect(afterDestroy.ok).toBe(false);
+
+    const savedWindow = currentWindow;
+    currentWindow = null;
+    const whenNullWindow = await ipcMain.invoke(IPC_CHANNELS.stateGet, undefined, {
+      sender: savedWindow.webContents,
+    });
+    expect(whenNullWindow.ok).toBe(false);
+
+    destroyed = false;
+    currentWindow = savedWindow;
+
+    // 3. worlds:importInvite rejects symlinked .worldpass files and oversized .worldpass files
+    const invitePayload: InvitePayload = {
+      schemaVersion: SCHEMA_VERSION,
+      worldId: 'smp-main',
+      worldDisplayName: 'SMP Main Imported',
+      r2: {
+        accountId: 'acc-1',
+        bucket: 'bucket-1',
+        accessKeyId: 'ak-1',
+        secretAccessKey: 'sk-1',
+      },
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+    const validCode = await encodeInviteCode(invitePayload, 'passphrase-123');
+    const realFile = path.join(serverDir, 'real.worldpass');
+    await writeFile(realFile, validCode, 'utf8');
+    const symlinkFile = path.join(serverDir, 'link.worldpass');
+    await symlink(realFile, symlinkFile);
+
+    const symlinkRes = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+      invite: symlinkFile,
+      passphrase: 'passphrase-123',
+      serverDir,
+    });
+    expect(symlinkRes.ok).toBe(false);
+    if (!symlinkRes.ok) {
+      expect(symlinkRes.error.code).toBe('INVALID_INVITE_FORMAT');
+    }
+
+    const oversizedFile = path.join(serverDir, 'huge.worldpass');
+    await writeFile(oversizedFile, 'A'.repeat(INVITE_MAX_INPUT_BYTES + 10), 'utf8');
+    const oversizedRes = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+      invite: oversizedFile,
+      passphrase: 'passphrase-123',
+      serverDir,
+    });
+    expect(oversizedRes.ok).toBe(false);
+    if (!oversizedRes.ok) {
+      expect(oversizedRes.error.code).toBe('INVALID_INVITE_FORMAT');
+    }
+
+    // 4. worlds:importInvite blocks overwriting activeWorldId while hosting
+    mock.setState('hosting');
+    const overwriteActiveWhileHosting = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+      invite: validCode,
+      passphrase: 'passphrase-123',
+      serverDir,
+      selectAfterImport: false,
+    });
+    expect(overwriteActiveWhileHosting.ok).toBe(false);
+    if (!overwriteActiveWhileHosting.ok) {
+      expect(overwriteActiveWhileHosting.error.code).toBe('INVALID_STATE_TRANSITION');
+    }
+
+    // 5. worlds:importInvite calls clearWorldScopedState when shouldSelect is true
+    mock.setState('idle');
+    const importAndSelect = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+      invite: realFile,
+      passphrase: 'passphrase-123',
+      serverDir,
+      selectAfterImport: true,
+    });
+    expect(importAndSelect.ok).toBe(true);
+    expect(mock.controller.clearWorldScopedState).toHaveBeenCalledWith('smp-main');
 
     reg.dispose();
   });

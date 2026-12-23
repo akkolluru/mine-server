@@ -155,6 +155,7 @@ export interface PlayitManagerLike {
   getTunnelAddress(): string | null;
   onLine(callback: PlayitLineListener): () => void;
   onStatusChange(callback: PlayitStatusListener): () => void;
+  onTunnelAddressChange?(callback: (address: string | null) => void): () => void;
   onUnexpectedExit(callback: PlayitUnexpectedExitListener): () => void;
   start(options?: PlayitStartOptions): Promise<PlayitDetectionResult>;
   stop(): Promise<void>;
@@ -338,7 +339,11 @@ export class HostController {
   private resolveInFlight = false;
   private retryInFlight = false;
   private stopInFlight = false;
+  private forceKilledDuringStop = false;
+  private resetInFlight = false;
   private restoreInProgress = false;
+  private refreshGeneration = 0;
+  private pendingExitCleanup: Promise<void> | null = null;
 
   constructor(options: HostControllerOptions) {
     this.configStore = options.configStore;
@@ -368,12 +373,15 @@ export class HostController {
       : this.session !== null
         ? toLockSnapshot(activeLease)
         : this.remoteLock;
+    const tunnelAddress = this.playit.isRunning()
+      ? (this.tunnelAddress ?? this.playit.getTunnelAddress())
+      : this.tunnelAddress;
     return {
       state: this.state,
       worldId: this.worldId,
       lock: lockSnapshot,
       tunnelStatus: this.tunnelStatus,
-      tunnelAddress: this.tunnelAddress,
+      tunnelAddress,
       drift: this.drift,
       conflict: this.conflict,
       stopTimedOut: this.stopTimedOut,
@@ -412,6 +420,13 @@ export class HostController {
       );
     }
 
+    if (this.resetInFlight) {
+      throw new WorldPassError(
+        'INVALID_STATE_TRANSITION',
+        'Cannot start hosting while a reset operation is in progress.',
+      );
+    }
+
     if (this.startInFlight || (this.state !== 'idle' && this.state !== 'error')) {
       throw new WorldPassError(
         'INVALID_STATE_TRANSITION',
@@ -422,6 +437,7 @@ export class HostController {
     }
 
     this.startInFlight = true;
+    this.refreshGeneration += 1;
     this.lastError = null;
     this.remoteLock = null;
     this.drift = null;
@@ -433,6 +449,10 @@ export class HostController {
     this.setState('checking');
 
     try {
+      if (this.pendingExitCleanup !== null) {
+        await this.pendingExitCleanup;
+      }
+
       const { config, world } = await this.resolveWorldConfig(options?.worldId);
       this.worldId = world.worldId;
       this.emitState();
@@ -669,6 +689,7 @@ export class HostController {
     }
 
     this.stopInFlight = true;
+    this.forceKilledDuringStop = false;
     try {
       this.pendingUploadOptions = options;
       this.lastError = null;
@@ -688,11 +709,25 @@ export class HostController {
         throw error;
       }
 
+      if (this.forceKilledDuringStop) {
+        throw new WorldPassError(
+          'UPLOAD_FAILED',
+          'Server was force-killed during stop. Retry upload to save your world.',
+        );
+      }
+
       this.stopTimedOut = false;
       this.serverReady = false;
       this.emitState();
 
       await this.playit.stop();
+
+      if (this.forceKilledDuringStop) {
+        throw new WorldPassError(
+          'UPLOAD_FAILED',
+          'Server was force-killed during stop. Retry upload to save your world.',
+        );
+      }
 
       if (this.isFenced()) {
         throw new WorldPassError(
@@ -710,6 +745,12 @@ export class HostController {
       try {
         session.lease = await session.lockManager.setState(currentLease, 'uploading');
       } catch (error) {
+        if (this.isFenced()) {
+          throw new WorldPassError(
+            'LOCK_LOST',
+            'Cannot upload snapshot because the world lock was lost (fenced).',
+          );
+        }
         if (isWorldPassError(error) && error.code === 'LOCK_LOST') {
           this.handleLockLost(error, currentLease);
         } else {
@@ -719,10 +760,18 @@ export class HostController {
         throw error;
       }
 
+      if (this.isFenced()) {
+        throw new WorldPassError(
+          'LOCK_LOST',
+          'Cannot upload snapshot because the world lock was lost (fenced).',
+        );
+      }
+
       this.setState('uploading');
       return await this.performUpload(options);
     } finally {
       this.stopInFlight = false;
+      this.forceKilledDuringStop = false;
     }
   }
 
@@ -779,7 +828,17 @@ export class HostController {
       );
     }
 
-    const wasStopping = this.state === 'stopping';
+    if (this.stopInFlight) {
+      if (!this.stopTimedOut) {
+        throw new WorldPassError(
+          'INVALID_STATE_TRANSITION',
+          'Cannot force kill while a graceful stop is in progress before timeout.',
+        );
+      }
+      this.forceKilledDuringStop = true;
+    }
+
+    const priorState = this.state;
     await this.runner.forceKill();
     if (this.playit.isRunning()) {
       await this.playit.stop().catch(() => undefined);
@@ -787,12 +846,38 @@ export class HostController {
     this.stopTimedOut = false;
     this.serverReady = false;
 
-    if (wasStopping) {
+    if (priorState === 'stopping') {
+      if (this.isFenced()) {
+        throw new WorldPassError(
+          'LOCK_LOST',
+          'Cannot transition to upload_failed because the world lock was lost (fenced).',
+        );
+      }
       this.lastError = {
         code: 'UPLOAD_FAILED',
         message: 'Server was force-killed after stop timeout. Retry upload to save your world.',
       };
       this.setState('upload_failed');
+      return;
+    }
+
+    if (priorState === 'hosting' || priorState === 'starting') {
+      if (this.isFenced()) {
+        this.emitState();
+        return;
+      }
+      const activeSession = this.session;
+      if (activeSession !== null) {
+        const latestLease = activeSession.lockManager.getActiveLease() ?? activeSession.lease;
+        activeSession.lockManager.stopHeartbeat();
+        await activeSession.lockManager.release(latestLease).catch(() => undefined);
+        this.teardownSessionWithoutRelease();
+      }
+      this.lastError = {
+        code: 'PROCESS_START_FAILED',
+        message: 'Server was force-killed.',
+      };
+      this.setState('error');
       return;
     }
 
@@ -809,16 +894,27 @@ export class HostController {
       return this.getSnapshot();
     }
 
+    const generation = ++this.refreshGeneration;
+    const isCurrent = (): boolean =>
+      generation === this.refreshGeneration && (this.state === 'idle' || this.state === 'error');
+
     let world: LocalWorldEntry;
     try {
       const resolved = await this.resolveWorldConfig(worldId);
       world = resolved.world;
     } catch {
+      if (!isCurrent()) {
+        return this.getSnapshot();
+      }
       this.worldId = worldId ?? null;
       this.remoteLock = null;
       this.latestMetadata = null;
       this.drift = null;
       this.emitState();
+      return this.getSnapshot();
+    }
+
+    if (!isCurrent()) {
       return this.getSnapshot();
     }
 
@@ -838,6 +934,9 @@ export class HostController {
     }
 
     const secrets = await this.secretStore.getWorldSecrets(world.worldId);
+    if (!isCurrent()) {
+      return this.getSnapshot();
+    }
     if (secrets === null) {
       this.emitState();
       return this.getSnapshot();
@@ -849,7 +948,7 @@ export class HostController {
       fetchRemoteMetadata(adapter, world.worldId).catch(() => null),
     ]);
 
-    if (this.state === 'idle' || this.state === 'error') {
+    if (isCurrent()) {
       this.remoteLock = lockInspection !== null ? toRemoteLockSnapshot(lockInspection) : null;
       this.latestMetadata = metadata;
       this.emitState();
@@ -884,6 +983,7 @@ export class HostController {
     if (this.state !== 'idle' && this.state !== 'error') {
       return;
     }
+    this.refreshGeneration += 1;
     this.worldId = nextWorldId;
     this.remoteLock = null;
     this.latestMetadata = null;
@@ -894,30 +994,46 @@ export class HostController {
   }
 
   async resetFromErrorOrFenced(): Promise<void> {
-    if (this.state !== 'error' && this.state !== 'fenced') {
+    if (this.resetInFlight) {
+      throw new WorldPassError(
+        'INVALID_STATE_TRANSITION',
+        'A reset operation is already in progress.',
+      );
+    }
+
+    if (this.state !== 'error' && this.state !== 'fenced' && !this.fenced) {
       throw new WorldPassError(
         'INVALID_STATE_TRANSITION',
         `Cannot reset from state "${this.state}".`,
       );
     }
 
-    if (this.runner.isRunning()) {
-      await this.runner.forceKill().catch(() => undefined);
-    }
-    if (this.playit.isRunning()) {
-      await this.playit.stop().catch(() => undefined);
-    }
+    this.resetInFlight = true;
+    try {
+      if (this.pendingExitCleanup !== null) {
+        await this.pendingExitCleanup;
+      }
 
-    this.teardownSessionWithoutRelease();
-    this.fenced = false;
-    this.remoteLock = null;
-    this.lastError = null;
-    this.conflict = null;
-    this.drift = null;
-    this.stopTimedOut = false;
-    this.serverReady = false;
-    this.pendingUploadOptions = undefined;
-    this.setState('idle');
+      if (this.runner.isRunning()) {
+        await this.runner.forceKill().catch(() => undefined);
+      }
+      if (this.playit.isRunning()) {
+        await this.playit.stop().catch(() => undefined);
+      }
+
+      this.teardownSessionWithoutRelease();
+      this.fenced = false;
+      this.remoteLock = null;
+      this.lastError = null;
+      this.conflict = null;
+      this.drift = null;
+      this.stopTimedOut = false;
+      this.serverReady = false;
+      this.pendingUploadOptions = undefined;
+      this.setState('idle');
+    } finally {
+      this.resetInFlight = false;
+    }
   }
 
   async shutdownForQuit(): Promise<void> {
@@ -1030,6 +1146,12 @@ export class HostController {
     });
 
     this.assertNotFenced();
+    if (this.session === null || this.state !== 'starting' || !this.runner.isRunning()) {
+      throw new WorldPassError(
+        'PROCESS_START_FAILED',
+        'Minecraft server exited immediately during startup.',
+      );
+    }
     this.setState('hosting');
   }
 
@@ -1042,7 +1164,35 @@ export class HostController {
       );
     }
 
-    const lease = session.lockManager.getActiveLease() ?? session.lease;
+    let lease = session.lockManager.getActiveLease() ?? session.lease;
+    if (lease.state !== 'uploading') {
+      try {
+        session.lease = await session.lockManager.setState(lease, 'uploading');
+        lease = session.lease;
+      } catch (error) {
+        if (this.isFenced()) {
+          throw new WorldPassError(
+            'LOCK_LOST',
+            'Cannot upload snapshot because the world lock was lost (fenced).',
+          );
+        }
+        if (isWorldPassError(error) && error.code === 'LOCK_LOST') {
+          this.handleLockLost(error, lease);
+          throw error;
+        }
+        this.lastError = toErrorSummary(error);
+        this.setState('upload_failed');
+        throw error;
+      }
+
+      if (this.isFenced()) {
+        throw new WorldPassError(
+          'LOCK_LOST',
+          'Cannot upload snapshot because the world lock was lost (fenced).',
+        );
+      }
+    }
+
     const lockGuard: SnapshotLockGuard = {
       epoch: lease.epoch,
       assertHeld: async () => {
@@ -1071,6 +1221,12 @@ export class HostController {
         ...(options?.note !== undefined ? { note: options.note } : {}),
       });
     } catch (error) {
+      if (this.isFenced()) {
+        throw new WorldPassError(
+          'LOCK_LOST',
+          'Cannot upload snapshot because the world lock was lost (fenced).',
+        );
+      }
       if (isWorldPassError(error) && error.code === 'LOCK_LOST') {
         this.handleLockLost(error, lease);
         throw error;
@@ -1230,14 +1386,27 @@ export class HostController {
             message,
             details: event,
           });
+          const cleanupTasks: Promise<unknown>[] = [];
           if (this.playit.isRunning()) {
-            void this.playit.stop().catch(() => undefined);
+            cleanupTasks.push(this.playit.stop().catch(() => undefined));
           }
           const activeSession = this.session;
           if (activeSession !== null) {
             const latestLease = activeSession.lockManager.getActiveLease() ?? activeSession.lease;
             this.teardownSessionWithoutRelease();
-            void activeSession.lockManager.release(latestLease).catch(() => undefined);
+            cleanupTasks.push(
+              activeSession.lockManager.release(latestLease).catch(() => undefined),
+            );
+          }
+          if (cleanupTasks.length > 0) {
+            const cleanup = Promise.allSettled(cleanupTasks)
+              .then(() => undefined)
+              .finally(() => {
+                if (this.pendingExitCleanup === cleanup) {
+                  this.pendingExitCleanup = null;
+                }
+              });
+            this.pendingExitCleanup = cleanup;
           }
           this.lastError = {
             code: 'PROCESS_START_FAILED',
@@ -1265,6 +1434,17 @@ export class HostController {
         this.tunnelAddress = this.playit.getTunnelAddress();
         this.emitState();
       }),
+      ...(this.playit.onTunnelAddressChange !== undefined
+        ? [
+            this.playit.onTunnelAddressChange((address) => {
+              if (this.tunnelAddress === address) {
+                return;
+              }
+              this.tunnelAddress = address;
+              this.emitState();
+            }),
+          ]
+        : []),
       this.playit.onUnexpectedExit((event: PlayitUnexpectedExitEvent) => {
         this.tunnelStatus = this.playit.getStatus();
         this.tunnelAddress = this.playit.getTunnelAddress();

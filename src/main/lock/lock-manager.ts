@@ -147,7 +147,7 @@ export class LockManager {
   private readonly lockLostListeners = new Set<LockLostCallback>();
 
   private activeLease: LockLease | null = null;
-  private lastConfirmedAtMs: number | null = null;
+  private leaseDeadlineMonotonicMs: number | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private heartbeatInFlight = false;
   private mutationQueue: Promise<void> = Promise.resolve();
@@ -197,7 +197,10 @@ export class LockManager {
     return this.enqueueMutation(() => this.heartbeatInternal(lease));
   }
 
-  async setState(lease: LockLease, state: LockState): Promise<LockLease> {
+  async setState(lease: LockLease, state: Exclude<LockState, 'released'>): Promise<LockLease> {
+    if ((state as string) === 'released') {
+      throw new ValidationError('Lock state "released" must be transitioned via release().');
+    }
     return this.enqueueMutation(() => this.setStateInternal(lease, state));
   }
 
@@ -250,55 +253,54 @@ export class LockManager {
         this.stopHeartbeat();
       }
 
-      let existing: { body: Uint8Array; etag: string; serverDate: Date };
       try {
-        existing = await this.storage.getObject(this.lockKey);
-      } catch (error) {
-        if (isWorldPassError(error) && error.code === 'STORAGE_NOT_FOUND') {
-          this.fenceLease(lease, null, false);
-          return;
+        let existing: { body: Uint8Array; etag: string; serverDate: Date };
+        try {
+          existing = await this.storage.getObject(this.lockKey);
+        } catch (error) {
+          if (isWorldPassError(error) && error.code === 'STORAGE_NOT_FOUND') {
+            return;
+          }
+          throw error;
         }
-        throw error;
-      }
 
-      const remote = this.decodeLock(existing.body);
-      if (
-        remote.ownerId !== lease.ownerId ||
-        remote.epoch !== lease.epoch ||
-        remote.state === 'released'
-      ) {
-        this.fenceLease(lease, null, false);
-        return;
-      }
-
-      const releasedLock: LockFile = {
-        schemaVersion: SCHEMA_VERSION,
-        worldId: this.worldId,
-        epoch: remote.epoch,
-        ownerId: remote.ownerId,
-        ownerName: remote.ownerName,
-        leaseExpiresAt: new Date(0).toISOString(),
-        updatedAt: existing.serverDate.toISOString(),
-        state: 'released',
-      };
-
-      try {
-        await this.storage.putObject(this.lockKey, this.encodeLock(releasedLock), {
-          contentType: 'application/json',
-          ifMatch: existing.etag,
-        });
-      } catch (error) {
+        const remote = this.decodeLock(existing.body);
         if (
-          isWorldPassError(error) &&
-          (error.code === 'STORAGE_PRECONDITION_FAILED' || error.code === 'STORAGE_NOT_FOUND')
+          remote.ownerId !== lease.ownerId ||
+          remote.epoch !== lease.epoch ||
+          remote.state === 'released'
         ) {
-          this.fenceLease(lease, null, false);
           return;
         }
-        throw error;
-      }
 
-      this.fenceLease(lease, null, false);
+        const releasedLock: LockFile = {
+          schemaVersion: SCHEMA_VERSION,
+          worldId: this.worldId,
+          epoch: remote.epoch,
+          ownerId: remote.ownerId,
+          ownerName: remote.ownerName,
+          leaseExpiresAt: new Date(0).toISOString(),
+          updatedAt: existing.serverDate.toISOString(),
+          state: 'released',
+        };
+
+        try {
+          await this.storage.putObject(this.lockKey, this.encodeLock(releasedLock), {
+            contentType: 'application/json',
+            ifMatch: existing.etag,
+          });
+        } catch (error) {
+          if (
+            isWorldPassError(error) &&
+            (error.code === 'STORAGE_PRECONDITION_FAILED' || error.code === 'STORAGE_NOT_FOUND')
+          ) {
+            return;
+          }
+          throw error;
+        }
+      } finally {
+        this.fenceLease(lease, null, false);
+      }
     });
   }
 
@@ -313,9 +315,17 @@ export class LockManager {
       this.activeLease.epoch !== lease.epoch
     ) {
       this.activeLease = lease;
-      this.lastConfirmedAtMs = Date.now();
-    } else if (this.lastConfirmedAtMs === null) {
-      this.lastConfirmedAtMs = Date.now();
+      const remainingTtlMs = Math.max(
+        0,
+        Date.parse(lease.leaseExpiresAt) - lease.serverDate.getTime(),
+      );
+      this.leaseDeadlineMonotonicMs = performance.now() + remainingTtlMs;
+    } else if (this.leaseDeadlineMonotonicMs === null) {
+      const remainingTtlMs = Math.max(
+        0,
+        Date.parse(this.activeLease.leaseExpiresAt) - this.activeLease.serverDate.getTime(),
+      );
+      this.leaseDeadlineMonotonicMs = performance.now() + remainingTtlMs;
     }
 
     const timer = setInterval(() => {
@@ -441,16 +451,20 @@ export class LockManager {
     }
 
     const remote = this.decodeLock(existing.body);
+    const isExpired = existing.serverDate.getTime() > Date.parse(remote.leaseExpiresAt);
     if (
       remote.epoch !== lease.epoch ||
       remote.ownerId !== lease.ownerId ||
-      remote.state === 'released'
+      remote.state === 'released' ||
+      isExpired
     ) {
       const lostError = new WorldPassError(
         'LOCK_LOST',
         remote.state === 'released'
           ? `Lock for world "${this.worldId}" (epoch ${lease.epoch}) was released.`
-          : `Lock ownership changed for world "${this.worldId}" (expected epoch ${lease.epoch}, found epoch ${remote.epoch} held by ${remote.ownerName}).`,
+          : isExpired
+            ? `Lock lease for world "${this.worldId}" (epoch ${lease.epoch}) expired at ${remote.leaseExpiresAt}.`
+            : `Lock ownership changed for world "${this.worldId}" (expected epoch ${lease.epoch}, found epoch ${remote.epoch} held by ${remote.ownerName}).`,
       );
       this.fenceLease(lease, lostError, true);
       throw lostError;
@@ -477,18 +491,51 @@ export class LockManager {
       throw error;
     }
 
+    const remainingTtlMs = Date.parse(renewed.leaseExpiresAt) - putResult.serverDate.getTime();
+    if (remainingTtlMs <= 0) {
+      const lostError = new WorldPassError(
+        'LOCK_LOST',
+        `Lock lease for world "${this.worldId}" (epoch ${lease.epoch}) expired before heartbeat write completed (${renewed.leaseExpiresAt}).`,
+      );
+      this.fenceLease(lease, lostError, true);
+      throw lostError;
+    }
+
     const nextLease = this.toLease(renewed, putResult.etag, putResult.serverDate);
     if (this.activeLease === null || this.activeLease.epoch === lease.epoch) {
       this.activeLease = nextLease;
-      this.lastConfirmedAtMs = Date.now();
+      this.leaseDeadlineMonotonicMs = performance.now() + remainingTtlMs;
     }
     return nextLease;
   }
 
-  private async setStateInternal(lease: LockLease, state: LockState): Promise<LockLease> {
+  private async setStateInternal(
+    lease: LockLease,
+    state: Exclude<LockState, 'released'>,
+  ): Promise<LockLease> {
+    if ((state as string) === 'released') {
+      throw new ValidationError('Lock state "released" must be transitioned via release().');
+    }
     this.assertNotFenced(lease);
 
     const serverDate = await this.storage.getServerTime();
+    const referenceLease =
+      this.activeLease !== null &&
+      this.activeLease.worldId === lease.worldId &&
+      this.activeLease.ownerId === lease.ownerId &&
+      this.activeLease.epoch === lease.epoch
+        ? this.activeLease
+        : lease;
+
+    if (serverDate.getTime() > Date.parse(referenceLease.leaseExpiresAt)) {
+      const lostError = new WorldPassError(
+        'LOCK_LOST',
+        `Lock lease for world "${this.worldId}" (epoch ${lease.epoch}) expired at ${referenceLease.leaseExpiresAt}.`,
+      );
+      this.fenceLease(lease, lostError, true);
+      throw lostError;
+    }
+
     const updated = this.buildLockFile(lease.epoch, state, serverDate);
     const ifMatch = this.resolveIfMatchEtag(lease);
 
@@ -511,10 +558,20 @@ export class LockManager {
       throw error;
     }
 
+    const remainingTtlMs = Date.parse(updated.leaseExpiresAt) - putResult.serverDate.getTime();
+    if (remainingTtlMs <= 0) {
+      const lostError = new WorldPassError(
+        'LOCK_LOST',
+        `Lock lease for world "${this.worldId}" (epoch ${lease.epoch}) expired before state update completed (${updated.leaseExpiresAt}).`,
+      );
+      this.fenceLease(lease, lostError, true);
+      throw lostError;
+    }
+
     const nextLease = this.toLease(updated, putResult.etag, putResult.serverDate);
     if (this.activeLease === null || this.activeLease.epoch === lease.epoch) {
       this.activeLease = nextLease;
-      this.lastConfirmedAtMs = Date.now();
+      this.leaseDeadlineMonotonicMs = performance.now() + remainingTtlMs;
     }
     return nextLease;
   }
@@ -531,23 +588,35 @@ export class LockManager {
         if (current === null) {
           return;
         }
+        if (
+          this.leaseDeadlineMonotonicMs !== null &&
+          performance.now() >= this.leaseDeadlineMonotonicMs
+        ) {
+          const lostError = new WorldPassError(
+            'LOCK_LOST',
+            `Lock lease for world "${this.worldId}" (epoch ${current.epoch}) expired locally before heartbeat tick.`,
+          );
+          this.fenceLease(current, lostError, true);
+          return;
+        }
         await this.heartbeatInternal(current);
       });
     } catch (error) {
       // LOCK_LOST already fences the lease, stops the timer, and notifies listeners.
-      // For transient storage errors, enforce a local lease-expiry watchdog so a
-      // prolonged network outage cannot run in silent split-brain.
+      // For transient storage errors, enforce a monotonic local lease-expiry watchdog
+      // so a prolonged network outage cannot run in silent split-brain.
       const current = this.activeLease;
-      if (current !== null && this.lastConfirmedAtMs !== null) {
-        const elapsedMs = Math.max(0, Date.now() - this.lastConfirmedAtMs);
-        if (elapsedMs >= this.leaseTtlSeconds * 1000) {
-          const lostError = new WorldPassError(
-            'LOCK_LOST',
-            `Lock lease for world "${this.worldId}" (epoch ${current.epoch}) expired locally after ${Math.floor(elapsedMs / 1000)}s without heartbeat confirmation.`,
-            { cause: error },
-          );
-          this.fenceLease(current, lostError, true);
-        }
+      if (
+        current !== null &&
+        this.leaseDeadlineMonotonicMs !== null &&
+        performance.now() >= this.leaseDeadlineMonotonicMs
+      ) {
+        const lostError = new WorldPassError(
+          'LOCK_LOST',
+          `Lock lease for world "${this.worldId}" (epoch ${current.epoch}) expired locally without heartbeat confirmation.`,
+          { cause: error },
+        );
+        this.fenceLease(current, lostError, true);
       }
     } finally {
       this.heartbeatInFlight = false;
@@ -555,6 +624,18 @@ export class LockManager {
   }
 
   private activateAcquiredLease(lockFile: LockFile, etag: string, serverDate: Date): LockLease {
+    const remainingTtlMs = Date.parse(lockFile.leaseExpiresAt) - serverDate.getTime();
+    const nextLease = this.toLease(lockFile, etag, serverDate);
+
+    if (remainingTtlMs <= 0) {
+      const lostError = new WorldPassError(
+        'LOCK_LOST',
+        `Lock lease for world "${this.worldId}" (epoch ${lockFile.epoch}) expired before acquire completed (${lockFile.leaseExpiresAt}).`,
+      );
+      this.fenceLease(nextLease, lostError, true);
+      throw lostError;
+    }
+
     if (this.activeLease !== null && this.activeLease.epoch !== lockFile.epoch) {
       this.fencedLeaseObjects.add(this.activeLease);
       this.fencedEpochs.add(this.activeLease.epoch);
@@ -562,9 +643,8 @@ export class LockManager {
     }
 
     this.fencedEpochs.delete(lockFile.epoch);
-    const nextLease = this.toLease(lockFile, etag, serverDate);
     this.activeLease = nextLease;
-    this.lastConfirmedAtMs = Date.now();
+    this.leaseDeadlineMonotonicMs = performance.now() + remainingTtlMs;
     return nextLease;
   }
 
@@ -603,7 +683,7 @@ export class LockManager {
     if (this.activeLease !== null && this.activeLease.epoch === lease.epoch) {
       this.fencedLeaseObjects.add(this.activeLease);
       this.activeLease = null;
-      this.lastConfirmedAtMs = null;
+      this.leaseDeadlineMonotonicMs = null;
       this.stopHeartbeat();
     }
 

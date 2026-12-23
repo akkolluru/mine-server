@@ -9,6 +9,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { ValidationError, WorldPassError } from '../../shared/errors';
 
 const DEFAULT_STOP_TIMEOUT_MS = 10_000;
+const DEFAULT_FORCE_KILL_TIMEOUT_MS = 5_000;
 const DEFAULT_DETECT_TIMEOUT_MS = 5_000;
 const MAX_VERSION_OUTPUT_BYTES = 64 * 1024;
 const MAX_LINE_BUFFER_CHARS = 65_536;
@@ -78,6 +79,7 @@ export interface DetectPlayitOptions {
 export interface PlayitManagerOptions {
   readonly spawn?: PlayitSpawnFn | undefined;
   readonly stopTimeoutMs?: number | undefined;
+  readonly forceKillTimeoutMs?: number | undefined;
 }
 
 export interface PlayitStartOptions {
@@ -94,6 +96,7 @@ export interface PlayitUnexpectedExitEvent {
 
 export type PlayitLineListener = (line: string, stream: PlayitLogStream) => void;
 export type PlayitStatusListener = (status: PlayitStatus) => void;
+export type PlayitTunnelAddressListener = (address: string | null) => void;
 export type PlayitUnexpectedExitListener = (event: PlayitUnexpectedExitEvent) => void;
 
 function escapeRegExp(value: string): string {
@@ -360,9 +363,11 @@ export async function detectPlayit(
 export class PlayitManager {
   private readonly spawnFn: PlayitSpawnFn;
   private readonly stopTimeoutMs: number;
+  private readonly forceKillTimeoutMs: number;
 
   private readonly lineListeners = new Set<PlayitLineListener>();
   private readonly statusListeners = new Set<PlayitStatusListener>();
+  private readonly tunnelAddressListeners = new Set<PlayitTunnelAddressListener>();
   private readonly unexpectedExitListeners = new Set<PlayitUnexpectedExitListener>();
 
   private process: PlayitChildProcess | null = null;
@@ -380,8 +385,14 @@ export class PlayitManager {
       throw new ValidationError('stopTimeoutMs must be a positive finite number.');
     }
 
+    const forceKillTimeoutMs = options.forceKillTimeoutMs ?? DEFAULT_FORCE_KILL_TIMEOUT_MS;
+    if (!Number.isFinite(forceKillTimeoutMs) || forceKillTimeoutMs <= 0) {
+      throw new ValidationError('forceKillTimeoutMs must be a positive finite number.');
+    }
+
     this.spawnFn = options.spawn ?? (spawn as unknown as PlayitSpawnFn);
     this.stopTimeoutMs = stopTimeoutMs;
+    this.forceKillTimeoutMs = forceKillTimeoutMs;
   }
 
   isRunning(): boolean {
@@ -407,6 +418,13 @@ export class PlayitManager {
     this.statusListeners.add(callback);
     return () => {
       this.statusListeners.delete(callback);
+    };
+  }
+
+  onTunnelAddressChange(callback: PlayitTunnelAddressListener): () => void {
+    this.tunnelAddressListeners.add(callback);
+    return () => {
+      this.tunnelAddressListeners.delete(callback);
     };
   }
 
@@ -454,7 +472,7 @@ export class PlayitManager {
     const secretKey = normalizeSecretKey(options.secretKey);
     this.startInProgress = true;
     this.stopRequested = false;
-    this.tunnelAddress = null;
+    this.setTunnelAddress(null);
     this.activeSecretKey = secretKey;
 
     try {
@@ -471,7 +489,7 @@ export class PlayitManager {
 
       if (this.stopRequested) {
         this.activeSecretKey = null;
-        this.tunnelAddress = null;
+        this.setTunnelAddress(null);
         this.setStatus('stopped');
         return detection;
       }
@@ -523,7 +541,7 @@ export class PlayitManager {
     }
 
     this.activeSecretKey = null;
-    this.tunnelAddress = null;
+    this.setTunnelAddress(null);
     this.setStatus('stopped');
   }
 
@@ -532,6 +550,7 @@ export class PlayitManager {
       let finished = false;
       let stdoutEnded = child.stdout === null;
       let stderrEnded = child.stderr === null;
+      let forceKillFallbackTimer: ReturnType<typeof setTimeout> | undefined;
 
       const onStdoutEnd = (): void => {
         stdoutEnded = true;
@@ -546,6 +565,9 @@ export class PlayitManager {
         }
         finished = true;
         clearTimeout(killTimer);
+        if (forceKillFallbackTimer !== undefined) {
+          clearTimeout(forceKillFallbackTimer);
+        }
         child.removeListener('close', onCloseOrError);
         child.removeListener('exit', onExit);
         child.removeListener('error', onCloseOrError);
@@ -556,7 +578,7 @@ export class PlayitManager {
           this.process = null;
         }
         this.activeSecretKey = null;
-        this.tunnelAddress = null;
+        this.setTunnelAddress(null);
         this.setStatus('stopped');
         resolve();
       };
@@ -585,7 +607,11 @@ export class PlayitManager {
         } catch {
           // Process may have exited between timer scheduling and execution.
           finish();
+          return;
         }
+        forceKillFallbackTimer = setTimeout(() => {
+          finish();
+        }, this.forceKillTimeoutMs);
       }, this.stopTimeoutMs);
 
       try {
@@ -610,7 +636,7 @@ export class PlayitManager {
 
       const detectedAddress = extractTunnelAddress(redactedLine);
       if (detectedAddress !== null) {
-        this.tunnelAddress = detectedAddress;
+        this.setTunnelAddress(detectedAddress);
         this.setStatus('connected');
       } else if (this.status === 'starting' && CONNECTED_MARKER_PATTERN.test(redactedLine)) {
         this.setStatus('connected');
@@ -719,7 +745,7 @@ export class PlayitManager {
         this.process = null;
       }
       this.activeSecretKey = null;
-      this.tunnelAddress = null;
+      this.setTunnelAddress(null);
       this.setStatus('error');
 
       let rawMessage: string;
@@ -770,6 +796,16 @@ export class PlayitManager {
     this.status = nextStatus;
     for (const listener of [...this.statusListeners]) {
       listener(nextStatus);
+    }
+  }
+
+  private setTunnelAddress(nextAddress: string | null): void {
+    if (this.tunnelAddress === nextAddress) {
+      return;
+    }
+    this.tunnelAddress = nextAddress;
+    for (const listener of [...this.tunnelAddressListeners]) {
+      listener(nextAddress);
     }
   }
 

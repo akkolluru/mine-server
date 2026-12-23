@@ -1,8 +1,35 @@
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const fsHooks: {
+  onRename?: ((oldPath: string, newPath: string) => void) | undefined;
+  onRm?: ((targetPath: string) => void) | undefined;
+} = {};
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    rename: async (
+      oldPath: Parameters<typeof actual.rename>[0],
+      newPath: Parameters<typeof actual.rename>[1],
+    ) => {
+      fsHooks.onRename?.(String(oldPath), String(newPath));
+      return actual.rename(oldPath, newPath);
+    },
+    rm: async (
+      targetPath: Parameters<typeof actual.rm>[0],
+      options?: Parameters<typeof actual.rm>[1],
+    ) => {
+      fsHooks.onRm?.(String(targetPath));
+      return actual.rm(targetPath, options);
+    },
+  };
+});
+
 import { isWorldPassError } from '../../src/shared/errors';
 import {
   collectSnapshotPaths,
@@ -148,6 +175,8 @@ async function buildMockServerDir(root: string, levelName = 'my_world'): Promise
 }
 
 afterEach(async () => {
+  fsHooks.onRename = undefined;
+  fsHooks.onRm = undefined;
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
@@ -376,17 +405,27 @@ describe('archive engine', () => {
     await writeFile(path.join(targetDir, 'ops.json'), '[{"name":"old-op"}]');
     await writeFile(path.join(targetDir, 'whitelist.json'), '[{"name":"old-wl"}]');
 
-    // Pre-create a non-empty directory at whitelist.json.bak-<timestamp> so that
-    // after ops.json is backed up and swapped, backing up whitelist.json fails with EISDIR.
     const fixedNow = () => new Date('2026-12-23T05:00:00.000Z');
     const stamp = '2026-12-23T05-00-00-000Z';
-    const blockingDir = path.join(targetDir, `whitelist.json.bak-${stamp}`);
-    await mkdir(blockingDir, { recursive: true });
-    await writeFile(path.join(blockingDir, 'blocker.txt'), 'block');
 
-    await expect(
-      extractSnapshotArchive(archivePath, targetDir, { now: fixedNow }),
-    ).rejects.toThrow();
+    // Simulate an OS error (e.g., EBUSY) when swapping the second entry (whitelist.json).
+    let injectedFailure = false;
+    fsHooks.onRename = (oldPath, newPath) => {
+      if (
+        !injectedFailure &&
+        oldPath.includes('.worldpass-stage-') &&
+        path.basename(newPath) === 'whitelist.json'
+      ) {
+        injectedFailure = true;
+        const err = new Error('EBUSY: simulated mid-swap failure') as NodeJS.ErrnoException;
+        err.code = 'EBUSY';
+        throw err;
+      }
+    };
+
+    await expect(extractSnapshotArchive(archivePath, targetDir, { now: fixedNow })).rejects.toThrow(
+      /EBUSY/,
+    );
 
     // ops.json must be rolled back to its original pre-extract content and its backup removed.
     expect(await readFile(path.join(targetDir, 'ops.json'), 'utf8')).toBe('[{"name":"old-op"}]');
@@ -394,6 +433,105 @@ describe('archive engine', () => {
       '[{"name":"old-wl"}]',
     );
     await expect(lstat(path.join(targetDir, `ops.json.bak-${stamp}`))).rejects.toThrow();
+  });
+
+  it('avoids backup filename collisions on same-millisecond restores when backupExisting is true', async () => {
+    const dir = await makeTempDir();
+    const targetDir = await makeTempDir();
+    const archivePath = path.join(dir, 'same-ms.tar.gz');
+
+    await writeSyntheticTarGz(archivePath, [{ path: 'whitelist.json', body: '["v3"]' }]);
+    await writeFile(path.join(targetDir, 'whitelist.json'), '["v2"]');
+
+    const fixedNow = () => new Date('2026-12-23T05:00:00.000Z');
+    const stamp = '2026-12-23T05-00-00-000Z';
+    const existingBackup = path.join(targetDir, `whitelist.json.bak-${stamp}`);
+    await writeFile(existingBackup, '["v1"]');
+
+    const result = await extractSnapshotArchive(archivePath, targetDir, {
+      now: fixedNow,
+      backupExisting: true,
+    });
+
+    expect(result.backups).toHaveLength(1);
+    const secondBackup = result.backups[0]!;
+    expect(path.basename(secondBackup)).toMatch(
+      /^whitelist\.json\.bak-2026-12-23T05-00-00-000Z-[0-9a-f]{8}$/,
+    );
+    expect(await readFile(existingBackup, 'utf8')).toBe('["v1"]');
+    expect(await readFile(secondBackup, 'utf8')).toBe('["v2"]');
+    expect(await readFile(path.join(targetDir, 'whitelist.json'), 'utf8')).toBe('["v3"]');
+  });
+
+  it('sweeps stale .worldpass-stage-* dirs and ignores post-commit temp cleanup failures when backupExisting is false', async () => {
+    const dir = await makeTempDir();
+    const targetDir = await makeTempDir();
+    const archivePath = path.join(dir, 'sweep.tar.gz');
+
+    await writeSyntheticTarGz(archivePath, [{ path: 'whitelist.json', body: '["new"]' }]);
+    await writeFile(path.join(targetDir, 'whitelist.json'), '["old"]');
+
+    const staleStage = path.join(targetDir, '.worldpass-stage-stale123');
+    await mkdir(staleStage, { recursive: true });
+    await writeFile(path.join(staleStage, 'orphan.dat'), 'stale');
+
+    fsHooks.onRm = (targetPath) => {
+      if (path.basename(targetPath).startsWith('whitelist.json.bak-')) {
+        const err = new Error('EBUSY: simulated post-commit cleanup lock') as NodeJS.ErrnoException;
+        err.code = 'EBUSY';
+        throw err;
+      }
+    };
+
+    const result = await extractSnapshotArchive(archivePath, targetDir, { backupExisting: false });
+    expect(result.backups).toEqual([]);
+    expect(await readFile(path.join(targetDir, 'whitelist.json'), 'utf8')).toBe('["new"]');
+
+    const remaining = await readdir(targetDir);
+    expect(remaining.some((name) => name.startsWith('.worldpass-stage-'))).toBe(false);
+  });
+
+  it('rejects empty archives, non-directory dot entries, and newly disallowed script/executable extensions', async () => {
+    const dir = await makeTempDir();
+
+    const emptyArchive = path.join(dir, 'empty.tar.gz');
+    await writeSyntheticTarGz(emptyArchive, []);
+    await expect(validateArchiveSafety(emptyArchive)).rejects.toSatisfy(
+      (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+    );
+
+    const onlyDotDir = path.join(dir, 'only-dot.tar.gz');
+    await writeSyntheticTarGz(onlyDotDir, [{ path: '.', type: 'Directory' }]);
+    await expect(validateArchiveSafety(onlyDotDir)).rejects.toSatisfy(
+      (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+    );
+
+    const dotFile = path.join(dir, 'dot-file.tar.gz');
+    await writeSyntheticTarGz(dotFile, [{ path: '.', type: 'File', body: 'x' }]);
+    await expect(validateArchiveSafety(dotFile)).rejects.toSatisfy(
+      (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+    );
+
+    const disallowedExts = [
+      '.py',
+      '.js',
+      '.mjs',
+      '.cjs',
+      '.vbs',
+      '.command',
+      '.msi',
+      '.lnk',
+      '.scr',
+      '.com',
+      '.class',
+    ];
+    for (const [idx, ext] of disallowedExts.entries()) {
+      const extArchive = path.join(dir, `ext-${idx}.tar.gz`);
+      await writeSyntheticTarGz(extArchive, [{ path: `world/payload${ext}`, body: 'x' }]);
+      await expect(validateArchiveSafety(extArchive), ext).rejects.toSatisfy(
+        (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+      );
+    }
   });
 
   it('does not modify target directory when archive validation fails', async () => {

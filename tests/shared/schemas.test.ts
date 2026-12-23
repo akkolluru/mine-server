@@ -30,6 +30,7 @@ import {
   MAX_UNPINNED_SNAPSHOTS,
   R2AccountIdSchema,
   R2BucketSchema,
+  SafeAbsoluteNonRootPathSchema,
   SCHEMA_VERSION,
   SCRYPT_BOUNDS,
   SCRYPT_PARAMS,
@@ -264,6 +265,14 @@ describe('SnapshotEntrySchema and SnapshotManifestSchema', () => {
         schemaVersion: 2,
         worldId: 'smp-2026',
         snapshots: [],
+        updatedAt: ISO_UTC,
+      }).success,
+    ).toBe(false);
+    expect(
+      SnapshotManifestSchema.safeParse({
+        schemaVersion: 1,
+        worldId: 'smp-2026',
+        snapshots: [validEntry, { ...validEntry, epoch: 2 }],
         updatedAt: ISO_UTC,
       }).success,
     ).toBe(false);
@@ -543,6 +552,117 @@ describe('LocalConfigSchema', () => {
         worlds: [{ worldId: 'smp-2026', serverDir: '/mc/a' }],
       }).success,
     ).toBe(false);
+
+    expect(
+      LocalConfigSchema.safeParse({
+        schemaVersion: 1,
+        clientId: '   ',
+        displayName: 'Alex',
+        activeWorldId: null,
+        worlds: [],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      LocalConfigSchema.safeParse({
+        schemaVersion: 1,
+        clientId: 'client-1',
+        displayName: '   ',
+        activeWorldId: null,
+        worlds: [],
+      }).success,
+    ).toBe(false);
+
+    const trimmedConfig = LocalConfigSchema.safeParse({
+      schemaVersion: 1,
+      clientId: '  client-1  ',
+      displayName: '  Alex  ',
+      activeWorldId: null,
+      worlds: [],
+    });
+    expect(trimmedConfig).toMatchObject({
+      success: true,
+      data: { clientId: 'client-1', displayName: 'Alex' },
+    });
+  });
+
+  it('enforces SafeAbsoluteNonRootPathSchema on serverDir while allowing bare command names for javaPath/playitPath', () => {
+    for (const validDir of [
+      '/srv/mc',
+      '  /Users/alex/mc  ',
+      'C:\\mc\\world',
+      'C:/mc/world',
+      '\\\\server\\share\\mc',
+    ]) {
+      expect(SafeAbsoluteNonRootPathSchema.safeParse(validDir).success, validDir).toBe(true);
+      expect(
+        LocalWorldEntrySchema.safeParse({ worldId: 'smp-2026', serverDir: validDir }).success,
+        validDir,
+      ).toBe(true);
+      expect(
+        WorldsImportInviteRequestSchema.safeParse({
+          invite: 'WP1.abc',
+          passphrase: 'valid-passphrase',
+          serverDir: validDir,
+        }).success,
+        validDir,
+      ).toBe(true);
+    }
+
+    for (const invalidDir of [
+      '',
+      '   ',
+      'relative/path',
+      './mc',
+      'java',
+      '/',
+      '///',
+      'C:\\',
+      'C:/',
+      'C:relative',
+      '\\\\server\\share',
+      '\\\\server\\share\\',
+      '/srv/mc\0',
+      '/srv/mc\n',
+      '/srv/mc\r',
+    ]) {
+      expect(SafeAbsoluteNonRootPathSchema.safeParse(invalidDir).success, invalidDir).toBe(false);
+      expect(
+        LocalWorldEntrySchema.safeParse({ worldId: 'smp-2026', serverDir: invalidDir }).success,
+        invalidDir,
+      ).toBe(false);
+      expect(
+        WorldsImportInviteRequestSchema.safeParse({
+          invite: 'WP1.abc',
+          passphrase: 'valid-passphrase',
+          serverDir: invalidDir,
+        }).success,
+        invalidDir,
+      ).toBe(false);
+    }
+
+    expect(
+      LocalWorldEntrySchema.safeParse({
+        worldId: 'smp-2026',
+        serverDir: '/srv/mc',
+        javaPath: 'java',
+        playitPath: 'playit',
+      }).success,
+    ).toBe(true);
+    expect(
+      LocalWorldEntrySchema.safeParse({
+        worldId: 'smp-2026',
+        serverDir: '/srv/mc',
+        javaPath: '   ',
+      }).success,
+    ).toBe(false);
+    expect(
+      LocalWorldEntrySchema.safeParse({
+        worldId: 'smp-2026',
+        serverDir: '/srv/mc',
+        playitPath: '   ',
+      }).success,
+    ).toBe(false);
   });
 
   it('enforces bounded InviteKdfSchema parameters', () => {
@@ -683,5 +803,40 @@ describe('IPC schemas and error serialization', () => {
     expect(serialized.message).not.toContain('eyJmb28iOiJiYXIifQ');
     expect(serialized.message).not.toContain('abcdef012345');
     expect(serialized.message).toContain('[REDACTED]');
+
+    // Redaction must run across ALL serializeIpcError branches (WorldPassError, ZodError, Error, unknown)
+    const leakyWorldPassErr = new WorldPassError(
+      'STORAGE_ERROR',
+      'Failed connecting to https://alice:superPass99@r2.example.com/bucket?AWSAccessKeyId=AKIA999&X-Amz-Signature=deadbeef&Credential=cred123 passphrase="my secret phrase" aws_secret_access_key=topsecretkey',
+    );
+    const serializedWp = serializeIpcError(leakyWorldPassErr);
+    expect(serializedWp.code).toBe('STORAGE_ERROR');
+    expect(serializedWp.message).toContain('https://[REDACTED]@r2.example.com');
+    expect(serializedWp.message).not.toContain('alice:superPass99');
+    expect(serializedWp.message).not.toContain('AKIA999');
+    expect(serializedWp.message).not.toContain('deadbeef');
+    expect(serializedWp.message).not.toContain('cred123');
+    expect(serializedWp.message).not.toContain('my secret phrase');
+    expect(serializedWp.message).not.toContain('topsecretkey');
+
+    const leakyZodErr = new z.ZodError([
+      {
+        code: 'custom',
+        path: ['passphrase'],
+        message: 'Invalid passphrase=hunter2 for https://bob:pw@host.local',
+      },
+    ]);
+    const serializedZod = serializeIpcError(leakyZodErr);
+    expect(serializedZod.code).toBe('VALIDATION_ERROR');
+    expect(serializedZod.message).not.toContain('hunter2');
+    expect(serializedZod.message).not.toContain('bob:pw');
+    expect(serializedZod.message).toContain('[REDACTED]');
+
+    const serializedUnknown = serializeIpcError(
+      'Unknown failure: passphrase: "ultra-secret" WP1.abc123XYZ',
+    );
+    expect(serializedUnknown.code).toBe('INTERNAL_ERROR');
+    expect(serializedUnknown.message).not.toContain('ultra-secret');
+    expect(serializedUnknown.message).not.toContain('abc123XYZ');
   });
 });

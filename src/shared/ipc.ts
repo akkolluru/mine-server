@@ -8,6 +8,7 @@ import { INVITE_MAX_INPUT_BYTES, INVITE_MIN_PASSPHRASE_LENGTH } from './constant
 import { isWorldPassError } from './errors';
 import {
   LocalConfigSchema,
+  SafeAbsoluteNonRootPathSchema,
   SnapshotIdSchema,
   WorldIdSchema,
   type LocalConfig,
@@ -77,9 +78,12 @@ const CONTROL_CHARS_PATTERN = /[\0\r\n]/;
 
 function sanitizeInternalErrorMessage(rawMessage: string): string {
   return rawMessage
-    .replace(/(--secret(?:=|\s+))(\S+)/gi, '$1[REDACTED]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^@\s/]+)@/gi, '$1[REDACTED]@')
+    .replace(/(--(?:secret|passphrase)(?:=|\s+))(\S+)/gi, '$1[REDACTED]')
+    .replace(/(["']?passphrase["']?\s*[:=]\s*)(["'])([^"'\r\n]*)\2/gi, '$1$2[REDACTED]$2')
+    .replace(/(\bpassphrase\s+)(["'])([^"'\r\n]*)\2/gi, '$1$2[REDACTED]$2')
     .replace(
-      /(["']?(?:secretAccessKey|accessKeyId|playitSecretKey)["']?\s*[:=]\s*["']?)([^"',\s}]+)/gi,
+      /(["']?(?:secretAccessKey|accessKeyId|playitSecretKey|aws_secret_access_key|AWSAccessKeyId|passphrase)["']?\s*[:=]\s*["']?)([^"',\s}\r\n]+)/gi,
       '$1[REDACTED]',
     )
     .replace(/\bWP1\.[A-Za-z0-9_-]+/g, 'WP1.[REDACTED]')
@@ -88,7 +92,7 @@ function sanitizeInternalErrorMessage(rawMessage: string): string {
       '$1[REDACTED]',
     )
     .replace(
-      /\b(Credential|Signature|X-Amz-Security-Token|X-Amz-Credential)=([^\s&,;]+)/gi,
+      /\b(Credential|Signature|X-Amz-Security-Token|X-Amz-Credential|X-Amz-Signature|AWSAccessKeyId)=([^\s&,;]+)/gi,
       '$1=[REDACTED]',
     );
 }
@@ -100,7 +104,7 @@ export function serializeIpcError(error: unknown): IpcErrorShape {
   if (isWorldPassError(error)) {
     return {
       code: error.code,
-      message: error.message,
+      message: sanitizeInternalErrorMessage(error.message),
     };
   }
 
@@ -113,7 +117,7 @@ export function serializeIpcError(error: unknown): IpcErrorShape {
       .join('; ');
     return {
       code: 'VALIDATION_ERROR',
-      message: details.length > 0 ? details : error.message,
+      message: sanitizeInternalErrorMessage(details.length > 0 ? details : error.message),
     };
   }
 
@@ -345,14 +349,7 @@ export const WorldsImportInviteRequestSchema = z
   .object({
     invite: z.string().min(1).max(INVITE_MAX_INPUT_BYTES),
     passphrase: z.string().min(1).max(256),
-    serverDir: z
-      .string()
-      .min(1)
-      .max(4096)
-      .refine(
-        (value) => !CONTROL_CHARS_PATTERN.test(value),
-        'serverDir must not contain NUL or newline characters',
-      ),
+    serverDir: SafeAbsoluteNonRootPathSchema,
     selectAfterImport: z.boolean().optional(),
   })
   .strict();

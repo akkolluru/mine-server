@@ -13,7 +13,7 @@ import {
   type _Object,
 } from '@aws-sdk/client-s3';
 import { DEFAULT_STORAGE_TIMEOUT_MS } from '../../shared/constants';
-import { ValidationError, WorldPassError } from '../../shared/errors';
+import { isWorldPassError, ValidationError, WorldPassError } from '../../shared/errors';
 import { R2AccountIdSchema, R2BucketSchema } from '../../shared/schemas';
 import {
   normalizeEtag,
@@ -174,6 +174,14 @@ function extractServerDate(output: unknown): Date {
   }
 
   return parsed;
+}
+
+function extractRequiredEtag(rawEtag: string | undefined): string {
+  const normalized = normalizeEtag(rawEtag ?? '');
+  if (normalized.length === 0) {
+    throw new WorldPassError('STORAGE_ERROR', 'Missing ETag header in R2 response');
+  }
+  return normalized;
 }
 
 function formatConditionalEtag(value: string): string {
@@ -403,7 +411,7 @@ export class R2StorageAdapter implements StorageAdapter {
 
       const result: GetObjectResult = {
         body,
-        etag: normalizeEtag(output.ETag ?? ''),
+        etag: extractRequiredEtag(output.ETag),
         serverDate,
         ...(output.ContentType !== undefined ? { contentType: output.ContentType } : {}),
       };
@@ -417,7 +425,7 @@ export class R2StorageAdapter implements StorageAdapter {
     const serverDate = extractServerDate(output);
 
     const result: HeadObjectResult = {
-      etag: normalizeEtag(output.ETag ?? ''),
+      etag: extractRequiredEtag(output.ETag),
       contentLength: output.ContentLength ?? 0,
       serverDate,
       ...(output.ContentType !== undefined ? { contentType: output.ContentType } : {}),
@@ -447,7 +455,7 @@ export class R2StorageAdapter implements StorageAdapter {
     const serverDate = extractServerDate(output);
 
     return {
-      etag: normalizeEtag(output.ETag ?? ''),
+      etag: extractRequiredEtag(output.ETag),
       serverDate,
     };
   }
@@ -523,7 +531,14 @@ export class R2StorageAdapter implements StorageAdapter {
 
   async getServerTime(options?: RequestOptions): Promise<Date> {
     const command = new HeadBucketCommand({ Bucket: this.bucket });
-    const output = await this.sendWithTimeout<S3OutputMetadataLike>(command, options);
-    return extractServerDate(output);
+    try {
+      const output = await this.sendWithTimeout<S3OutputMetadataLike>(command, options);
+      return extractServerDate(output);
+    } catch (error) {
+      if (isWorldPassError(error) && error.code === 'STORAGE_NOT_FOUND') {
+        throw new WorldPassError('STORAGE_ERROR', error.message, { cause: error });
+      }
+      throw error;
+    }
   }
 }
