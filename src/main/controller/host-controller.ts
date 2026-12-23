@@ -354,6 +354,7 @@ export class HostController {
   private retryInFlight = false;
   private stopInFlight = false;
   private cancelInFlight = false;
+  private forceKillInFlight = false;
   private forceKilledDuringStop = false;
   private resetInFlight = false;
   private restoreInProgress = false;
@@ -439,6 +440,13 @@ export class HostController {
       throw new WorldPassError(
         'INVALID_STATE_TRANSITION',
         'Cannot start hosting while a reset operation is in progress.',
+      );
+    }
+
+    if (this.forceKillInFlight) {
+      throw new WorldPassError(
+        'INVALID_STATE_TRANSITION',
+        'Cannot start hosting while a force-kill operation is in progress.',
       );
     }
 
@@ -732,6 +740,13 @@ export class HostController {
   }
 
   async stopAndUpload(options?: StopAndUploadOptions): Promise<UploadSnapshotResult> {
+    if (this.forceKillInFlight) {
+      throw new WorldPassError(
+        'INVALID_STATE_TRANSITION',
+        'Cannot stop and upload while a force-kill operation is in progress.',
+      );
+    }
+
     if (this.stopInFlight || (this.state !== 'hosting' && this.state !== 'stopping')) {
       throw new WorldPassError(
         'INVALID_STATE_TRANSITION',
@@ -845,6 +860,13 @@ export class HostController {
       );
     }
 
+    if (this.forceKillInFlight) {
+      throw new WorldPassError(
+        'INVALID_STATE_TRANSITION',
+        'Cannot retry upload while a force-kill operation is in progress.',
+      );
+    }
+
     if (this.retryInFlight || this.state !== 'upload_failed') {
       throw new WorldPassError(
         'INVALID_STATE_TRANSITION',
@@ -878,6 +900,13 @@ export class HostController {
   }
 
   async forceKill(): Promise<void> {
+    if (this.forceKillInFlight) {
+      throw new WorldPassError(
+        'INVALID_STATE_TRANSITION',
+        'A force-kill operation is already in progress.',
+      );
+    }
+
     if (
       this.state !== 'stopping' &&
       this.state !== 'hosting' &&
@@ -900,50 +929,54 @@ export class HostController {
       this.forceKilledDuringStop = true;
     }
 
-    const priorState = this.state;
-    await this.runner.forceKill();
-    if (this.playit.isRunning()) {
-      await this.playit.stop().catch(() => undefined);
-    }
-    this.stopTimedOut = false;
-    this.serverReady = false;
-
-    if (priorState === 'stopping') {
-      if (this.isFenced()) {
-        throw new WorldPassError(
-          'LOCK_LOST',
-          'Cannot transition to upload_failed because the world lock was lost (fenced).',
-        );
+    this.forceKillInFlight = true;
+    try {
+      const priorState = this.state;
+      await this.runner.forceKill();
+      if (this.playit.isRunning()) {
+        await this.playit.stop().catch(() => undefined);
       }
-      this.lastError = {
-        code: 'UPLOAD_FAILED',
-        message: 'Server was force-killed after stop timeout. Retry upload to save your world.',
-      };
-      this.setState('upload_failed');
-      return;
-    }
+      this.stopTimedOut = false;
+      this.serverReady = false;
 
-    if (priorState === 'hosting' || priorState === 'starting') {
-      if (this.isFenced()) {
-        this.emitState();
+      if (priorState === 'stopping') {
+        if (this.isFenced()) {
+          throw new WorldPassError(
+            'LOCK_LOST',
+            'Cannot transition to upload_failed because the world lock was lost (fenced).',
+          );
+        }
+        this.lastError = {
+          code: 'UPLOAD_FAILED',
+          message: 'Server was force-killed after stop timeout. Retry upload to save your world.',
+        };
+        this.setState('upload_failed');
         return;
       }
-      const activeSession = this.session;
-      if (activeSession !== null) {
-        const latestLease = activeSession.lockManager.getActiveLease() ?? activeSession.lease;
-        activeSession.lockManager.stopHeartbeat();
-        await activeSession.lockManager.release(latestLease).catch(() => undefined);
-        this.teardownSessionWithoutRelease();
-      }
-      this.lastError = {
-        code: 'PROCESS_START_FAILED',
-        message: 'Server was force-killed.',
-      };
-      this.setState('error');
-      return;
-    }
 
-    this.emitState();
+      if (priorState === 'hosting' || priorState === 'starting') {
+        if (this.isFenced()) {
+          this.emitState();
+          return;
+        }
+        const activeSession = this.session;
+        if (activeSession !== null) {
+          const latestLease = activeSession.lockManager.getActiveLease() ?? activeSession.lease;
+          this.teardownSessionWithoutRelease();
+          await activeSession.lockManager.release(latestLease).catch(() => undefined);
+        }
+        this.lastError = {
+          code: 'PROCESS_START_FAILED',
+          message: 'Server was force-killed.',
+        };
+        this.setState('error');
+        return;
+      }
+
+      this.emitState();
+    } finally {
+      this.forceKillInFlight = false;
+    }
   }
 
   async acceptEula(worldId?: string): Promise<void> {
@@ -1084,7 +1117,8 @@ export class HostController {
       this.resolveInFlight ||
       this.stopInFlight ||
       this.retryInFlight ||
-      this.cancelInFlight
+      this.cancelInFlight ||
+      this.forceKillInFlight
     ) {
       throw new WorldPassError(
         'INVALID_STATE_TRANSITION',
@@ -1166,7 +1200,16 @@ export class HostController {
   private async resolveWorldConfig(
     requestedWorldId?: string,
   ): Promise<{ config: LocalConfig; world: LocalWorldEntry }> {
-    const config = await this.configStore.load();
+    const storeWithRecovery = this.configStore as ConfigStore & {
+      loadOrRecover?: () => Promise<{
+        readonly config: LocalConfig;
+        readonly recoveredFromCorruptPath: string | null;
+      }>;
+    };
+    const config =
+      typeof storeWithRecovery.loadOrRecover === 'function'
+        ? (await storeWithRecovery.loadOrRecover()).config
+        : await this.configStore.load();
     const targetWorldId = requestedWorldId ?? config.activeWorldId;
     if (targetWorldId === null) {
       throw new WorldPassError('WORLD_NOT_CONFIGURED', 'No active world is configured.');
@@ -1396,9 +1439,8 @@ export class HostController {
     if (this.session !== null) {
       const currentSession = this.session;
       const latestLease = currentSession.lockManager.getActiveLease() ?? currentSession.lease;
-      currentSession.lockManager.stopHeartbeat();
-      await currentSession.lockManager.release(latestLease).catch(() => undefined);
       this.teardownSessionWithoutRelease();
+      await currentSession.lockManager.release(latestLease).catch(() => undefined);
     }
 
     this.conflict = null;

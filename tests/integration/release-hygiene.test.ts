@@ -1,4 +1,4 @@
-import { readdir, readFile } from 'node:fs/promises';
+import { access, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -153,6 +153,46 @@ describe('Sprint 5 release hygiene', () => {
     // Ensure raw ipcRenderer is not exported or returned directly.
     expect(source).not.toMatch(/export\s+[^;]*\bipcRenderer\b/);
     expect(source).not.toMatch(/return\s+ipcRenderer\s*(?!\.)/);
+  });
+
+  it('keeps sandboxed preload free of runtime shared/zod imports and bundled require("zod")', async () => {
+    const preloadPath = path.join(SRC_DIR, 'preload', 'index.ts');
+    const preloadSource = await readFile(preloadPath, 'utf8');
+
+    // Preload must import IPC_CHANNELS from '../shared/channels' and never import runtime values from '../shared' or 'zod'.
+    expect(preloadSource).toMatch(
+      /import\s*\{\s*IPC_CHANNELS\s*\}\s*from\s*['"]\.\.\/shared\/channels['"]/,
+    );
+    expect(preloadSource).not.toMatch(/from\s*['"]zod['"]/);
+    expect(preloadSource).not.toMatch(/import\s+(?!type\b)[^;]*?from\s*['"]\.\.\/shared['"]/);
+
+    // src/shared/channels.ts must have zero runtime imports.
+    const channelsPath = path.join(SRC_DIR, 'shared', 'channels.ts');
+    const channelsSource = await readFile(channelsPath, 'utf8');
+    expect(channelsSource).not.toMatch(/^\s*import\s+/m);
+    expect(channelsSource).not.toMatch(/\brequire\s*\(/);
+
+    // If out/preload/index.js has been built, verify it has no require("zod") and only requires 'electron'.
+    const builtPreloadPath = path.join(REPO_ROOT, 'out', 'preload', 'index.js');
+    let builtExists = false;
+    try {
+      await access(builtPreloadPath);
+      builtExists = true;
+    } catch {
+      // Preload bundle not built yet in clean checkout.
+    }
+
+    if (builtExists) {
+      const builtSource = await readFile(builtPreloadPath, 'utf8');
+      expect(builtSource).not.toMatch(/require\(\s*['"]zod['"]\s*\)/);
+      const requireMatches = [...builtSource.matchAll(/\brequire\(\s*['"]([^'"]+)['"]\s*\)/g)].map(
+        (m) => m[1],
+      );
+      expect(requireMatches.length).toBeGreaterThan(0);
+      for (const specifier of requireMatches) {
+        expect(specifier).toBe('electron');
+      }
+    }
   });
 
   it('includes at least one test file for every required architecture layer', async () => {

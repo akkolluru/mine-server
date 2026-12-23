@@ -234,7 +234,7 @@ async function resolveWorldAndAdapter(
   readonly secrets: WorldSecrets;
   readonly adapter: StorageAdapter;
 }> {
-  const config = await deps.configStore.load();
+  const config = await loadConfigWithRecovery(deps.configStore);
   const targetWorldId = requestedWorldId ?? config.activeWorldId;
   if (targetWorldId === null) {
     throw new WorldPassError('WORLD_NOT_CONFIGURED', 'No active world is configured.');
@@ -539,15 +539,22 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
       const sanitizedWorlds: LocalWorldEntry[] = config.worlds.map((world) => {
         const persisted = existingWorldsById.get(world.worldId);
         if (persisted === undefined) {
-          return world;
+          const sanitized: LocalWorldEntry = { ...world };
+          delete sanitized.lastSyncedSnapshotId;
+          delete sanitized.lastSyncedEpoch;
+          return sanitized;
         }
+        const sameSyncTarget =
+          world.serverDir === persisted.serverDir &&
+          world.r2?.accountId === persisted.r2?.accountId &&
+          world.r2?.bucket === persisted.r2?.bucket;
         const merged: LocalWorldEntry = { ...world };
-        if (persisted.lastSyncedSnapshotId !== undefined) {
+        if (sameSyncTarget && persisted.lastSyncedSnapshotId !== undefined) {
           merged.lastSyncedSnapshotId = persisted.lastSyncedSnapshotId;
         } else {
           delete merged.lastSyncedSnapshotId;
         }
-        if (persisted.lastSyncedEpoch !== undefined) {
+        if (sameSyncTarget && persisted.lastSyncedEpoch !== undefined) {
           merged.lastSyncedEpoch = persisted.lastSyncedEpoch;
         } else {
           delete merged.lastSyncedEpoch;
@@ -569,17 +576,18 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
       }
 
       const activeWorldChanged = sanitizedConfig.activeWorldId !== existing.activeWorldId;
-      let activeWorldR2Changed = false;
+      let activeWorldTargetChanged = false;
       if (!activeWorldChanged && sanitizedConfig.activeWorldId !== null) {
         const prevActive = existingWorldsById.get(sanitizedConfig.activeWorldId);
         const nextActive = sanitizedConfig.worlds.find(
           (world) => world.worldId === sanitizedConfig.activeWorldId,
         );
-        activeWorldR2Changed =
+        activeWorldTargetChanged =
+          prevActive?.serverDir !== nextActive?.serverDir ||
           prevActive?.r2?.accountId !== nextActive?.r2?.accountId ||
           prevActive?.r2?.bucket !== nextActive?.r2?.bucket;
       }
-      if (activeWorldChanged || activeWorldR2Changed) {
+      if (activeWorldChanged || activeWorldTargetChanged) {
         deps.hostController.clearWorldScopedState?.(sanitizedConfig.activeWorldId);
       }
 
@@ -615,7 +623,7 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
           `Cannot update world secrets while host controller is in state "${currentState}".`,
         );
       }
-      const config = await deps.configStore.load();
+      const config = await loadConfigWithRecovery(deps.configStore);
       const world = config.worlds.find((entry) => entry.worldId === req.worldId);
       if (world === undefined) {
         throw new WorldPassError(
@@ -747,6 +755,11 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
       await deps.secretStore.setWorldSecrets(payload.worldId, secrets);
 
       const existingWorld = existingConfig.worlds.find((w) => w.worldId === payload.worldId);
+      const preserveSyncState =
+        existingWorld !== undefined &&
+        req.serverDir === existingWorld.serverDir &&
+        payload.r2.accountId === existingWorld.r2?.accountId &&
+        payload.r2.bucket === existingWorld.r2?.bucket;
 
       const worldEntry: LocalWorldEntry = {
         ...(existingWorld ?? {}),
@@ -758,6 +771,10 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
           bucket: payload.r2.bucket,
         },
       };
+      if (!preserveSyncState) {
+        delete worldEntry.lastSyncedSnapshotId;
+        delete worldEntry.lastSyncedEpoch;
+      }
 
       let finalConfig = await deps.configStore.upsertWorld(worldEntry);
       const shouldSelect =
@@ -766,6 +783,8 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
 
       if (shouldSelect) {
         finalConfig = await deps.configStore.selectWorld(payload.worldId);
+        deps.hostController.clearWorldScopedState?.(payload.worldId);
+      } else if (overwritesActiveWorld) {
         deps.hostController.clearWorldScopedState?.(payload.worldId);
       }
 
@@ -780,7 +799,7 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
     IPC_CHANNELS.worldsExportInvite,
     WorldsExportInviteRequestSchema,
     async (req): Promise<IpcExportInviteResult> => {
-      const config = await deps.configStore.load();
+      const config = await loadConfigWithRecovery(deps.configStore);
       const targetWorldId = req.worldId ?? config.activeWorldId;
       if (targetWorldId === null) {
         throw new WorldPassError('WORLD_NOT_CONFIGURED', 'No active world is configured.');

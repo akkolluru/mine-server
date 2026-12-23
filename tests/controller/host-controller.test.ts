@@ -1875,5 +1875,124 @@ describe('HostController', () => {
 
       controller.dispose();
     });
+
+    it('uses configStore.loadOrRecover() in resolveWorldConfig() when config.json is corrupt', async () => {
+      const dir = await makeTempDir('worldpass-ctrl-corrupt-');
+      const configStore = new ConfigStore(dir);
+      const secretStore = new SecretStore(dir, createFakeSafeStorage());
+      await writeFile(path.join(dir, 'config.json'), '{corrupt-json', 'utf8');
+
+      const controller = new HostController({
+        configStore,
+        secretStore,
+        runner: new FakeMinecraftRunner(),
+        playit: new FakePlayitManager(),
+      });
+
+      const snapshot = await controller.refreshStatus();
+      expect(snapshot.worldId).toBeNull();
+      expect(snapshot.state).toBe('idle');
+
+      // Corrupt file should have been quarantined and replaced with a clean config.json
+      const entries = await readdir(dir);
+      expect(entries.some((name) => name.startsWith('config.json.corrupt-'))).toBe(true);
+
+      controller.dispose();
+    });
+
+    it('detaches session listeners before releasing lock in forceKill() and cleanupAfterStartFailure()', async () => {
+      const now = () => new Date('2026-05-01T12:00:00.000Z');
+      const storage = new InMemoryStorageAdapter({ now });
+      const { controller, runner, worldId } = await setupHarness({ storage, now });
+      const lockKey = getLockKey(worldId);
+
+      // 1. forceKill() from hosting tears down session BEFORE lockManager.release() writes released lock.
+      await controller.startHosting();
+      expect(controller.getSnapshot().state).toBe('hosting');
+      expect(controller.getSnapshot().lock).not.toBeNull();
+
+      let lockDuringForceKillRelease: HostControllerSnapshot['lock'] | undefined;
+      const origPut = storage.putObject.bind(storage);
+      storage.putObject = async (key, body, options) => {
+        if (key === lockKey) {
+          lockDuringForceKillRelease = controller.getSnapshot().lock;
+        }
+        return origPut(key, body, options);
+      };
+
+      await controller.forceKill();
+      expect(lockDuringForceKillRelease).toBeNull();
+      expect(controller.getSnapshot().state).toBe('error');
+      await controller.resetFromErrorOrFenced();
+      expect(controller.getSnapshot().state).toBe('idle');
+
+      // 2. cleanupAfterStartFailure() tears down session BEFORE lockManager.release() writes released lock.
+      let lockDuringCleanupRelease: HostControllerSnapshot['lock'] | undefined;
+      storage.putObject = async (key, body, options) => {
+        if (key === lockKey) {
+          const parsed = JSON.parse(Buffer.from(body).toString('utf8')) as { state?: string };
+          if (parsed.state === 'released') {
+            lockDuringCleanupRelease = controller.getSnapshot().lock;
+          }
+        }
+        return origPut(key, body, options);
+      };
+      runner.start = async () => {
+        throw new WorldPassError('PROCESS_START_FAILED', 'Simulated startup crash');
+      };
+
+      await expect(controller.startHosting()).rejects.toMatchObject({
+        code: 'PROCESS_START_FAILED',
+      });
+      expect(lockDuringCleanupRelease).toBeNull();
+      expect(controller.getSnapshot().state).toBe('error');
+
+      controller.dispose();
+    });
+
+    it('rejects concurrent forceKill(), stopAndUpload(), resetFromErrorOrFenced(), startHosting(), and retryUpload() while forceKill is in flight', async () => {
+      const { controller, runner } = await setupHarness();
+      await controller.startHosting();
+
+      let releaseKill!: () => void;
+      const killGate = new Promise<void>((resolve) => {
+        releaseKill = resolve;
+      });
+      const origForceKill = runner.forceKill.bind(runner);
+      runner.forceKill = async () => {
+        await killGate;
+        await origForceKill();
+      };
+
+      const inFlightKill = controller.forceKill();
+      // Let forceKill enter runner.forceKill()
+      await Promise.resolve();
+
+      await expect(controller.forceKill()).rejects.toMatchObject({
+        code: 'INVALID_STATE_TRANSITION',
+      });
+      await expect(controller.stopAndUpload()).rejects.toMatchObject({
+        code: 'INVALID_STATE_TRANSITION',
+      });
+      await expect(controller.resetFromErrorOrFenced()).rejects.toMatchObject({
+        code: 'INVALID_STATE_TRANSITION',
+      });
+      await expect(controller.startHosting()).rejects.toMatchObject({
+        code: 'INVALID_STATE_TRANSITION',
+      });
+      await expect(controller.retryUpload()).rejects.toMatchObject({
+        code: 'INVALID_STATE_TRANSITION',
+      });
+
+      releaseKill();
+      await inFlightKill;
+      expect(controller.getSnapshot().state).toBe('error');
+
+      // Guard must be cleared after forceKill finishes
+      await controller.resetFromErrorOrFenced();
+      expect(controller.getSnapshot().state).toBe('idle');
+
+      controller.dispose();
+    });
   });
 });

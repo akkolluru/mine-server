@@ -596,4 +596,60 @@ describe('SettingsView', () => {
       expect(onSecretsUpdated).toHaveBeenCalledWith('survival-smp');
     });
   });
+
+  it('calls onSecretsUpdated on invite import and restricts invite file picker to .worldpass', async () => {
+    const user = userEvent.setup();
+    const importedConfig: LocalConfig = {
+      ...DEFAULT_TEST_CONFIG,
+      activeWorldId: 'survival-smp',
+    };
+    const mock = createMockWorldPass({ initialConfig: DEFAULT_TEST_CONFIG });
+    mock.mocks.configPickFile.mockResolvedValueOnce({
+      ok: true,
+      data: '/tmp/survival-smp.worldpass',
+    });
+    mock.mocks.configPickDirectory.mockResolvedValueOnce({
+      ok: true,
+      data: '/mc/survival-smp',
+    });
+    mock.mocks.worldsImportInvite.mockResolvedValueOnce({
+      ok: true,
+      data: {
+        world: {
+          worldId: 'survival-smp',
+          displayName: 'Survival SMP',
+          serverDir: '/mc/survival-smp',
+        },
+        config: importedConfig,
+      },
+    });
+
+    const onConfigUpdated = vi.fn();
+    const onSecretsUpdated = vi.fn();
+
+    render(
+      <SettingsView
+        config={DEFAULT_TEST_CONFIG}
+        onConfigUpdated={onConfigUpdated}
+        onSecretsUpdated={onSecretsUpdated}
+      />,
+    );
+
+    await user.click(screen.getByRole('tab', { name: '.worldpass Invite Import' }));
+    await user.click(screen.getByRole('button', { name: 'Pick .worldpass File' }));
+
+    expect(mock.mocks.configPickFile).toHaveBeenCalledWith({
+      title: 'Select .worldpass Invite File',
+      filters: [{ name: 'WorldPass Invite', extensions: ['worldpass'] }],
+    });
+
+    await user.type(screen.getByLabelText('Invite Passphrase'), 'rotated-passphrase');
+    await user.click(screen.getByRole('button', { name: 'Browse Destination' }));
+    await user.click(screen.getByRole('button', { name: 'Import Invite' }));
+
+    await waitFor(() => {
+      expect(onConfigUpdated).toHaveBeenCalledWith(importedConfig);
+      expect(onSecretsUpdated).toHaveBeenCalledWith('survival-smp');
+    });
+  });
 });

@@ -565,7 +565,7 @@ export function SettingsView({
     try {
       const result = await window.worldpass.config.pickFile({
         title: 'Select .worldpass Invite File',
-        filters: [{ name: 'WorldPass Invite', extensions: ['worldpass', 'txt'] }],
+        filters: [{ name: 'WorldPass Invite', extensions: ['worldpass'] }],
       });
       if (!result.ok) {
         setImportFeedback({ kind: 'error', message: result.error.message });
@@ -893,6 +893,7 @@ export function SettingsView({
         return;
       }
       onConfigUpdated(result.data.config);
+      onSecretsUpdated?.(result.data.world.worldId);
       setImportInviteValue('');
       setImportPassphrase('');
       setImportServerDir('');

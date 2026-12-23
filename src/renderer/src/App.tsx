@@ -99,6 +99,10 @@ export function App(): ReactElement {
 
   const worlds: readonly LocalWorldEntry[] = config?.worlds ?? EMPTY_WORLDS;
   const activeWorldId = config !== null ? config.activeWorldId : snapshot.worldId;
+  const activeWorldIdRef = useRef<string | null>(activeWorldId);
+  useEffect(() => {
+    activeWorldIdRef.current = activeWorldId;
+  }, [activeWorldId]);
   const activeWorld = useMemo<LocalWorldEntry | null>(() => {
     if (activeWorldId === null) {
       return null;
@@ -134,7 +138,11 @@ export function App(): ReactElement {
   }, [snapshot.state, activeWorldId]);
 
   useEffect(() => {
-    if (snapshot.state !== 'idle' || !hasRemoteLock || activeWorldId === null) {
+    if (
+      (snapshot.state !== 'idle' && snapshot.state !== 'error') ||
+      !hasRemoteLock ||
+      activeWorldId === null
+    ) {
       return;
     }
     const intervalId = window.setInterval(() => {
@@ -173,6 +181,7 @@ export function App(): ReactElement {
           ? (nextConfig.worlds.find((world) => world.worldId === nextConfig.activeWorldId) ?? null)
           : null;
 
+      activeWorldIdRef.current = nextConfig.activeWorldId;
       setConfig(nextConfig);
 
       if (
@@ -189,15 +198,12 @@ export function App(): ReactElement {
     [config, setConfig],
   );
 
-  const handleSecretsUpdated = useCallback(
-    (worldId: string) => {
-      if (worldId !== activeWorldId) {
-        return;
-      }
-      void window.worldpass.host.refreshStatus({ worldId }).catch(() => undefined);
-    },
-    [activeWorldId],
-  );
+  const handleSecretsUpdated = useCallback((worldId: string) => {
+    if (worldId !== activeWorldIdRef.current) {
+      return;
+    }
+    void window.worldpass.host.refreshStatus({ worldId }).catch(() => undefined);
+  }, []);
 
   const handleSelectWorld = useCallback(
     async (worldId: string) => {

@@ -56,6 +56,15 @@ function showStopUploadErrorDialog(error: unknown): void {
 }
 
 function showOrFocusMainWindow(): void {
+  if (
+    !app.isReady() ||
+    hostController === null ||
+    isQuitting ||
+    shutdownInFlight ||
+    shutdownCompleted
+  ) {
+    return;
+  }
   if (mainWindow === null || mainWindow.isDestroyed()) {
     mainWindow = createMainWindow();
     return;

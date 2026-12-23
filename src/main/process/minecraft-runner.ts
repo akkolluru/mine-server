@@ -356,11 +356,44 @@ export async function checkEula(serverDir: string): Promise<EulaStatus> {
   return { accepted, exists: true };
 }
 
+export interface AcceptEulaOptions {
+  readonly renameFn?: (oldPath: string, newPath: string) => Promise<void>;
+}
+
+const RETRYABLE_RENAME_ERROR_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const RENAME_RETRY_BACKOFF_MS = [20, 40, 80] as const;
+
+async function renameWithRetry(
+  oldPath: string,
+  newPath: string,
+  renameFn: (oldPath: string, newPath: string) => Promise<void> = rename,
+): Promise<void> {
+  const maxAttempts = RENAME_RETRY_BACKOFF_MS.length + 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      await renameFn(oldPath, newPath);
+      return;
+    } catch (error) {
+      const retryable =
+        isNodeError(error) &&
+        error.code !== undefined &&
+        RETRYABLE_RENAME_ERROR_CODES.has(error.code);
+      const backoffMs = RENAME_RETRY_BACKOFF_MS[attempt];
+      if (!retryable || backoffMs === undefined) {
+        throw error;
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, backoffMs);
+      });
+    }
+  }
+}
+
 /**
  * Explicitly writes or updates `<serverDir>/eula.txt` with `eula=true`.
  * Must only be invoked after explicit user confirmation.
  */
-export async function acceptEula(serverDir: string): Promise<void> {
+export async function acceptEula(serverDir: string, options?: AcceptEulaOptions): Promise<void> {
   const trimmedDir = serverDir.trim();
   if (trimmedDir.length === 0) {
     throw new ValidationError('serverDir must not be empty.');
@@ -415,7 +448,7 @@ export async function acceptEula(serverDir: string): Promise<void> {
   const tmpPath = path.join(trimmedDir, `eula.txt.tmp-${randomUUID()}`);
   try {
     await writeFile(tmpPath, nextContent, { encoding: 'utf8', flag: 'wx' });
-    await rename(tmpPath, eulaPath);
+    await renameWithRetry(tmpPath, eulaPath, options?.renameFn ?? rename);
   } catch (error) {
     await unlink(tmpPath).catch(() => undefined);
     throw error;

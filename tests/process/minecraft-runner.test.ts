@@ -1,5 +1,14 @@
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -853,6 +862,53 @@ describe('MinecraftRunner', () => {
       expect(await checkEula(serverDir)).toEqual({ accepted: true, exists: true });
       const entries = await readdir(serverDir);
       expect(entries.filter((name) => name.startsWith('eula.txt.tmp-'))).toEqual([]);
+    });
+
+    it('retries transient Windows rename() errors (EPERM, EACCES, EBUSY) in acceptEula() and cleans up on failure', async () => {
+      const eulaPath = path.join(serverDir, 'eula.txt');
+      await writeFile(eulaPath, 'eula=false\n', 'utf8');
+
+      // 1. Fails 3 times with EPERM, EACCES, EBUSY, then succeeds on 4th attempt
+      const transientCodes = ['EPERM', 'EACCES', 'EBUSY'] as const;
+      let attempts = 0;
+      await acceptEula(serverDir, {
+        renameFn: async (oldPath, newPath) => {
+          const code = transientCodes[attempts];
+          attempts += 1;
+          if (code !== undefined) {
+            throw Object.assign(new Error(`transient ${code}`), { code });
+          }
+          await rename(oldPath, newPath);
+        },
+      });
+      expect(attempts).toBe(4);
+      expect(await checkEula(serverDir)).toEqual({ accepted: true, exists: true });
+
+      // 2. Exhausting retries throws the error and removes the temporary file
+      let exhaustedAttempts = 0;
+      await expect(
+        acceptEula(serverDir, {
+          renameFn: async () => {
+            exhaustedAttempts += 1;
+            throw Object.assign(new Error('persistent EBUSY'), { code: 'EBUSY' });
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'EBUSY' });
+      expect(exhaustedAttempts).toBe(4);
+      const entriesAfterFail = await readdir(serverDir);
+      expect(entriesAfterFail.filter((name) => name.startsWith('eula.txt.tmp-'))).toEqual([]);
+
+      // 3. Non-retryable error (e.g. ENOSPC) fails immediately on 1st attempt
+      let nonRetryableAttempts = 0;
+      await expect(
+        acceptEula(serverDir, {
+          renameFn: async () => {
+            nonRetryableAttempts += 1;
+            throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'ENOSPC' });
+      expect(nonRetryableAttempts).toBe(1);
     });
   });
 });

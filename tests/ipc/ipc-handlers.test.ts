@@ -1248,4 +1248,189 @@ describe('registerIpcHandlers', () => {
 
     reg.dispose();
   });
+
+  it('prevents silent cloud clobbering by stripping/clearing sync state on new worlds or serverDir/r2 changes and clearing controller state', async () => {
+    const dir = await makeTempDir();
+    const serverDirA = path.join(dir, 'server-a');
+    const serverDirA2 = path.join(dir, 'server-a-2');
+    const serverDirNew = path.join(dir, 'server-new');
+    await mkdir(serverDirA, { recursive: true });
+    await mkdir(serverDirA2, { recursive: true });
+    await mkdir(serverDirNew, { recursive: true });
+
+    const configStore = new ConfigStore(dir);
+    const secretStore = new SecretStore(dir, createFakeSafeStorage(true));
+    const initialConfig: LocalConfig = {
+      schemaVersion: SCHEMA_VERSION,
+      clientId: 'client-sync-safety',
+      displayName: 'Alice',
+      activeWorldId: 'world-a',
+      worlds: [
+        {
+          worldId: 'world-a',
+          displayName: 'World A',
+          serverDir: serverDirA,
+          r2: { accountId: 'acc-1', bucket: 'bucket-a' },
+          lastSyncedSnapshotId: 'snap-10',
+          lastSyncedEpoch: 10,
+        },
+      ],
+    };
+    await configStore.save(initialConfig);
+    await secretStore.setWorldSecrets('world-a', {
+      accessKeyId: 'ak-a',
+      secretAccessKey: 'sk-a',
+    });
+
+    const ipcMain = new FakeIpcMain();
+    const mock = createMockHostController('idle');
+    const reg = registerIpcHandlers({
+      ipcMain,
+      dialog: { showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })) },
+      hostController: mock.controller,
+      configStore,
+      secretStore,
+      getMainWindow: () => null,
+    });
+
+    // 1. config:save strips forged lastSyncedSnapshotId/lastSyncedEpoch on newly added worlds,
+    //    while preserving sync state on unchanged existing worlds.
+    const addNewRes = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configSave, {
+      ...initialConfig,
+      worlds: [
+        initialConfig.worlds[0]!,
+        {
+          worldId: 'world-forged',
+          displayName: 'Forged World',
+          serverDir: serverDirNew,
+          r2: { accountId: 'acc-2', bucket: 'bucket-new' },
+          lastSyncedSnapshotId: 'snap-forged',
+          lastSyncedEpoch: 99,
+        },
+      ],
+    });
+    expect(addNewRes.ok).toBe(true);
+    if (addNewRes.ok) {
+      const savedA = addNewRes.data.worlds.find((w) => w.worldId === 'world-a');
+      const savedForged = addNewRes.data.worlds.find((w) => w.worldId === 'world-forged');
+      expect(savedA?.lastSyncedSnapshotId).toBe('snap-10');
+      expect(savedA?.lastSyncedEpoch).toBe(10);
+      expect(savedForged?.lastSyncedSnapshotId).toBeUndefined();
+      expect(savedForged?.lastSyncedEpoch).toBeUndefined();
+    }
+
+    // 2. config:save changing serverDir clears sync state and clears HostController world-scoped state.
+    vi.mocked(mock.controller.clearWorldScopedState!).mockClear();
+    const serverDirChangeRes = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configSave, {
+      ...initialConfig,
+      worlds: [
+        {
+          ...initialConfig.worlds[0]!,
+          serverDir: serverDirA2,
+        },
+      ],
+    });
+    expect(serverDirChangeRes.ok).toBe(true);
+    if (serverDirChangeRes.ok) {
+      expect(serverDirChangeRes.data.worlds[0]?.lastSyncedSnapshotId).toBeUndefined();
+      expect(serverDirChangeRes.data.worlds[0]?.lastSyncedEpoch).toBeUndefined();
+    }
+    expect(mock.controller.clearWorldScopedState).toHaveBeenCalledWith('world-a');
+
+    // 3. Re-seed sync state, then verify config:save changing r2 clears sync state.
+    await configStore.updateWorldSyncState('world-a', 'snap-11', 11);
+    const currentAfterSeed = await configStore.load();
+    vi.mocked(mock.controller.clearWorldScopedState!).mockClear();
+    const r2ChangeRes = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configSave, {
+      ...currentAfterSeed,
+      worlds: [
+        {
+          ...currentAfterSeed.worlds[0]!,
+          r2: { accountId: 'acc-1', bucket: 'bucket-a-v2' },
+        },
+      ],
+    });
+    expect(r2ChangeRes.ok).toBe(true);
+    if (r2ChangeRes.ok) {
+      expect(r2ChangeRes.data.worlds[0]?.lastSyncedSnapshotId).toBeUndefined();
+      expect(r2ChangeRes.data.worlds[0]?.lastSyncedEpoch).toBeUndefined();
+    }
+    expect(mock.controller.clearWorldScopedState).toHaveBeenCalledWith('world-a');
+
+    // 4. worlds:importInvite overwriting active world with different serverDir/r2 clears sync state
+    //    AND clears HostController world-scoped state even when selectAfterImport === false.
+    await configStore.updateWorldSyncState('world-a', 'snap-12', 12);
+    const invitePayload: InvitePayload = {
+      schemaVersion: SCHEMA_VERSION,
+      worldId: 'world-a',
+      worldDisplayName: 'World A Updated',
+      r2: {
+        accountId: 'acc-1',
+        bucket: 'bucket-a-v3',
+        accessKeyId: 'ak-a-new',
+        secretAccessKey: 'sk-a-new',
+      },
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+    const inviteCode = await encodeInviteCode(invitePayload, 'passphrase-123');
+    vi.mocked(mock.controller.clearWorldScopedState!).mockClear();
+    const reimportRes = await ipcMain.invoke<{
+      world: LocalConfig['worlds'][number];
+      config: LocalConfig;
+    }>(IPC_CHANNELS.worldsImportInvite, {
+      invite: inviteCode,
+      passphrase: 'passphrase-123',
+      serverDir: serverDirA,
+      selectAfterImport: false,
+    });
+    expect(reimportRes.ok).toBe(true);
+    if (reimportRes.ok) {
+      expect(reimportRes.data.world.lastSyncedSnapshotId).toBeUndefined();
+      expect(reimportRes.data.world.lastSyncedEpoch).toBeUndefined();
+    }
+    expect(mock.controller.clearWorldScopedState).toHaveBeenCalledWith('world-a');
+
+    reg.dispose();
+  });
+
+  it('uses loadOrRecover consistently in snapshots:list, worlds:setSecrets, and worlds:exportInvite', async () => {
+    const dir = await makeTempDir();
+    const configStore = new ConfigStore(dir);
+    const secretStore = new SecretStore(dir, createFakeSafeStorage(true));
+    const loadOrRecoverSpy = vi.spyOn(configStore, 'loadOrRecover');
+
+    // Write corrupt config.json to prove recovery quarantine works from any handler.
+    await writeFile(path.join(dir, 'config.json'), '{not-valid-json', 'utf8');
+
+    const ipcMain = new FakeIpcMain();
+    const mock = createMockHostController('idle');
+    const reg = registerIpcHandlers({
+      ipcMain,
+      dialog: { showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })) },
+      hostController: mock.controller,
+      configStore,
+      secretStore,
+      getMainWindow: () => null,
+    });
+
+    const listRes = await ipcMain.invoke(IPC_CHANNELS.snapshotsList, {});
+    expect(listRes.ok).toBe(false);
+    expect(loadOrRecoverSpy).toHaveBeenCalledTimes(1);
+
+    const setSecretsRes = await ipcMain.invoke(IPC_CHANNELS.worldsSetSecrets, {
+      worldId: 'nonexistent-world',
+      accessKeyId: 'ak-1',
+      secretAccessKey: 'sk-1',
+    });
+    expect(setSecretsRes.ok).toBe(false);
+    expect(loadOrRecoverSpy).toHaveBeenCalledTimes(2);
+
+    const exportRes = await ipcMain.invoke(IPC_CHANNELS.worldsExportInvite, {
+      passphrase: 'strong-passphrase-123',
+    });
+    expect(exportRes.ok).toBe(false);
+    expect(loadOrRecoverSpy).toHaveBeenCalledTimes(3);
+
+    reg.dispose();
+  });
 });

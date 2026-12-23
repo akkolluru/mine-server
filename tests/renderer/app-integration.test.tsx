@@ -817,6 +817,139 @@ describe('App integration', () => {
       expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledWith({ worldId: 'survival-smp' });
     });
   });
+
+  it('polls host.refreshStatus every 30s when snapshot.state is error with a remote lock', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = createMockWorldPass({
+        initialSnapshot: {
+          ...EMPTY_HOST_SNAPSHOT,
+          state: 'error',
+          worldId: 'survival-smp',
+          lock: {
+            ownerId: 'client-friend',
+            ownerName: 'Rohan',
+            epoch: 6,
+            leaseExpiresAt: '2026-12-23T10:02:00Z',
+            state: 'hosting',
+            serverDateIso: '2026-12-23T10:00:00Z',
+          },
+          lastError: { code: 'STORAGE_ERROR', message: 'Transient error' },
+        },
+      });
+
+      const { unmount } = render(<App />);
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledWith({ worldId: 'survival-smp' });
+      handle.mocks.hostRefreshStatus.mockClear();
+
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledTimes(1);
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledWith({ worldId: 'survival-smp' });
+
+      act(() => {
+        handle.emitStateChange({
+          ...EMPTY_HOST_SNAPSHOT,
+          state: 'error',
+          worldId: 'survival-smp',
+          lock: null,
+        });
+      });
+
+      handle.mocks.hostRefreshStatus.mockClear();
+      await act(async () => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(handle.mocks.hostRefreshStatus).not.toHaveBeenCalled();
+
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('triggers host.refreshStatus after worlds.setSecrets succeeds when adding the first world with R2 credentials', async () => {
+    const emptyConfig = {
+      ...DEFAULT_TEST_CONFIG,
+      activeWorldId: null,
+      worlds: [],
+    };
+    const handle = createMockWorldPass({
+      initialConfig: emptyConfig,
+      initialSnapshot: { ...EMPTY_HOST_SNAPSHOT, state: 'idle', worldId: null },
+    });
+    handle.mocks.configSaveConfig.mockImplementationOnce(async (cfg) => ({
+      ok: true,
+      data: cfg,
+    }));
+
+    let resolveSecrets: ((value: { ok: true; data: null }) => void) | null = null;
+    handle.mocks.worldsSetSecrets.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSecrets = resolve;
+        }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByRole('heading', { level: 1, name: 'No World Selected' });
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+
+    fireEvent.change(screen.getByLabelText('World ID (slug)'), {
+      target: { value: 'first-world' },
+    });
+    fireEvent.change(screen.getByLabelText('Server Directory'), {
+      target: { value: '/mc/first-world' },
+    });
+    fireEvent.change(screen.getByLabelText('R2 Account ID (optional)'), {
+      target: { value: 'acc-first' },
+    });
+    fireEvent.change(screen.getByLabelText('R2 Bucket (optional)'), {
+      target: { value: 'bucket-first' },
+    });
+    fireEvent.change(screen.getByLabelText('R2 Access Key ID (optional)'), {
+      target: { value: 'first-key-id' },
+    });
+    fireEvent.change(screen.getByLabelText('R2 Secret Access Key (optional)'), {
+      target: { value: 'first-secret-key' },
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Add World' }));
+
+    await waitFor(() => {
+      expect(handle.mocks.worldsSetSecrets).toHaveBeenCalledWith({
+        worldId: 'first-world',
+        accessKeyId: 'first-key-id',
+        secretAccessKey: 'first-secret-key',
+      });
+    });
+
+    // Wait for the initial activeWorldId effect refresh (before secrets are saved) to settle, then clear
+    await waitFor(() => {
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledWith({ worldId: 'first-world' });
+    });
+    handle.mocks.hostRefreshStatus.mockClear();
+
+    // Now complete worlds.setSecrets and verify handleSecretsUpdated triggers refreshStatus
+    expect(resolveSecrets).not.toBeNull();
+    act(() => {
+      resolveSecrets?.({ ok: true, data: null });
+    });
+
+    await waitFor(() => {
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledTimes(1);
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledWith({ worldId: 'first-world' });
+    });
+  });
 });
 
 afterEach(() => {

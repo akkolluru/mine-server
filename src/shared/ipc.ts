@@ -24,44 +24,7 @@ import {
 // Channel Map
 // ---------------------------------------------------------------------------
 
-export const IPC_CHANNELS = {
-  // State queries & push events
-  stateGet: 'state:get',
-  stateChanged: 'state:changed',
-  stateLog: 'state:log',
-  stateWarning: 'state:warning',
-
-  // Host lifecycle commands
-  hostStart: 'host:start',
-  hostStop: 'host:stop',
-  hostRetryUpload: 'host:retryUpload',
-  hostResolveConflict: 'host:resolveConflict',
-  hostForceTakeover: 'host:forceTakeover',
-  hostSendCommand: 'host:sendCommand',
-  hostForceKill: 'host:forceKill',
-  hostAcceptEula: 'host:acceptEula',
-  hostReset: 'host:reset',
-  hostCancelConflict: 'host:cancelConflict',
-  hostRefreshStatus: 'host:refreshStatus',
-
-  // Snapshots
-  snapshotsList: 'snapshots:list',
-  snapshotsSetPinned: 'snapshots:setPinned',
-  snapshotsRestore: 'snapshots:restore',
-  snapshotsUpdateNote: 'snapshots:updateNote',
-
-  // Worlds, config & native dialogs
-  configGet: 'config:get',
-  configSave: 'config:save',
-  worldsSelect: 'worlds:select',
-  worldsSetSecrets: 'worlds:setSecrets',
-  worldsImportInvite: 'worlds:importInvite',
-  worldsExportInvite: 'worlds:exportInvite',
-  dialogPickDirectory: 'dialog:pickDirectory',
-  dialogPickFile: 'dialog:pickFile',
-} as const;
-
-export type IpcChannelName = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];
+export { IPC_CHANNELS, type IpcChannelName } from './channels';
 
 // ---------------------------------------------------------------------------
 // Result & Error Shapes
