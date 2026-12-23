@@ -6,7 +6,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { MAX_UNPINNED_SNAPSHOTS, SCHEMA_VERSION } from '../../shared/constants';
-import { isWorldPassError, WorldPassError } from '../../shared/errors';
+import { isWorldPassError, ValidationError, WorldPassError } from '../../shared/errors';
 import {
   assertValidSnapshotId,
   assertValidWorldId,
@@ -170,11 +170,13 @@ async function commitManifestWithEntry(
     const loaded = await readManifest(adapter, worldId);
     const entry = entryFactory(loaded.serverDate);
     const existingSnapshots = loaded.manifest?.snapshots ?? [];
-    const filtered = existingSnapshots.filter((item) => item.snapshotId !== entry.snapshotId);
+    if (existingSnapshots.some((item) => item.snapshotId === entry.snapshotId)) {
+      throw new ValidationError(`Snapshot "${entry.snapshotId}" already exists in manifest`);
+    }
     const nextManifest = SnapshotManifestSchema.parse({
       schemaVersion: SCHEMA_VERSION,
       worldId,
-      snapshots: [...filtered, entry],
+      snapshots: [...existingSnapshots, entry],
       updatedAt: loaded.serverDate.toISOString(),
     });
 
@@ -254,59 +256,103 @@ async function commitMetadata(
 async function pruneOldUnpinnedSnapshots(
   adapter: StorageAdapter,
   worldId: string,
+  newlyUploadedSnapshotId: string,
   committedManifest: SnapshotManifest,
-  committedManifestEtag: string,
+  lockGuard: SnapshotLockGuard,
   maxUnpinnedSnapshots: number,
+  maxCasRetries: number,
 ): Promise<{ manifest: SnapshotManifest; prunedSnapshotIds: string[]; warnings: string[] }> {
-  const unpinned = committedManifest.snapshots
-    .filter((entry) => !entry.pinned)
-    .sort(compareEntriesOldestFirst);
-
-  const excessCount = unpinned.length - maxUnpinnedSnapshots;
-  if (excessCount <= 0) {
-    return { manifest: committedManifest, prunedSnapshotIds: [], warnings: [] };
-  }
-
-  const candidates = unpinned.slice(0, excessCount);
-  const prunedSnapshotIds: string[] = [];
+  const manifestKey = getSnapshotManifestKey(worldId);
   const warnings: string[] = [];
 
-  for (const candidate of candidates) {
-    const archiveKey = getSnapshotArchiveKey(worldId, candidate.snapshotId);
+  let updatedManifest: SnapshotManifest | null = null;
+  let prunedSnapshotIds: string[] = [];
+
+  for (let attempt = 0; attempt <= maxCasRetries; attempt += 1) {
     try {
-      await adapter.deleteObject(archiveKey);
-      prunedSnapshotIds.push(candidate.snapshotId);
+      await lockGuard.assertHeld();
     } catch (error) {
       warnings.push(
-        `Failed to delete pruned snapshot "${candidate.snapshotId}": ${formatErrorMessage(error)}`,
+        `Skipped snapshot pruning because lock is no longer held: ${formatErrorMessage(error)}`,
+      );
+      return { manifest: committedManifest, prunedSnapshotIds: [], warnings };
+    }
+
+    let loaded: LoadedManifest;
+    try {
+      loaded = await readManifest(adapter, worldId);
+    } catch (error) {
+      warnings.push(`Failed to read manifest during pruning: ${formatErrorMessage(error)}`);
+      return { manifest: committedManifest, prunedSnapshotIds: [], warnings };
+    }
+
+    if (loaded.manifest === null || loaded.etag === null) {
+      warnings.push(`Skipped snapshot pruning: manifest not found for world "${worldId}"`);
+      return { manifest: committedManifest, prunedSnapshotIds: [], warnings };
+    }
+
+    const unpinned = loaded.manifest.snapshots.filter((entry) => !entry.pinned);
+    const excessCount = unpinned.length - maxUnpinnedSnapshots;
+    if (excessCount <= 0) {
+      return { manifest: loaded.manifest, prunedSnapshotIds: [], warnings };
+    }
+
+    const candidates = unpinned
+      .filter((entry) => entry.snapshotId !== newlyUploadedSnapshotId)
+      .sort(compareEntriesOldestFirst)
+      .slice(0, excessCount);
+
+    if (candidates.length === 0) {
+      return { manifest: loaded.manifest, prunedSnapshotIds: [], warnings };
+    }
+
+    const candidateIds = new Set(candidates.map((entry) => entry.snapshotId));
+    const nextManifest = SnapshotManifestSchema.parse({
+      schemaVersion: SCHEMA_VERSION,
+      worldId,
+      snapshots: loaded.manifest.snapshots.filter((entry) => !candidateIds.has(entry.snapshotId)),
+      updatedAt: loaded.serverDate.toISOString(),
+    });
+
+    try {
+      await adapter.putObject(manifestKey, encodeJson(nextManifest), {
+        contentType: 'application/json',
+        ifMatch: loaded.etag,
+      });
+      updatedManifest = nextManifest;
+      prunedSnapshotIds = candidates.map((entry) => entry.snapshotId);
+      break;
+    } catch (error) {
+      if (
+        isWorldPassError(error) &&
+        error.code === 'STORAGE_PRECONDITION_FAILED' &&
+        attempt < maxCasRetries
+      ) {
+        continue;
+      }
+      warnings.push(
+        `Failed to commit pruned manifest; skipped deleting ${candidates.length} archive(s): ${formatErrorMessage(error)}`,
+      );
+      return { manifest: committedManifest, prunedSnapshotIds: [], warnings };
+    }
+  }
+
+  if (updatedManifest === null || prunedSnapshotIds.length === 0) {
+    return { manifest: committedManifest, prunedSnapshotIds: [], warnings };
+  }
+
+  for (const snapshotId of prunedSnapshotIds) {
+    const archiveKey = getSnapshotArchiveKey(worldId, snapshotId);
+    try {
+      await adapter.deleteObject(archiveKey);
+    } catch (error) {
+      warnings.push(
+        `Failed to delete pruned snapshot "${snapshotId}": ${formatErrorMessage(error)}`,
       );
     }
   }
 
-  if (prunedSnapshotIds.length === 0) {
-    return { manifest: committedManifest, prunedSnapshotIds, warnings };
-  }
-
-  const prunedSet = new Set(prunedSnapshotIds);
-  try {
-    const serverDate = await adapter.getServerTime();
-    const updatedManifest = SnapshotManifestSchema.parse({
-      schemaVersion: SCHEMA_VERSION,
-      worldId,
-      snapshots: committedManifest.snapshots.filter((entry) => !prunedSet.has(entry.snapshotId)),
-      updatedAt: serverDate.toISOString(),
-    });
-    await adapter.putObject(getSnapshotManifestKey(worldId), encodeJson(updatedManifest), {
-      contentType: 'application/json',
-      ifMatch: committedManifestEtag,
-    });
-    return { manifest: updatedManifest, prunedSnapshotIds, warnings };
-  } catch (error) {
-    warnings.push(
-      `Deleted ${prunedSnapshotIds.length} pruned snapshot(s) but failed to update manifest: ${formatErrorMessage(error)}`,
-    );
-    return { manifest: committedManifest, prunedSnapshotIds, warnings };
-  }
+  return { manifest: updatedManifest, prunedSnapshotIds, warnings };
 }
 
 export async function uploadSnapshot(params: UploadSnapshotParams): Promise<UploadSnapshotResult> {
@@ -330,6 +376,10 @@ export async function uploadSnapshot(params: UploadSnapshotParams): Promise<Uplo
     const archiveBytes = await readFile(tempArchivePath);
 
     await params.lockGuard.assertHeld();
+    const existingManifest = await readManifest(params.adapter, worldId);
+    if (existingManifest.manifest?.snapshots.some((item) => item.snapshotId === snapshotId)) {
+      throw new ValidationError(`Snapshot "${snapshotId}" already exists in manifest`);
+    }
     await params.adapter.putObject(getSnapshotArchiveKey(worldId, snapshotId), archiveBytes, {
       contentType: 'application/gzip',
     });
@@ -367,9 +417,11 @@ export async function uploadSnapshot(params: UploadSnapshotParams): Promise<Uplo
     const pruneResult = await pruneOldUnpinnedSnapshots(
       params.adapter,
       worldId,
+      snapshotId,
       manifestCommit.manifest,
-      manifestCommit.etag,
+      params.lockGuard,
       maxUnpinnedSnapshots,
+      maxCasRetries,
     );
 
     return {
