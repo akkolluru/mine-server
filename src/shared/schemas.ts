@@ -193,10 +193,22 @@ export const InviteEnvelopeSchema = z.object({
 // 4.7 Local Config
 // ---------------------------------------------------------------------------
 
+export const LocalWorldR2MetaSchema = z.object({
+  accountId: z.string().min(1),
+  bucket: z.string().min(1),
+});
+
 export const LocalWorldEntrySchema = z.object({
   worldId: WorldIdSchema,
+  displayName: z.string().min(1).optional(),
   serverDir: z.string().min(1),
   javaPath: z.string().min(1).optional(),
+  playitPath: z.string().min(1).optional(),
+  heapMinMb: z.number().int().min(128).optional(),
+  heapMaxMb: z.number().int().min(256).optional(),
+  r2: LocalWorldR2MetaSchema.optional(),
+  lastSyncedSnapshotId: SnapshotIdSchema.nullable().optional(),
+  lastSyncedEpoch: z.number().int().min(0).optional(),
 });
 
 export const LocalConfigSchema = z.object({
@@ -233,5 +245,6 @@ export type InvitePayload = z.infer<typeof InvitePayloadSchema>;
 export type InviteKdf = z.infer<typeof InviteKdfSchema>;
 export type InviteEnvelope = z.infer<typeof InviteEnvelopeSchema>;
 
+export type LocalWorldR2Meta = z.infer<typeof LocalWorldR2MetaSchema>;
 export type LocalWorldEntry = z.infer<typeof LocalWorldEntrySchema>;
 export type LocalConfig = z.infer<typeof LocalConfigSchema>;
