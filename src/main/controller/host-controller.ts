@@ -316,6 +316,7 @@ export class HostController {
 
   private session: ActiveSession | null = null;
   private pendingUploadOptions: StopAndUploadOptions | undefined = undefined;
+  private stopInFlight = false;
 
   constructor(options: HostControllerOptions) {
     this.configStore = options.configStore;
@@ -468,10 +469,12 @@ export class HostController {
         fetchRemoteMetadata(adapter, world.worldId),
         fetchRemoteManifest(adapter, world.worldId),
       ]);
+      this.assertNotFenced();
       this.latestMetadata = metadata;
 
       if (metadata !== null && metadata.driftFingerprint !== null) {
         const localDrift = await computeDriftFingerprint(world.serverDir);
+        this.assertNotFenced();
         const comparison = compareDrift(localDrift, metadata.driftFingerprint);
         this.drift = comparison;
         if (!comparison.matches) {
@@ -493,6 +496,7 @@ export class HostController {
         localSnapshotId !== metadata.latestSnapshotId
       ) {
         const localPaths = await collectSnapshotPaths(world.serverDir);
+        this.assertNotFenced();
         const hasLocalWorldData = localSnapshotId !== null || localPaths.entries.length > 0;
 
         if (hasLocalWorldData) {
@@ -507,6 +511,7 @@ export class HostController {
             cloudUpdatedAt: metadata.updatedAt,
             cloudCreatedBy: cloudEntry?.createdBy ?? 'unknown',
           };
+          this.assertNotFenced();
           this.setState('conflict');
           return;
         }
@@ -544,6 +549,7 @@ export class HostController {
       if (resolution === 'use_cloud') {
         await this.downloadCloudSnapshot(adapter, world, cloudSnapshotId);
       }
+      this.assertNotFenced();
       this.conflict = null;
       await this.launchProcesses();
     } catch (error) {
@@ -553,61 +559,68 @@ export class HostController {
   }
 
   async stopAndUpload(options?: StopAndUploadOptions): Promise<UploadSnapshotResult> {
-    if (this.state !== 'hosting' && this.state !== 'stopping') {
+    if (this.stopInFlight || (this.state !== 'hosting' && this.state !== 'stopping')) {
       throw new WorldPassError(
         'INVALID_STATE_TRANSITION',
-        `Cannot stop and upload from state "${this.state}".`,
+        this.stopInFlight
+          ? 'A stop-and-upload operation is already in progress.'
+          : `Cannot stop and upload from state "${this.state}".`,
       );
     }
 
-    this.pendingUploadOptions = options;
-    this.lastError = null;
-    this.setState('stopping');
-
+    this.stopInFlight = true;
     try {
-      await this.runner.stop();
-    } catch (error) {
-      if (isWorldPassError(error) && error.code === 'STOP_TIMEOUT') {
-        this.stopTimedOut = true;
-        this.emitWarning({
-          code: 'STOP_TIMEOUT',
-          message: error.message,
-        });
-        this.emitState();
+      this.pendingUploadOptions = options;
+      this.lastError = null;
+      this.setState('stopping');
+
+      try {
+        await this.runner.stop();
+      } catch (error) {
+        if (isWorldPassError(error) && error.code === 'STOP_TIMEOUT') {
+          this.stopTimedOut = true;
+          this.emitWarning({
+            code: 'STOP_TIMEOUT',
+            message: error.message,
+          });
+          this.emitState();
+        }
+        throw error;
       }
-      throw error;
-    }
 
-    this.stopTimedOut = false;
-    this.serverReady = false;
-    this.emitState();
+      this.stopTimedOut = false;
+      this.serverReady = false;
+      this.emitState();
 
-    await this.playit.stop();
+      await this.playit.stop();
 
-    if (this.isFenced()) {
-      throw new WorldPassError(
-        'LOCK_LOST',
-        'Cannot upload snapshot because the world lock was lost (fenced).',
-      );
-    }
-
-    const session = this.session;
-    if (session === null) {
-      throw new WorldPassError('LOCK_LOST', 'No active lock session available for upload.');
-    }
-
-    const currentLease = session.lockManager.getActiveLease() ?? session.lease;
-    try {
-      session.lease = await session.lockManager.setState(currentLease, 'uploading');
-    } catch (error) {
-      if (isWorldPassError(error) && error.code === 'LOCK_LOST') {
-        this.handleLockLost(error, currentLease);
+      if (this.isFenced()) {
+        throw new WorldPassError(
+          'LOCK_LOST',
+          'Cannot upload snapshot because the world lock was lost (fenced).',
+        );
       }
-      throw error;
-    }
 
-    this.setState('uploading');
-    return await this.performUpload(options);
+      const session = this.session;
+      if (session === null) {
+        throw new WorldPassError('LOCK_LOST', 'No active lock session available for upload.');
+      }
+
+      const currentLease = session.lockManager.getActiveLease() ?? session.lease;
+      try {
+        session.lease = await session.lockManager.setState(currentLease, 'uploading');
+      } catch (error) {
+        if (isWorldPassError(error) && error.code === 'LOCK_LOST') {
+          this.handleLockLost(error, currentLease);
+        }
+        throw error;
+      }
+
+      this.setState('uploading');
+      return await this.performUpload(options);
+    } finally {
+      this.stopInFlight = false;
+    }
   }
 
   async retryUpload(options?: StopAndUploadOptions): Promise<UploadSnapshotResult> {
@@ -760,6 +773,8 @@ export class HostController {
         : {}),
     });
 
+    this.assertNotFenced();
+
     await this.runner.start({
       serverDir: session.world.serverDir,
       ...(session.world.javaPath !== undefined ? { javaPath: session.world.javaPath } : {}),
@@ -828,24 +843,41 @@ export class HostController {
     }
 
     this.latestMetadata = result.metadata;
-    await this.configStore.updateWorldSyncState(
-      session.world.worldId,
-      result.entry.snapshotId,
-      result.entry.epoch,
-    );
+    try {
+      await this.configStore.updateWorldSyncState(
+        session.world.worldId,
+        result.entry.snapshotId,
+        result.entry.epoch,
+      );
+    } catch (error) {
+      this.emitWarning({
+        code: 'SYNC_STATE_UPDATE_FAILED',
+        message: `Snapshot "${result.entry.snapshotId}" was uploaded, but failed to update local sync state: ${toErrorSummary(error).message}`,
+        details: toErrorSummary(error),
+      });
+    }
 
     const latestLease = session.lockManager.getActiveLease() ?? session.lease;
     session.lockManager.stopHeartbeat();
-    await session.lockManager.release(latestLease);
-    this.teardownSessionWithoutRelease();
-
-    this.pendingUploadOptions = undefined;
-    this.lastError = null;
-    this.conflict = null;
-    this.drift = null;
-    this.stopTimedOut = false;
-    this.serverReady = false;
-    this.setState('idle');
+    try {
+      await session.lockManager.release(latestLease);
+    } catch (error) {
+      this.emitWarning({
+        code: 'LOCK_RELEASE_FAILED',
+        message: `Snapshot "${result.entry.snapshotId}" was uploaded, but failed to release lock cleanly: ${toErrorSummary(error).message}`,
+        details: toErrorSummary(error),
+      });
+    } finally {
+      this.teardownSessionWithoutRelease();
+      this.fenced = false;
+      this.pendingUploadOptions = undefined;
+      this.lastError = null;
+      this.conflict = null;
+      this.drift = null;
+      this.stopTimedOut = false;
+      this.serverReady = false;
+      this.setState('idle');
+    }
 
     return result;
   }

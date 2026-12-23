@@ -85,6 +85,7 @@ class FakeMinecraftRunner implements MinecraftRunnerLike {
   stopCalls = 0;
   forceKillCalls = 0;
   failNextStopWithTimeout = false;
+  stopGate: Promise<void> | null = null;
 
   private readonly lineListeners = new Set<(event: MinecraftLogLine) => void>();
   private readonly readyListeners = new Set<() => void>();
@@ -146,6 +147,9 @@ class FakeMinecraftRunner implements MinecraftRunnerLike {
     this.stopCalls += 1;
     if (!this.running) {
       return;
+    }
+    if (this.stopGate !== null) {
+      await this.stopGate;
     }
     if (this.failNextStopWithTimeout) {
       this.failNextStopWithTimeout = false;
@@ -969,6 +973,149 @@ describe('HostController', () => {
     await expect(controller.startHosting()).rejects.toMatchObject({
       code: 'INVALID_STATE_TRANSITION',
     });
+
+    controller.dispose();
+  });
+
+  it('does not deadlock in uploading when lock release fails after uploadSnapshot succeeds', async () => {
+    const innerStorage = new InMemoryStorageAdapter({
+      now: () => new Date('2026-05-01T12:00:00.000Z'),
+    });
+    let failLockDelete = true;
+
+    const storageWithFailingDelete: StorageAdapter = {
+      getObject: (key, opts) => innerStorage.getObject(key, opts),
+      headObject: (key, opts) => innerStorage.headObject(key, opts),
+      putObject: (key, body, opts) => innerStorage.putObject(key, body, opts),
+      listObjects: (prefix, opts) => innerStorage.listObjects(prefix, opts),
+      getServerTime: (opts) => innerStorage.getServerTime(opts),
+      deleteObject: (key, opts) => {
+        if (failLockDelete && key.endsWith('/lock.json')) {
+          return Promise.reject(new WorldPassError('STORAGE_ERROR', 'Transient delete failure'));
+        }
+        return innerStorage.deleteObject(key, opts);
+      },
+    };
+
+    const { controller } = await setupHarness({ storage: storageWithFailingDelete });
+    const warnings: HostWarning[] = [];
+    controller.onWarning((w) => warnings.push(w));
+
+    await controller.startHosting();
+    expect(controller.getSnapshot().state).toBe('hosting');
+
+    const result = await controller.stopAndUpload({ note: 'Committed despite release error' });
+    expect(result.entry.snapshotId).toBe('snap-test-1');
+    expect(controller.getSnapshot().state).toBe('idle');
+    expect(controller.getSnapshot().lock).toBeNull();
+    expect(warnings.some((w) => w.code === 'LOCK_RELEASE_FAILED')).toBe(true);
+
+    // Controller can cleanly start a new session afterwards
+    failLockDelete = false;
+    await controller.startHosting({ force: true });
+    expect(controller.getSnapshot().state).toBe('hosting');
+    expect(controller.getSnapshot().lock?.epoch).toBe(2);
+
+    controller.dispose();
+  });
+
+  it('remains fenced and throws LOCK_LOST if heartbeat fences during metadata fetch before conflict', async () => {
+    const now = () => new Date('2026-05-01T12:00:00.000Z');
+    const innerStorage = new InMemoryStorageAdapter({ now });
+    const worldId = 'smp-world';
+
+    await seedCloudSnapshot({
+      storage: innerStorage,
+      worldId,
+      snapshotId: 'snap-cloud-race',
+      epoch: 1,
+      createdBy: 'Bob',
+      worldContent: 'cloud-race-world',
+    });
+
+    let fenceSignalResolve: (() => void) | null = null;
+    const fenceSignal = new Promise<void>((resolve) => {
+      fenceSignalResolve = resolve;
+    });
+    let triggeredSteal = false;
+
+    const racingStorage: StorageAdapter = {
+      headObject: (key, opts) => innerStorage.headObject(key, opts),
+      putObject: (key, body, opts) => innerStorage.putObject(key, body, opts),
+      deleteObject: (key, opts) => innerStorage.deleteObject(key, opts),
+      listObjects: (prefix, opts) => innerStorage.listObjects(prefix, opts),
+      getServerTime: (opts) => innerStorage.getServerTime(opts),
+      getObject: async (key, opts) => {
+        if (!triggeredSteal && key === getMetadataKey(worldId)) {
+          triggeredSteal = true;
+          // Another client steals the lock while metadata is being fetched
+          const bobLock = new LockManager({
+            storage: innerStorage,
+            worldId,
+            ownerId: 'client-bob',
+            ownerName: 'Bob',
+          });
+          await bobLock.acquire({ force: true });
+          // Wait until Alice's heartbeat detects LOCK_LOST and transitions to fenced
+          await fenceSignal;
+        }
+        return innerStorage.getObject(key, opts);
+      },
+    };
+
+    const { controller } = await setupHarness({
+      worldId,
+      storage: racingStorage,
+      now,
+      worldContent: 'local-world-present',
+      lastSyncedSnapshotId: 'snap-old',
+      lastSyncedEpoch: 1,
+      lockHeartbeatIntervalMs: 15,
+    });
+
+    controller.onStateChange((snap) => {
+      if (snap.state === 'fenced') {
+        fenceSignalResolve?.();
+      }
+    });
+
+    await expect(controller.startHosting()).rejects.toMatchObject({ code: 'LOCK_LOST' });
+    expect(controller.getSnapshot().state).toBe('fenced');
+    expect(controller.getSnapshot().conflict).toBeNull();
+
+    controller.dispose();
+  });
+
+  it('rejects concurrent re-entrant stopAndUpload() calls cleanly without duplicate uploads', async () => {
+    const { controller, runner, storage, worldId } = await setupHarness();
+
+    await controller.startHosting();
+    expect(controller.getSnapshot().state).toBe('hosting');
+
+    let releaseStop!: () => void;
+    runner.stopGate = new Promise<void>((resolve) => {
+      releaseStop = resolve;
+    });
+
+    const firstStop = controller.stopAndUpload({ note: 'First stop' });
+
+    // Second concurrent call must fail immediately with INVALID_STATE_TRANSITION
+    await expect(controller.stopAndUpload({ note: 'Duplicate stop' })).rejects.toMatchObject({
+      code: 'INVALID_STATE_TRANSITION',
+    });
+
+    releaseStop();
+    const result = await firstStop;
+
+    expect(result.entry.snapshotId).toBe('snap-test-1');
+    expect(runner.stopCalls).toBe(1);
+    expect(controller.getSnapshot().state).toBe('idle');
+
+    const manifestObj = await storage.getObject(getSnapshotManifestKey(worldId));
+    const manifest = SnapshotManifestSchema.parse(
+      JSON.parse(Buffer.from(manifestObj.body).toString('utf8')),
+    );
+    expect(manifest.snapshots).toHaveLength(1);
 
     controller.dispose();
   });
