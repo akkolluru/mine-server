@@ -1,0 +1,351 @@
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  ConfigStore,
+  createElectronSafeStorageAdapter,
+  EncryptedSecretsFileSchema,
+  SecretStore,
+  type SafeStorageAdapter,
+  type WorldSecrets,
+} from '../../src/main/config';
+import {
+  LocalConfigSchema,
+  SCHEMA_VERSION,
+  ValidationError,
+  WorldPassError,
+  type LocalConfig,
+  type LocalWorldEntry,
+} from '../../src/shared';
+
+function createMockSafeStorage(available = true): SafeStorageAdapter {
+  return {
+    isEncryptionAvailable: () => available,
+    encryptString: (plainText: string) => {
+      // Deterministic reversible transform simulating OS keyring encryption.
+      const bytes = Buffer.from(plainText, 'utf8');
+      return Buffer.from(bytes.map((b) => b ^ 0x5a));
+    },
+    decryptString: (encrypted: Buffer) => {
+      return Buffer.from(encrypted.map((b) => b ^ 0x5a)).toString('utf8');
+    },
+  };
+}
+
+describe('ConfigStore & SecretStore', () => {
+  const tempDirs: string[] = [];
+
+  async function createTempUserDataDir(): Promise<string> {
+    const dir = await mkdtemp(path.join(tmpdir(), 'worldpass-config-test-'));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(async () => {
+    await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  });
+
+  describe('ConfigStore', () => {
+    it('returns a valid default config when config.json does not exist', async () => {
+      const userDataDir = await createTempUserDataDir();
+      const store = new ConfigStore(userDataDir);
+
+      const config = await store.load();
+
+      expect(LocalConfigSchema.safeParse(config).success).toBe(true);
+      expect(config.schemaVersion).toBe(SCHEMA_VERSION);
+      expect(config.clientId).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      );
+      expect(config.displayName).toBe('Player');
+      expect(config.activeWorldId).toBeNull();
+      expect(config.worlds).toEqual([]);
+      expect(existsSync(store.configPath)).toBe(false);
+    });
+
+    it('saves atomically and loads back valid configuration', async () => {
+      const parentDir = await createTempUserDataDir();
+      const nestedUserDataDir = path.join(parentDir, 'nested', 'user-data');
+      const store = new ConfigStore(nestedUserDataDir);
+
+      const initial: LocalConfig = {
+        schemaVersion: SCHEMA_VERSION,
+        clientId: 'client-abc-123',
+        displayName: 'Alex',
+        activeWorldId: 'smp-2026',
+        worlds: [
+          {
+            worldId: 'smp-2026',
+            displayName: 'SMP 2026',
+            serverDir: '/srv/mc/smp-2026',
+            heapMinMb: 1024,
+            heapMaxMb: 4096,
+            r2: {
+              accountId: 'acc-1',
+              bucket: 'worldpass-worlds',
+            },
+          },
+        ],
+      };
+
+      const saved = await store.save(initial);
+      expect(saved).toEqual(initial);
+
+      const reloaded = await store.load();
+      expect(reloaded).toEqual(initial);
+
+      const dirEntries = await readdir(nestedUserDataDir);
+      expect(dirEntries).toEqual(['config.json']);
+    });
+
+    it('rejects invalid config on load and save with ValidationError', async () => {
+      const userDataDir = await createTempUserDataDir();
+      const store = new ConfigStore(userDataDir);
+
+      await writeFile(store.configPath, '{ not valid json', 'utf8');
+      await expect(store.load()).rejects.toBeInstanceOf(ValidationError);
+
+      await writeFile(
+        store.configPath,
+        JSON.stringify({
+          schemaVersion: 99,
+          clientId: 'c1',
+          displayName: 'Alex',
+          activeWorldId: null,
+          worlds: [],
+        }),
+        'utf8',
+      );
+      await expect(store.load()).rejects.toBeInstanceOf(ValidationError);
+
+      const validConfig = await store.save({
+        schemaVersion: SCHEMA_VERSION,
+        clientId: 'c1',
+        displayName: 'Alex',
+        activeWorldId: null,
+        worlds: [],
+      });
+
+      const invalidSave = {
+        ...validConfig,
+        displayName: '',
+      };
+      await expect(store.save(invalidSave)).rejects.toBeInstanceOf(ValidationError);
+      expect(await store.load()).toEqual(validConfig);
+    });
+
+    it('supports upsertWorld, selectWorld, and updateWorldSyncState', async () => {
+      const userDataDir = await createTempUserDataDir();
+      const store = new ConfigStore(userDataDir);
+
+      const alpha: LocalWorldEntry = {
+        worldId: 'alpha-world',
+        displayName: 'Alpha',
+        serverDir: '/mc/alpha',
+      };
+      const beta: LocalWorldEntry = {
+        worldId: 'beta-world',
+        displayName: 'Beta',
+        serverDir: '/mc/beta',
+      };
+
+      const afterAlpha = await store.upsertWorld(alpha);
+      expect(afterAlpha.worlds).toEqual([alpha]);
+      expect(afterAlpha.activeWorldId).toBeNull();
+
+      const afterBeta = await store.upsertWorld(beta);
+      expect(afterBeta.worlds).toEqual([alpha, beta]);
+
+      const updatedAlpha: LocalWorldEntry = {
+        ...alpha,
+        displayName: 'Alpha Updated',
+        javaPath: '/usr/bin/java',
+      };
+      const afterUpsertUpdate = await store.upsertWorld(updatedAlpha);
+      expect(afterUpsertUpdate.worlds).toEqual([updatedAlpha, beta]);
+
+      const afterSelect = await store.selectWorld('beta-world');
+      expect(afterSelect.activeWorldId).toBe('beta-world');
+
+      const afterSync = await store.updateWorldSyncState('beta-world', 'snap-0005', 5);
+      expect(afterSync.worlds[1]).toEqual({
+        ...beta,
+        lastSyncedSnapshotId: 'snap-0005',
+        lastSyncedEpoch: 5,
+      });
+
+      const afterClearSync = await store.updateWorldSyncState('beta-world', null, 0);
+      expect(afterClearSync.worlds[1]).toEqual({
+        ...beta,
+        lastSyncedSnapshotId: null,
+        lastSyncedEpoch: 0,
+      });
+
+      const afterDeselect = await store.selectWorld(null);
+      expect(afterDeselect.activeWorldId).toBeNull();
+
+      await expect(store.selectWorld('missing-world')).rejects.toMatchObject({
+        code: 'WORLD_NOT_CONFIGURED',
+      });
+      await expect(store.updateWorldSyncState('missing-world', 'snap-1', 1)).rejects.toMatchObject({
+        code: 'WORLD_NOT_CONFIGURED',
+      });
+      await expect(store.selectWorld('INVALID SLUG')).rejects.toBeInstanceOf(ValidationError);
+    });
+  });
+
+  describe('SecretStore', () => {
+    it('encrypts, persists, decrypts, and deletes per-world secrets', async () => {
+      const userDataDir = await createTempUserDataDir();
+      const adapter = createMockSafeStorage(true);
+      const secretStore = new SecretStore(userDataDir, adapter);
+
+      expect(secretStore.isAvailable()).toBe(true);
+      expect(await secretStore.getWorldSecrets('smp-2026')).toBeNull();
+
+      const secretsAlpha: WorldSecrets = {
+        accessKeyId: 'r2-access-alpha',
+        secretAccessKey: 'r2-secret-alpha',
+        playitSecretKey: 'playit-key-alpha',
+      };
+      const secretsBeta: WorldSecrets = {
+        accessKeyId: 'r2-access-beta',
+        secretAccessKey: 'r2-secret-beta',
+        playitSecretKey: null,
+      };
+
+      await secretStore.setWorldSecrets('smp-2026', secretsAlpha);
+      await secretStore.setWorldSecrets('beta-world', secretsBeta);
+
+      // Verify on-disk file is encrypted and contains no plaintext credentials
+      const rawDisk = await readFile(secretStore.secretsPath, 'utf8');
+      expect(rawDisk).not.toContain('r2-access-alpha');
+      expect(rawDisk).not.toContain('r2-secret-alpha');
+      expect(rawDisk).not.toContain('playit-key-alpha');
+
+      const parsedDisk = EncryptedSecretsFileSchema.parse(JSON.parse(rawDisk));
+      expect(parsedDisk.schemaVersion).toBe(SCHEMA_VERSION);
+      expect(Object.keys(parsedDisk.worlds).sort()).toEqual(['beta-world', 'smp-2026']);
+
+      expect(await secretStore.getWorldSecrets('smp-2026')).toEqual(secretsAlpha);
+      expect(await secretStore.getWorldSecrets('beta-world')).toEqual(secretsBeta);
+      expect(await secretStore.getWorldSecrets('unknown-world')).toBeNull();
+
+      await secretStore.deleteWorldSecrets('smp-2026');
+      expect(await secretStore.getWorldSecrets('smp-2026')).toBeNull();
+      expect(await secretStore.getWorldSecrets('beta-world')).toEqual(secretsBeta);
+
+      // Deleting a non-existent entry is a safe no-op
+      await secretStore.deleteWorldSecrets('smp-2026');
+    });
+
+    it('enforces 0o600 POSIX permissions on secrets.enc.json', async () => {
+      if (process.platform === 'win32') {
+        return;
+      }
+
+      const userDataDir = await createTempUserDataDir();
+      const secretStore = new SecretStore(userDataDir, createMockSafeStorage(true));
+
+      await secretStore.setWorldSecrets('smp-2026', {
+        accessKeyId: 'key-1',
+        secretAccessKey: 'secret-1',
+      });
+
+      const fileStat = await stat(secretStore.secretsPath);
+      expect(fileStat.mode & 0o777).toBe(0o600);
+
+      await secretStore.setWorldSecrets('other-world', {
+        accessKeyId: 'key-2',
+        secretAccessKey: 'secret-2',
+      });
+      await secretStore.deleteWorldSecrets('other-world');
+
+      const updatedStat = await stat(secretStore.secretsPath);
+      expect(updatedStat.mode & 0o777).toBe(0o600);
+
+      const entries = await readdir(userDataDir);
+      expect(entries).toEqual(['secrets.enc.json']);
+    });
+
+    it('throws KEYRING_UNAVAILABLE and writes NO file when encryption is unavailable', async () => {
+      const userDataDir = await createTempUserDataDir();
+      const unavailableAdapter: SafeStorageAdapter = {
+        isEncryptionAvailable: vi.fn(() => false),
+        encryptString: vi.fn(() => Buffer.from('should-not-be-called')),
+        decryptString: vi.fn(() => 'should-not-be-called'),
+      };
+      const secretStore = new SecretStore(userDataDir, unavailableAdapter);
+
+      expect(secretStore.isAvailable()).toBe(false);
+
+      await expect(
+        secretStore.setWorldSecrets('smp-2026', {
+          accessKeyId: 'r2-key',
+          secretAccessKey: 'r2-secret',
+          playitSecretKey: 'playit-secret',
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof WorldPassError &&
+          err.code === 'KEYRING_UNAVAILABLE' &&
+          /keyring/i.test(err.message),
+      );
+
+      expect(existsSync(secretStore.secretsPath)).toBe(false);
+      expect(await readdir(userDataDir)).toEqual([]);
+      expect(unavailableAdapter.encryptString).not.toHaveBeenCalled();
+
+      await expect(secretStore.getWorldSecrets('smp-2026')).rejects.toMatchObject({
+        code: 'KEYRING_UNAVAILABLE',
+      });
+      expect(unavailableAdapter.decryptString).not.toHaveBeenCalled();
+    });
+
+    it('refuses to decrypt existing secrets when keyring becomes unavailable', async () => {
+      const userDataDir = await createTempUserDataDir();
+      const writableStore = new SecretStore(userDataDir, createMockSafeStorage(true));
+      await writableStore.setWorldSecrets('smp-2026', {
+        accessKeyId: 'r2-key',
+        secretAccessKey: 'r2-secret',
+      });
+
+      const lockedAdapter = createMockSafeStorage(false);
+      const lockedStore = new SecretStore(userDataDir, lockedAdapter);
+
+      await expect(lockedStore.getWorldSecrets('smp-2026')).rejects.toMatchObject({
+        code: 'KEYRING_UNAVAILABLE',
+      });
+    });
+
+    it('surfaces DECRYPTION_FAILED when ciphertext is corrupted', async () => {
+      const userDataDir = await createTempUserDataDir();
+      await mkdir(userDataDir, { recursive: true });
+
+      const secretStore = new SecretStore(userDataDir, createMockSafeStorage(true));
+      await writeFile(
+        secretStore.secretsPath,
+        JSON.stringify({
+          schemaVersion: SCHEMA_VERSION,
+          worlds: {
+            'smp-2026': Buffer.from('not-valid-json-after-xor', 'utf8').toString('base64'),
+          },
+        }),
+        'utf8',
+      );
+
+      await expect(secretStore.getWorldSecrets('smp-2026')).rejects.toMatchObject({
+        code: 'DECRYPTION_FAILED',
+      });
+    });
+
+    it('reports unavailable safely when createElectronSafeStorageAdapter runs outside Electron', () => {
+      const adapter = createElectronSafeStorageAdapter();
+      expect(adapter.isEncryptionAvailable()).toBe(false);
+      expect(() => adapter.encryptString('secret')).toThrowError(WorldPassError);
+      expect(() => adapter.decryptString(Buffer.from('cipher'))).toThrowError(WorldPassError);
+    });
+  });
+});
