@@ -1,0 +1,51 @@
+appId: com.worldpass.app
+productName: WorldPass
+directories:
+  buildResources: build
+  output: dist
+asar: true
+publish: null
+files:
+  - out/**/*
+  - package.json
+  - '!docs/**'
+  - '!tests/**'
+  - '!src/**'
+  - '!.git/**'
+  - '!*.config.*'
+  - '!tsconfig.json'
+  - '!.prettier*'
+  - '!eslint.config.mjs'
+  - '!vitest.config.ts'
+  - '!electron.vite.config.ts'
+  - '!electron-builder.yml'
+  - '!README.md'
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build/icon.ico
+  signAndEditExecutable: false
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+linux:
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64
+  icon: build/icons
+  category: Utility
+  maintainer: WorldPass Contributors
+  synopsis: Serverless Minecraft World Hosting Desktop App
+mac:
+  identity: null
+  icon: build/icon.png
+  target:
+    - dir
