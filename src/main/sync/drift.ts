@@ -79,20 +79,45 @@ export async function computeDriftFingerprint(serverDir: string): Promise<DriftF
   const modsDir = path.join(serverDir, 'mods');
   const mods: Array<{ filename: string; sha256: string }> = [];
 
+  let modEntries: string[];
   try {
-    const entries = await readdir(modsDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith('.jar')) {
-        continue;
-      }
-      const modPath = path.join(modsDir, entry.name);
-      const sha256 = await sha256File(modPath);
-      mods.push({ filename: entry.name, sha256 });
-    }
+    modEntries = await readdir(modsDir);
   } catch (error) {
-    if (!isEnoent(error)) {
+    if (isEnoent(error)) {
+      modEntries = [];
+    } else {
       throw error;
     }
+  }
+
+  for (const name of modEntries) {
+    if (!name.toLowerCase().endsWith('.jar')) {
+      continue;
+    }
+
+    const modPath = path.join(modsDir, name);
+    let modStat;
+    try {
+      // stat() follows symlinks (matching server.jar) so symlinked .jar mods are hashed.
+      // Broken symlinks fail with a clear WorldPassError rather than being silently ignored.
+      modStat = await stat(modPath);
+    } catch (error) {
+      if (isEnoent(error)) {
+        throw new WorldPassError(
+          'VALIDATION_ERROR',
+          `Broken symlink or unreadable mod file in mods directory: ${modPath}`,
+          { cause: error },
+        );
+      }
+      throw error;
+    }
+
+    if (!modStat.isFile()) {
+      continue;
+    }
+
+    const sha256 = await sha256File(modPath);
+    mods.push({ filename: name, sha256 });
   }
 
   mods.sort((a, b) => comparePosix(a.filename, b.filename));
