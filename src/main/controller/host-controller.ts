@@ -1021,6 +1021,9 @@ export class HostController {
     if (switchingWorlds) {
       this.lastError = null;
       this.conflict = null;
+      if (this.state === 'error') {
+        this.state = 'idle';
+      }
     }
 
     if (world.r2 === undefined) {
@@ -1062,6 +1065,14 @@ export class HostController {
     if (isCurrent()) {
       this.remoteLock = lockInspection !== null ? toRemoteLockSnapshot(lockInspection) : null;
       this.latestMetadata = metadata;
+      if (
+        lockInspection === null &&
+        this.state === 'error' &&
+        this.lastError?.code === 'LOCK_HELD_BY_OTHER'
+      ) {
+        this.lastError = null;
+        this.state = 'idle';
+      }
       this.emitState();
     }
 
@@ -1101,6 +1112,9 @@ export class HostController {
     this.drift = null;
     this.lastError = null;
     this.conflict = null;
+    if (this.state === 'error') {
+      this.state = 'idle';
+    }
     this.emitState();
   }
 

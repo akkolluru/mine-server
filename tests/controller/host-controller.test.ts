@@ -1994,5 +1994,66 @@ describe('HostController', () => {
 
       controller.dispose();
     });
+
+    it('clears error state back to idle when clearWorldScopedState or switching worlds via refreshStatus runs', async () => {
+      const { controller, configStore, serverDir } = await setupHarness({ eulaAccepted: false });
+
+      await expect(controller.startHosting()).rejects.toMatchObject({ code: 'EULA_NOT_ACCEPTED' });
+      expect(controller.getSnapshot().state).toBe('error');
+      expect(controller.getSnapshot().lastError?.code).toBe('EULA_NOT_ACCEPTED');
+
+      // Removing the last world clears error state back to idle
+      controller.clearWorldScopedState(null);
+      expect(controller.getSnapshot().state).toBe('idle');
+      expect(controller.getSnapshot().lastError).toBeNull();
+      expect(controller.getSnapshot().worldId).toBeNull();
+
+      // Re-enter error on world A, then switch to world B via refreshStatus
+      await expect(controller.startHosting()).rejects.toMatchObject({ code: 'EULA_NOT_ACCEPTED' });
+      expect(controller.getSnapshot().state).toBe('error');
+
+      await configStore.upsertWorld({
+        worldId: 'world-b',
+        displayName: 'World B',
+        serverDir,
+      });
+      await controller.refreshStatus('world-b');
+      expect(controller.getSnapshot().state).toBe('idle');
+      expect(controller.getSnapshot().lastError).toBeNull();
+      expect(controller.getSnapshot().worldId).toBe('world-b');
+
+      controller.dispose();
+    });
+
+    it('clears stale LOCK_HELD_BY_OTHER error state to idle once refreshStatus observes the remote lock is released', async () => {
+      const now = () => new Date('2026-05-01T12:00:00.000Z');
+      const storage = new InMemoryStorageAdapter({ now });
+      const { controller, worldId } = await setupHarness({ storage, now });
+
+      const bobLock = new LockManager({
+        storage,
+        worldId,
+        ownerId: 'client-bob',
+        ownerName: 'Bob',
+      });
+      const bobLease = await bobLock.acquire();
+
+      await expect(controller.startHosting()).rejects.toMatchObject({
+        code: 'LOCK_HELD_BY_OTHER',
+      });
+      expect(controller.getSnapshot().state).toBe('error');
+      expect(controller.getSnapshot().lastError?.code).toBe('LOCK_HELD_BY_OTHER');
+      expect(controller.getSnapshot().lock?.ownerName).toBe('Bob');
+
+      // Bob finishes hosting and releases the lock
+      await bobLock.release(bobLease);
+
+      const refreshed = await controller.refreshStatus(worldId);
+      expect(refreshed.state).toBe('idle');
+      expect(refreshed.lastError).toBeNull();
+      expect(refreshed.lock).toBeNull();
+
+      controller.dispose();
+    });
   });
 });
