@@ -11,7 +11,12 @@ export type WorldPassErrorCode =
   | 'STORAGE_NOT_FOUND'
   | 'STORAGE_PRECONDITION_FAILED'
   | 'STORAGE_TIMEOUT'
-  | 'STORAGE_ERROR';
+  | 'STORAGE_ERROR'
+  | 'LOCK_HELD_BY_OTHER'
+  | 'LOCK_LOST'
+  | 'SNAPSHOT_CHECKSUM_MISMATCH'
+  | 'ARCHIVE_UNSAFE_ENTRY'
+  | 'DRIFT_MISSING_SERVER_JAR';
 
 export interface WorldPassErrorOptions {
   readonly cause?: unknown;

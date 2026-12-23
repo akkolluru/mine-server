@@ -1,0 +1,466 @@
+/**
+ * Distributed lock manager with monotonic fencing epochs, R2 server-clock lease
+ * validation, conditional ETag writes, and heartbeat scheduling.
+ */
+
+import {
+  LOCK_HEARTBEAT_INTERVAL_SECONDS,
+  LOCK_INITIAL_EPOCH,
+  LOCK_LEASE_TTL_SECONDS,
+  SCHEMA_VERSION,
+} from '../../shared/constants';
+import { isWorldPassError, ValidationError, WorldPassError } from '../../shared/errors';
+import { assertValidWorldId, getLockKey } from '../../shared/keys';
+import { LockFileSchema, type LockFile, type LockState } from '../../shared/schemas';
+import type { StorageAdapter } from '../storage/adapter';
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+export interface LockHeldByOtherDetails {
+  readonly ownerName: string;
+  readonly epoch: number;
+  readonly leaseExpiresAt: string;
+  readonly serverDate: Date;
+}
+
+export class LockHeldByOtherError extends WorldPassError {
+  readonly details: LockHeldByOtherDetails;
+
+  constructor(details: LockHeldByOtherDetails, message?: string) {
+    super(
+      'LOCK_HELD_BY_OTHER',
+      message ??
+        `World lock is held by ${details.ownerName} (epoch ${details.epoch}, expires ${details.leaseExpiresAt}).`,
+    );
+    this.name = 'LockHeldByOtherError';
+    this.details = {
+      ownerName: details.ownerName,
+      epoch: details.epoch,
+      leaseExpiresAt: details.leaseExpiresAt,
+      serverDate: new Date(details.serverDate.getTime()),
+    };
+  }
+}
+
+export interface LockLease {
+  readonly worldId: string;
+  readonly epoch: number;
+  readonly ownerId: string;
+  readonly ownerName: string;
+  readonly state: LockState;
+  readonly leaseExpiresAt: string;
+  readonly updatedAt: string;
+  readonly etag: string;
+  readonly serverDate: Date;
+}
+
+export interface LockManagerOptions {
+  readonly storage: StorageAdapter;
+  readonly worldId: string;
+  readonly ownerId: string;
+  readonly ownerName: string;
+  readonly leaseTtlSeconds?: number;
+  readonly heartbeatIntervalMs?: number;
+}
+
+export interface AcquireLockOptions {
+  readonly force?: boolean;
+  readonly renewIfOwned?: boolean;
+}
+
+export type LockLostCallback = (error: WorldPassError, lease: LockLease) => void;
+
+export class LockManager {
+  private readonly storage: StorageAdapter;
+  private readonly worldId: string;
+  private readonly lockKey: string;
+  private readonly ownerId: string;
+  private readonly ownerName: string;
+  private readonly leaseTtlSeconds: number;
+  private readonly heartbeatIntervalMs: number;
+
+  private readonly fencedEpochs = new Set<number>();
+  private readonly fencedLeaseObjects = new WeakSet<LockLease>();
+  private readonly lockLostListeners = new Set<LockLostCallback>();
+
+  private activeLease: LockLease | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private heartbeatInFlight = false;
+
+  constructor(options: LockManagerOptions) {
+    this.worldId = assertValidWorldId(options.worldId);
+    this.lockKey = getLockKey(this.worldId);
+
+    if (options.ownerId.trim().length === 0) {
+      throw new ValidationError('ownerId must be a non-empty string.');
+    }
+    if (options.ownerName.trim().length === 0) {
+      throw new ValidationError('ownerName must be a non-empty string.');
+    }
+
+    const leaseTtlSeconds = options.leaseTtlSeconds ?? LOCK_LEASE_TTL_SECONDS;
+    if (!Number.isFinite(leaseTtlSeconds) || leaseTtlSeconds <= 0) {
+      throw new ValidationError('leaseTtlSeconds must be a positive finite number.');
+    }
+
+    const heartbeatIntervalMs =
+      options.heartbeatIntervalMs ?? LOCK_HEARTBEAT_INTERVAL_SECONDS * 1000;
+    if (!Number.isFinite(heartbeatIntervalMs) || heartbeatIntervalMs <= 0) {
+      throw new ValidationError('heartbeatIntervalMs must be a positive finite number.');
+    }
+
+    this.storage = options.storage;
+    this.ownerId = options.ownerId;
+    this.ownerName = options.ownerName;
+    this.leaseTtlSeconds = leaseTtlSeconds;
+    this.heartbeatIntervalMs = heartbeatIntervalMs;
+  }
+
+  async acquire(options?: AcquireLockOptions): Promise<LockLease> {
+    let existing: { body: Uint8Array; etag: string; serverDate: Date } | null = null;
+
+    try {
+      existing = await this.storage.getObject(this.lockKey);
+    } catch (error) {
+      if (!isWorldPassError(error) || error.code !== 'STORAGE_NOT_FOUND') {
+        throw error;
+      }
+    }
+
+    if (existing === null) {
+      const serverDate = await this.storage.getServerTime();
+      const lockFile = this.buildLockFile(LOCK_INITIAL_EPOCH, 'hosting', serverDate);
+      const putResult = await this.storage.putObject(this.lockKey, this.encodeLock(lockFile), {
+        contentType: 'application/json',
+        ifNoneMatch: '*',
+      });
+
+      this.fencedEpochs.delete(lockFile.epoch);
+      return this.toLease(lockFile, putResult.etag, putResult.serverDate);
+    }
+
+    const remote = this.decodeLock(existing.body);
+
+    if (remote.ownerId === this.ownerId) {
+      if (options?.renewIfOwned !== true) {
+        throw new LockHeldByOtherError({
+          ownerName: remote.ownerName,
+          epoch: remote.epoch,
+          leaseExpiresAt: remote.leaseExpiresAt,
+          serverDate: existing.serverDate,
+        });
+      }
+
+      const renewed = this.buildLockFile(remote.epoch, remote.state, existing.serverDate);
+      const putResult = await this.storage.putObject(this.lockKey, this.encodeLock(renewed), {
+        contentType: 'application/json',
+        ifMatch: existing.etag,
+      });
+
+      this.fencedEpochs.delete(renewed.epoch);
+      return this.toLease(renewed, putResult.etag, putResult.serverDate);
+    }
+
+    const expiresAtMs = Date.parse(remote.leaseExpiresAt);
+    const isExpired = existing.serverDate.getTime() > expiresAtMs;
+
+    if (!isExpired && options?.force !== true) {
+      throw new LockHeldByOtherError({
+        ownerName: remote.ownerName,
+        epoch: remote.epoch,
+        leaseExpiresAt: remote.leaseExpiresAt,
+        serverDate: existing.serverDate,
+      });
+    }
+
+    const nextEpoch = remote.epoch + 1;
+    const takeover = this.buildLockFile(nextEpoch, 'hosting', existing.serverDate);
+    const putResult = await this.storage.putObject(this.lockKey, this.encodeLock(takeover), {
+      contentType: 'application/json',
+      ifMatch: existing.etag,
+    });
+
+    this.fencedEpochs.delete(nextEpoch);
+    return this.toLease(takeover, putResult.etag, putResult.serverDate);
+  }
+
+  async heartbeat(lease: LockLease): Promise<LockLease> {
+    this.assertNotFenced(lease);
+
+    let existing: { body: Uint8Array; etag: string; serverDate: Date };
+    try {
+      existing = await this.storage.getObject(this.lockKey);
+    } catch (error) {
+      if (isWorldPassError(error) && error.code === 'STORAGE_NOT_FOUND') {
+        const lostError = new WorldPassError(
+          'LOCK_LOST',
+          `Lock for world "${this.worldId}" was deleted (epoch ${lease.epoch}).`,
+        );
+        this.fenceLease(lease, lostError, true);
+        throw lostError;
+      }
+      throw error;
+    }
+
+    const remote = this.decodeLock(existing.body);
+    if (remote.epoch !== lease.epoch || remote.ownerId !== lease.ownerId) {
+      const lostError = new WorldPassError(
+        'LOCK_LOST',
+        `Lock ownership changed for world "${this.worldId}" (expected epoch ${lease.epoch}, found epoch ${remote.epoch} held by ${remote.ownerName}).`,
+      );
+      this.fenceLease(lease, lostError, true);
+      throw lostError;
+    }
+
+    const renewed = this.buildLockFile(lease.epoch, remote.state, existing.serverDate);
+    let putResult: { etag: string; serverDate: Date };
+    try {
+      putResult = await this.storage.putObject(this.lockKey, this.encodeLock(renewed), {
+        contentType: 'application/json',
+        ifMatch: lease.etag,
+      });
+    } catch (error) {
+      if (isWorldPassError(error) && error.code === 'STORAGE_PRECONDITION_FAILED') {
+        const lostError = new WorldPassError(
+          'LOCK_LOST',
+          `Lock precondition failed during heartbeat for world "${this.worldId}" (epoch ${lease.epoch}).`,
+          { cause: error },
+        );
+        this.fenceLease(lease, lostError, true);
+        throw lostError;
+      }
+      throw error;
+    }
+
+    const nextLease = this.toLease(renewed, putResult.etag, putResult.serverDate);
+    if (this.activeLease !== null && this.activeLease.epoch === lease.epoch) {
+      this.activeLease = nextLease;
+    }
+    return nextLease;
+  }
+
+  async setState(lease: LockLease, state: LockState): Promise<LockLease> {
+    this.assertNotFenced(lease);
+
+    const serverDate = await this.storage.getServerTime();
+    const updated = this.buildLockFile(lease.epoch, state, serverDate);
+
+    let putResult: { etag: string; serverDate: Date };
+    try {
+      putResult = await this.storage.putObject(this.lockKey, this.encodeLock(updated), {
+        contentType: 'application/json',
+        ifMatch: lease.etag,
+      });
+    } catch (error) {
+      if (isWorldPassError(error) && error.code === 'STORAGE_PRECONDITION_FAILED') {
+        const lostError = new WorldPassError(
+          'LOCK_LOST',
+          `Lock precondition failed while setting state "${state}" for world "${this.worldId}" (epoch ${lease.epoch}).`,
+          { cause: error },
+        );
+        this.fenceLease(lease, lostError, true);
+        throw lostError;
+      }
+      throw error;
+    }
+
+    const nextLease = this.toLease(updated, putResult.etag, putResult.serverDate);
+    if (this.activeLease !== null && this.activeLease.epoch === lease.epoch) {
+      this.activeLease = nextLease;
+    }
+    return nextLease;
+  }
+
+  async verifyFencing(lease: LockLease): Promise<void> {
+    this.assertNotFenced(lease);
+
+    let existing: { body: Uint8Array; etag: string; serverDate: Date };
+    try {
+      existing = await this.storage.getObject(this.lockKey);
+    } catch (error) {
+      if (isWorldPassError(error) && error.code === 'STORAGE_NOT_FOUND') {
+        const lostError = new WorldPassError(
+          'LOCK_LOST',
+          `Lock for world "${this.worldId}" no longer exists (epoch ${lease.epoch}).`,
+        );
+        this.fenceLease(lease, lostError, true);
+        throw lostError;
+      }
+      throw error;
+    }
+
+    const remote = this.decodeLock(existing.body);
+    if (remote.ownerId !== lease.ownerId || remote.epoch !== lease.epoch) {
+      const lostError = new WorldPassError(
+        'LOCK_LOST',
+        `Lock fencing check failed for world "${this.worldId}" (expected epoch ${lease.epoch}, found epoch ${remote.epoch} held by ${remote.ownerName}).`,
+      );
+      this.fenceLease(lease, lostError, true);
+      throw lostError;
+    }
+  }
+
+  async release(lease: LockLease): Promise<void> {
+    let existing: { body: Uint8Array; etag: string; serverDate: Date };
+    try {
+      existing = await this.storage.getObject(this.lockKey);
+    } catch (error) {
+      if (isWorldPassError(error) && error.code === 'STORAGE_NOT_FOUND') {
+        this.fenceLease(lease, null, false);
+        return;
+      }
+      throw error;
+    }
+
+    const remote = this.decodeLock(existing.body);
+    if (remote.ownerId !== lease.ownerId || remote.epoch !== lease.epoch) {
+      this.fenceLease(lease, null, false);
+      return;
+    }
+
+    await this.storage.deleteObject(this.lockKey);
+    this.fenceLease(lease, null, false);
+  }
+
+  startHeartbeat(lease: LockLease): void {
+    this.assertNotFenced(lease);
+    this.stopHeartbeat();
+
+    this.activeLease = lease;
+    const timer = setInterval(() => {
+      void this.runHeartbeatTick();
+    }, this.heartbeatIntervalMs);
+
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    this.heartbeatTimer = timer;
+  }
+
+  stopHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  onLockLost(callback: LockLostCallback): () => void {
+    this.lockLostListeners.add(callback);
+    return () => {
+      this.lockLostListeners.delete(callback);
+    };
+  }
+
+  private async runHeartbeatTick(): Promise<void> {
+    if (this.heartbeatInFlight || this.activeLease === null) {
+      return;
+    }
+
+    this.heartbeatInFlight = true;
+    const current = this.activeLease;
+    try {
+      await this.heartbeat(current);
+    } catch {
+      // LOCK_LOST already fences the lease, stops the timer, and notifies listeners.
+      // Transient storage errors are ignored for this tick so the next tick can retry.
+    } finally {
+      this.heartbeatInFlight = false;
+    }
+  }
+
+  private assertNotFenced(lease: LockLease): void {
+    if (
+      lease.worldId !== this.worldId ||
+      lease.ownerId !== this.ownerId ||
+      this.fencedLeaseObjects.has(lease) ||
+      this.fencedEpochs.has(lease.epoch)
+    ) {
+      throw new WorldPassError(
+        'LOCK_LOST',
+        `Lock lease for world "${this.worldId}" (epoch ${lease.epoch}) is fenced or no longer valid.`,
+      );
+    }
+  }
+
+  private fenceLease(lease: LockLease, error: WorldPassError | null, notify: boolean): void {
+    this.fencedLeaseObjects.add(lease);
+    this.fencedEpochs.add(lease.epoch);
+
+    if (this.activeLease !== null && this.activeLease.epoch === lease.epoch) {
+      this.fencedLeaseObjects.add(this.activeLease);
+      this.activeLease = null;
+      this.stopHeartbeat();
+    }
+
+    if (notify && error !== null) {
+      for (const listener of [...this.lockLostListeners]) {
+        try {
+          listener(error, lease);
+        } catch {
+          // Keep notifying remaining listeners if one callback throws.
+        }
+      }
+    }
+  }
+
+  private buildLockFile(epoch: number, state: LockState, serverDate: Date): LockFile {
+    const updatedAt = serverDate.toISOString();
+    const leaseExpiresAt = new Date(
+      serverDate.getTime() + this.leaseTtlSeconds * 1000,
+    ).toISOString();
+
+    return {
+      schemaVersion: SCHEMA_VERSION,
+      worldId: this.worldId,
+      epoch,
+      ownerId: this.ownerId,
+      ownerName: this.ownerName,
+      leaseExpiresAt,
+      updatedAt,
+      state,
+    };
+  }
+
+  private toLease(lock: LockFile, etag: string, serverDate: Date): LockLease {
+    return {
+      worldId: lock.worldId,
+      epoch: lock.epoch,
+      ownerId: lock.ownerId,
+      ownerName: lock.ownerName,
+      state: lock.state,
+      leaseExpiresAt: lock.leaseExpiresAt,
+      updatedAt: lock.updatedAt,
+      etag,
+      serverDate: new Date(serverDate.getTime()),
+    };
+  }
+
+  private encodeLock(lock: LockFile): Uint8Array {
+    return textEncoder.encode(JSON.stringify(lock));
+  }
+
+  private decodeLock(body: Uint8Array): LockFile {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(textDecoder.decode(body));
+    } catch (error) {
+      throw new ValidationError('Invalid JSON in lock.json', { cause: error });
+    }
+
+    const result = LockFileSchema.safeParse(parsed);
+    if (!result.success) {
+      throw new ValidationError(`Invalid lock.json schema: ${result.error.message}`, {
+        cause: result.error,
+      });
+    }
+
+    if (result.data.worldId !== this.worldId) {
+      throw new ValidationError(
+        `Lock worldId mismatch: expected "${this.worldId}", got "${result.data.worldId}".`,
+      );
+    }
+
+    return result.data;
+  }
+}
