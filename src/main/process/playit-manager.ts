@@ -1,0 +1,702 @@
+/**
+ * playit.gg CLI tunnel manager with binary detection, secret redaction,
+ * line-buffered output streaming, tunnel address extraction, and clean lifecycle control.
+ */
+
+import { spawn, type SpawnOptions } from 'node:child_process';
+import type { Readable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
+import { ValidationError, WorldPassError } from '../../shared/errors';
+
+const DEFAULT_STOP_TIMEOUT_MS = 10_000;
+const DEFAULT_DETECT_TIMEOUT_MS = 5_000;
+const MAX_VERSION_OUTPUT_BYTES = 64 * 1024;
+const REDACTED_TOKEN = '[REDACTED]';
+
+const ANSI_ESCAPE_PATTERN = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;?]*[A-Za-z]`, 'g');
+const TUNNEL_ADDRESS_PATTERN =
+  /(?:^|[\s(=>"'[`])((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+(?:gl\.joinmc\.link|playit\.gg)(?::\d{1,5})?)(?=$|[\s,.)=>"'[\]`])/;
+const CONNECTED_MARKER_PATTERN = /\btunnels?\s+(?:running|ready|connected|established)\b/i;
+
+export type PlayitStatus = 'stopped' | 'starting' | 'connected' | 'error';
+export type PlayitLogStream = 'stdout' | 'stderr';
+
+export interface PlayitChildProcess {
+  readonly stdout: Readable | null;
+  readonly stderr: Readable | null;
+  readonly exitCode: number | null;
+  readonly signalCode: NodeJS.Signals | null;
+  readonly killed: boolean;
+  kill(signal?: NodeJS.Signals | number): boolean;
+  on(event: 'close', listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
+  on(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
+  on(event: 'error', listener: (error: Error) => void): this;
+  once(
+    event: 'close',
+    listener: (code: number | null, signal: NodeJS.Signals | null) => void,
+  ): this;
+  once(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
+  once(event: 'error', listener: (error: Error) => void): this;
+  removeListener(
+    event: 'close' | 'exit',
+    listener: (code: number | null, signal: NodeJS.Signals | null) => void,
+  ): this;
+  removeListener(event: 'error', listener: (error: Error) => void): this;
+}
+
+export type PlayitSpawnFn = (
+  command: string,
+  args: readonly string[],
+  options: SpawnOptions,
+) => PlayitChildProcess;
+
+export interface PlayitDetectionResult {
+  readonly binaryPath: string;
+  readonly version: string;
+}
+
+export interface DetectPlayitOptions {
+  readonly spawn?: PlayitSpawnFn | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+export interface PlayitManagerOptions {
+  readonly spawn?: PlayitSpawnFn | undefined;
+  readonly stopTimeoutMs?: number | undefined;
+}
+
+export interface PlayitStartOptions {
+  readonly playitPath?: string | undefined;
+  readonly secretKey?: string | null | undefined;
+  readonly extraArgs?: readonly string[] | undefined;
+}
+
+export interface PlayitUnexpectedExitEvent {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly message: string;
+}
+
+export type PlayitLineListener = (line: string, stream: PlayitLogStream) => void;
+export type PlayitStatusListener = (status: PlayitStatus) => void;
+export type PlayitUnexpectedExitListener = (event: PlayitUnexpectedExitEvent) => void;
+
+/**
+ * Replaces every literal occurrence of `secretKey` with `[REDACTED]`.
+ */
+export function redactSecret(text: string, secretKey?: string | null): string {
+  if (secretKey === undefined || secretKey === null || secretKey.length === 0) {
+    return text;
+  }
+  return text.split(secretKey).join(REDACTED_TOKEN);
+}
+
+/**
+ * Extracts a playit.gg tunnel domain (e.g. `*.gl.joinmc.link` or `*.playit.gg`) from a log line.
+ */
+function extractTunnelAddress(line: string): string | null {
+  const cleaned = line.replace(ANSI_ESCAPE_PATTERN, '');
+  const match = TUNNEL_ADDRESS_PATTERN.exec(cleaned);
+  return match?.[1] ?? null;
+}
+
+function buildCandidates(playitPath?: string): string[] {
+  const trimmed = playitPath?.trim();
+  if (trimmed !== undefined && trimmed.length > 0 && trimmed !== 'playit') {
+    return [trimmed, 'playit'];
+  }
+  return ['playit'];
+}
+
+function normalizeSecretKey(secretKey?: string | null): string | null {
+  if (secretKey === undefined || secretKey === null || secretKey.trim().length === 0) {
+    return null;
+  }
+  return secretKey;
+}
+
+function toErrorMessage(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  return String(error);
+}
+
+async function probeBinary(
+  binaryPath: string,
+  spawnFn: PlayitSpawnFn,
+  timeoutMs: number,
+): Promise<PlayitDetectionResult> {
+  return new Promise<PlayitDetectionResult>((resolve, reject) => {
+    let child: PlayitChildProcess;
+    try {
+      child = spawnFn(binaryPath, ['--version'], {
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      reject(error instanceof Error ? error : new Error(toErrorMessage(error)));
+      return;
+    }
+
+    let settled = false;
+    let outputBytes = 0;
+    let stdoutText = '';
+    let stderrText = '';
+    let stdoutEnded = child.stdout === null;
+    let stderrEnded = child.stderr === null;
+
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      child.removeListener('error', onError);
+      child.removeListener('close', onClose);
+      child.removeListener('exit', onExit);
+      child.stdout?.removeListener('data', onStdoutData);
+      child.stdout?.removeListener('end', onStdoutEnd);
+      child.stderr?.removeListener('data', onStderrData);
+      child.stderr?.removeListener('end', onStderrEnd);
+    };
+
+    const finishSuccess = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+
+      stdoutText += stdoutDecoder.end();
+      stderrText += stderrDecoder.end();
+
+      const combined = `${stdoutText}\n${stderrText}`
+        .split(/\r?\n/)
+        .map((entry) => entry.trim())
+        .filter((entry) => entry.length > 0);
+      const version = combined[0] ?? 'unknown';
+
+      resolve({ binaryPath, version });
+    };
+
+    const finishFailure = (error: Error): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+
+    const appendBounded = (current: string, chunk: string): string => {
+      if (outputBytes >= MAX_VERSION_OUTPUT_BYTES) {
+        return current;
+      }
+      const remaining = MAX_VERSION_OUTPUT_BYTES - outputBytes;
+      const slice = chunk.slice(0, remaining);
+      outputBytes += slice.length;
+      return current + slice;
+    };
+
+    const onStdoutData = (chunk: Buffer | string): void => {
+      const text = typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk);
+      stdoutText = appendBounded(stdoutText, text);
+    };
+
+    const onStderrData = (chunk: Buffer | string): void => {
+      const text = typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
+      stderrText = appendBounded(stderrText, text);
+    };
+
+    const onStdoutEnd = (): void => {
+      stdoutEnded = true;
+    };
+
+    const onStderrEnd = (): void => {
+      stderrEnded = true;
+    };
+
+    const handleExitResult = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (code === 0 && signal === null) {
+        finishSuccess();
+        return;
+      }
+      const detail = stderrText.trim() || stdoutText.trim();
+      const reason =
+        signal !== null
+          ? `terminated by signal ${signal}`
+          : `exited with code ${code ?? 'unknown'}`;
+      finishFailure(
+        new Error(
+          detail.length > 0
+            ? `${binaryPath} --version ${reason}: ${detail}`
+            : `${binaryPath} --version ${reason}`,
+        ),
+      );
+    };
+
+    const onClose = (code: number | null, signal: NodeJS.Signals | null): void => {
+      handleExitResult(code, signal);
+    };
+
+    const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+      // Fallback for mocked processes that emit 'exit' without 'close'.
+      queueMicrotask(() => {
+        if (!settled && stdoutEnded && stderrEnded) {
+          handleExitResult(code, signal);
+        }
+      });
+    };
+
+    const onError = (error: Error): void => {
+      finishFailure(error);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore kill failures for already-exited processes.
+      }
+      finishFailure(new Error(`${binaryPath} --version timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    child.stdout?.on('data', onStdoutData);
+    child.stdout?.once('end', onStdoutEnd);
+    child.stderr?.on('data', onStderrData);
+    child.stderr?.once('end', onStderrEnd);
+    child.once('error', onError);
+    child.once('close', onClose);
+    child.once('exit', onExit);
+  });
+}
+
+/**
+ * Resolves and verifies a user-installed `playit` CLI binary without auto-downloading.
+ * Checks `playitPath` first (if provided), then `'playit'` on `PATH`.
+ */
+export async function detectPlayit(
+  playitPath?: string,
+  spawnOrOptions?: PlayitSpawnFn | DetectPlayitOptions,
+): Promise<PlayitDetectionResult> {
+  const resolvedOptions: DetectPlayitOptions =
+    typeof spawnOrOptions === 'function' ? { spawn: spawnOrOptions } : (spawnOrOptions ?? {});
+  const spawnFn = resolvedOptions.spawn ?? (spawn as unknown as PlayitSpawnFn);
+  const timeoutMs = resolvedOptions.timeoutMs ?? DEFAULT_DETECT_TIMEOUT_MS;
+
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new ValidationError('timeoutMs must be a positive finite number.');
+  }
+
+  const candidates = buildCandidates(playitPath);
+  let lastError: unknown;
+
+  for (const candidate of candidates) {
+    try {
+      return await probeBinary(candidate, spawnFn, timeoutMs);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  throw new WorldPassError(
+    'PLAYIT_NOT_FOUND',
+    'playit.gg CLI binary was not found or failed verification. Install the playit.gg CLI and ensure "playit" is on your PATH, or set a custom playitPath in Settings.',
+    { cause: lastError },
+  );
+}
+
+/**
+ * Manages the `playit.gg` tunnel subprocess lifecycle, redacting secret keys
+ * from all relayed output and reporting unexpected exits.
+ */
+export class PlayitManager {
+  private readonly spawnFn: PlayitSpawnFn;
+  private readonly stopTimeoutMs: number;
+
+  private readonly lineListeners = new Set<PlayitLineListener>();
+  private readonly statusListeners = new Set<PlayitStatusListener>();
+  private readonly unexpectedExitListeners = new Set<PlayitUnexpectedExitListener>();
+
+  private process: PlayitChildProcess | null = null;
+  private status: PlayitStatus = 'stopped';
+  private tunnelAddress: string | null = null;
+  private activeSecretKey: string | null = null;
+  private startInProgress = false;
+  private stopRequested = false;
+  private activeStartPromise: Promise<PlayitDetectionResult> | null = null;
+  private activeStopPromise: Promise<void> | null = null;
+
+  constructor(options: PlayitManagerOptions = {}) {
+    const stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
+    if (!Number.isFinite(stopTimeoutMs) || stopTimeoutMs <= 0) {
+      throw new ValidationError('stopTimeoutMs must be a positive finite number.');
+    }
+
+    this.spawnFn = options.spawn ?? (spawn as unknown as PlayitSpawnFn);
+    this.stopTimeoutMs = stopTimeoutMs;
+  }
+
+  isRunning(): boolean {
+    return this.process !== null || this.startInProgress;
+  }
+
+  getStatus(): PlayitStatus {
+    return this.status;
+  }
+
+  getTunnelAddress(): string | null {
+    return this.tunnelAddress;
+  }
+
+  onLine(callback: PlayitLineListener): () => void {
+    this.lineListeners.add(callback);
+    return () => {
+      this.lineListeners.delete(callback);
+    };
+  }
+
+  onStatusChange(callback: PlayitStatusListener): () => void {
+    this.statusListeners.add(callback);
+    return () => {
+      this.statusListeners.delete(callback);
+    };
+  }
+
+  onUnexpectedExit(callback: PlayitUnexpectedExitListener): () => void {
+    this.unexpectedExitListeners.add(callback);
+    return () => {
+      this.unexpectedExitListeners.delete(callback);
+    };
+  }
+
+  async start(options: PlayitStartOptions = {}): Promise<PlayitDetectionResult> {
+    if (this.isRunning() || this.activeStopPromise !== null) {
+      throw new WorldPassError(
+        'INVALID_STATE_TRANSITION',
+        'playit tunnel manager is already starting, running, or stopping.',
+      );
+    }
+
+    const startPromise = this.runStart(options);
+    this.activeStartPromise = startPromise;
+    try {
+      return await startPromise;
+    } finally {
+      if (this.activeStartPromise === startPromise) {
+        this.activeStartPromise = null;
+      }
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (this.activeStopPromise !== null) {
+      return this.activeStopPromise;
+    }
+
+    this.stopRequested = true;
+
+    this.activeStopPromise = this.performStop().finally(() => {
+      this.activeStopPromise = null;
+    });
+
+    return this.activeStopPromise;
+  }
+
+  private async runStart(options: PlayitStartOptions): Promise<PlayitDetectionResult> {
+    const secretKey = normalizeSecretKey(options.secretKey);
+    this.startInProgress = true;
+    this.stopRequested = false;
+    this.tunnelAddress = null;
+    this.activeSecretKey = secretKey;
+    this.setStatus('starting');
+
+    try {
+      let detection: PlayitDetectionResult;
+      try {
+        detection = await detectPlayit(options.playitPath, this.spawnFn);
+      } catch (error) {
+        this.activeSecretKey = null;
+        this.setStatus(this.stopRequested ? 'stopped' : 'error');
+        throw this.redactWorldPassError(error, secretKey);
+      }
+
+      if (this.stopRequested) {
+        this.activeSecretKey = null;
+        this.tunnelAddress = null;
+        this.setStatus('stopped');
+        return detection;
+      }
+
+      const extraArgs = options.extraArgs !== undefined ? [...options.extraArgs] : [];
+      const args = secretKey !== null ? ['--secret', secretKey, ...extraArgs] : extraArgs;
+
+      let child: PlayitChildProcess;
+      try {
+        child = this.spawnFn(detection.binaryPath, args, {
+          shell: false,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch (error) {
+        this.activeSecretKey = null;
+        this.setStatus('error');
+        throw new WorldPassError(
+          'PROCESS_START_FAILED',
+          redactSecret(`Failed to start playit process: ${toErrorMessage(error)}`, secretKey),
+        );
+      }
+
+      this.process = child;
+      this.attachProcessListeners(child);
+      return detection;
+    } finally {
+      this.startInProgress = false;
+    }
+  }
+
+  private async performStop(): Promise<void> {
+    if (this.activeStartPromise !== null) {
+      await this.activeStartPromise.catch(() => undefined);
+    }
+
+    const child = this.process;
+    if (child !== null) {
+      await this.stopChildProcess(child);
+      return;
+    }
+
+    this.activeSecretKey = null;
+    this.tunnelAddress = null;
+    this.setStatus('stopped');
+  }
+
+  private async stopChildProcess(child: PlayitChildProcess): Promise<void> {
+    await new Promise<void>((resolve) => {
+      let finished = false;
+      let stdoutEnded = child.stdout === null;
+      let stderrEnded = child.stderr === null;
+
+      const onStdoutEnd = (): void => {
+        stdoutEnded = true;
+      };
+      const onStderrEnd = (): void => {
+        stderrEnded = true;
+      };
+
+      const finish = (): void => {
+        if (finished) {
+          return;
+        }
+        finished = true;
+        clearTimeout(killTimer);
+        child.removeListener('close', onCloseOrError);
+        child.removeListener('exit', onExit);
+        child.removeListener('error', onCloseOrError);
+        child.stdout?.removeListener('end', onStdoutEnd);
+        child.stderr?.removeListener('end', onStderrEnd);
+
+        if (this.process === child) {
+          this.process = null;
+        }
+        this.activeSecretKey = null;
+        this.tunnelAddress = null;
+        this.setStatus('stopped');
+        resolve();
+      };
+
+      const onCloseOrError = (): void => {
+        finish();
+      };
+
+      const onExit = (): void => {
+        queueMicrotask(() => {
+          if (!finished && stdoutEnded && stderrEnded) {
+            finish();
+          }
+        });
+      };
+
+      child.stdout?.once('end', onStdoutEnd);
+      child.stderr?.once('end', onStderrEnd);
+      child.once('close', onCloseOrError);
+      child.once('exit', onExit);
+      child.once('error', onCloseOrError);
+
+      const killTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Process may have exited between timer scheduling and execution.
+          finish();
+        }
+      }, this.stopTimeoutMs);
+
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        finish();
+      }
+    });
+  }
+
+  private attachProcessListeners(child: PlayitChildProcess): void {
+    let handledTermination = false;
+    let lastStderrLine: string | null = null;
+    let stdoutEnded = child.stdout === null;
+    let stderrEnded = child.stderr === null;
+
+    const handleLine = (rawLine: string, stream: PlayitLogStream): void => {
+      const redactedLine = redactSecret(rawLine, this.activeSecretKey);
+      if (stream === 'stderr' && redactedLine.trim().length > 0) {
+        lastStderrLine = redactedLine.trim();
+      }
+
+      const detectedAddress = extractTunnelAddress(redactedLine);
+      if (detectedAddress !== null) {
+        this.tunnelAddress = detectedAddress;
+        this.setStatus('connected');
+      } else if (this.status === 'starting' && CONNECTED_MARKER_PATTERN.test(redactedLine)) {
+        this.setStatus('connected');
+      }
+
+      for (const listener of [...this.lineListeners]) {
+        listener(redactedLine, stream);
+      }
+    };
+
+    const attachStream = (stream: Readable | null, kind: PlayitLogStream): (() => void) => {
+      if (stream === null) {
+        return () => undefined;
+      }
+
+      const decoder = new StringDecoder('utf8');
+      let buffer = '';
+
+      const drainLines = (): void => {
+        let newlineIndex = buffer.indexOf('\n');
+        while (newlineIndex !== -1) {
+          const line = buffer.slice(0, newlineIndex).replace(/\r$/, '');
+          buffer = buffer.slice(newlineIndex + 1);
+          handleLine(line, kind);
+          newlineIndex = buffer.indexOf('\n');
+        }
+      };
+
+      const onData = (chunk: Buffer | string): void => {
+        buffer += typeof chunk === 'string' ? chunk : decoder.write(chunk);
+        drainLines();
+      };
+
+      const flush = (): void => {
+        stream.removeListener('data', onData);
+        buffer += decoder.end();
+        drainLines();
+        if (buffer.length > 0) {
+          const trailing = buffer.replace(/\r$/, '');
+          buffer = '';
+          if (trailing.length > 0) {
+            handleLine(trailing, kind);
+          }
+        }
+        if (kind === 'stdout') {
+          stdoutEnded = true;
+        } else {
+          stderrEnded = true;
+        }
+      };
+
+      stream.on('data', onData);
+      stream.once('end', flush);
+      return flush;
+    };
+
+    const flushStdout = attachStream(child.stdout, 'stdout');
+    const flushStderr = attachStream(child.stderr, 'stderr');
+
+    const handleUnexpectedTermination = (
+      code: number | null,
+      signal: NodeJS.Signals | null,
+      spawnError?: Error,
+    ): void => {
+      if (handledTermination) {
+        return;
+      }
+      handledTermination = true;
+
+      flushStdout();
+      flushStderr();
+
+      if (this.stopRequested) {
+        return;
+      }
+
+      const secretForRedaction = this.activeSecretKey;
+      if (this.process === child) {
+        this.process = null;
+      }
+      this.activeSecretKey = null;
+      this.tunnelAddress = null;
+      this.setStatus('error');
+
+      let rawMessage: string;
+      if (spawnError !== undefined) {
+        rawMessage = `playit process error: ${spawnError.message}`;
+      } else if (signal !== null) {
+        rawMessage = `playit exited unexpectedly with signal ${signal}`;
+      } else {
+        rawMessage = `playit exited unexpectedly with code ${code ?? 'unknown'}`;
+      }
+
+      if (lastStderrLine !== null) {
+        rawMessage = `${rawMessage}: ${lastStderrLine}`;
+      }
+
+      const event: PlayitUnexpectedExitEvent = {
+        code,
+        signal,
+        message: redactSecret(rawMessage, secretForRedaction),
+      };
+
+      for (const listener of [...this.unexpectedExitListeners]) {
+        listener(event);
+      }
+    };
+
+    child.once('close', (code, signal) => {
+      handleUnexpectedTermination(code, signal);
+    });
+
+    child.once('exit', (code, signal) => {
+      queueMicrotask(() => {
+        if (!handledTermination && stdoutEnded && stderrEnded) {
+          handleUnexpectedTermination(code, signal);
+        }
+      });
+    });
+
+    child.once('error', (error) => {
+      handleUnexpectedTermination(child.exitCode, child.signalCode, error);
+    });
+  }
+
+  private setStatus(nextStatus: PlayitStatus): void {
+    if (this.status === nextStatus) {
+      return;
+    }
+    this.status = nextStatus;
+    for (const listener of [...this.statusListeners]) {
+      listener(nextStatus);
+    }
+  }
+
+  private redactWorldPassError(error: unknown, secretKey: string | null): unknown {
+    if (secretKey === null) {
+      return error;
+    }
+    if (error instanceof WorldPassError) {
+      const redactedMessage = redactSecret(error.message, secretKey);
+      return new WorldPassError(error.code, redactedMessage);
+    }
+    return error;
+  }
+}
