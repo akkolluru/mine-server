@@ -188,104 +188,115 @@ function disposeRuntime(): void {
   hostController = null;
 }
 
-void app.whenReady().then(() => {
-  const userDataDir = app.getPath('userData');
-  const configStore = new ConfigStore(userDataDir);
-  const secretStore = new SecretStore(userDataDir, createElectronSafeStorageAdapter());
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
 
-  const controller = new HostController({
-    configStore,
-    secretStore,
-  });
-  hostController = controller;
-
-  ipcRegistration = registerIpcHandlers({
-    ipcMain,
-    dialog,
-    hostController: controller,
-    configStore,
-    secretStore,
-    getMainWindow: () => mainWindow,
-  });
-
-  trayController = createTrayController({
-    createTray: () => new Tray(loadTrayIcon()),
-    buildMenu: (template) => Menu.buildFromTemplate([...template]),
-    hostController: controller,
-    showWindow: showOrFocusMainWindow,
-    onStopAndUpload: async () => {
-      await controller.stopAndUpload();
-    },
-    onStopError: (error) => {
-      showStopUploadErrorDialog(error);
-    },
-    onQuit: () => {
-      const currentState = controller.getSnapshot().state;
-      if (!isCloseGuardActive(currentState)) {
-        isQuitting = true;
-        app.quit();
-        return;
-      }
-      showOrFocusMainWindow();
-      if (mainWindow !== null && !mainWindow.isDestroyed()) {
-        mainWindow.close();
-      }
-    },
-  });
-
-  mainWindow = createMainWindow();
-
-  app.on('activate', () => {
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
     showOrFocusMainWindow();
   });
-});
 
-app.on('before-quit', (event) => {
-  if (isQuitting) {
-    return;
-  }
-  const controller = hostController;
-  if (controller === null || !isCloseGuardActive(controller.getSnapshot().state)) {
-    isQuitting = true;
-    return;
-  }
-  event.preventDefault();
-  showOrFocusMainWindow();
-  if (mainWindow !== null && !mainWindow.isDestroyed()) {
-    mainWindow.close();
-  }
-});
+  void app.whenReady().then(() => {
+    const userDataDir = app.getPath('userData');
+    const configStore = new ConfigStore(userDataDir);
+    const secretStore = new SecretStore(userDataDir, createElectronSafeStorageAdapter());
 
-app.on('will-quit', (event) => {
-  if (shutdownCompleted) {
-    return;
-  }
-  if (shutdownInFlight) {
+    const controller = new HostController({
+      configStore,
+      secretStore,
+    });
+    hostController = controller;
+
+    ipcRegistration = registerIpcHandlers({
+      ipcMain,
+      dialog,
+      hostController: controller,
+      configStore,
+      secretStore,
+      getMainWindow: () => mainWindow,
+    });
+
+    trayController = createTrayController({
+      createTray: () => new Tray(loadTrayIcon()),
+      buildMenu: (template) => Menu.buildFromTemplate([...template]),
+      hostController: controller,
+      showWindow: showOrFocusMainWindow,
+      onStopAndUpload: async () => {
+        await controller.stopAndUpload();
+      },
+      onStopError: (error) => {
+        showStopUploadErrorDialog(error);
+      },
+      onQuit: () => {
+        const currentState = controller.getSnapshot().state;
+        if (!isCloseGuardActive(currentState)) {
+          isQuitting = true;
+          app.quit();
+          return;
+        }
+        showOrFocusMainWindow();
+        if (mainWindow !== null && !mainWindow.isDestroyed()) {
+          mainWindow.close();
+        }
+      },
+    });
+
+    mainWindow = createMainWindow();
+
+    app.on('activate', () => {
+      showOrFocusMainWindow();
+    });
+  });
+
+  app.on('before-quit', (event) => {
+    if (isQuitting) {
+      return;
+    }
+    const controller = hostController;
+    if (controller === null || !isCloseGuardActive(controller.getSnapshot().state)) {
+      isQuitting = true;
+      return;
+    }
     event.preventDefault();
-    return;
-  }
-  const controller = hostController;
-  if (controller === null) {
-    disposeRuntime();
-    shutdownCompleted = true;
-    return;
-  }
-  event.preventDefault();
-  shutdownInFlight = true;
-  void controller
-    .shutdownForQuit()
-    .catch(() => undefined)
-    .finally(() => {
+    showOrFocusMainWindow();
+    if (mainWindow !== null && !mainWindow.isDestroyed()) {
+      mainWindow.close();
+    }
+  });
+
+  app.on('will-quit', (event) => {
+    if (shutdownCompleted) {
+      return;
+    }
+    if (shutdownInFlight) {
+      event.preventDefault();
+      return;
+    }
+    const controller = hostController;
+    if (controller === null) {
       disposeRuntime();
       shutdownCompleted = true;
-      shutdownInFlight = false;
-      app.quit();
-    });
-});
+      return;
+    }
+    event.preventDefault();
+    shutdownInFlight = true;
+    void controller
+      .shutdownForQuit()
+      .catch(() => undefined)
+      .finally(() => {
+        disposeRuntime();
+        shutdownCompleted = true;
+        shutdownInFlight = false;
+        app.quit();
+      });
+  });
 
-app.on('window-all-closed', () => {
-  const active = hostController !== null && isCloseGuardActive(hostController.getSnapshot().state);
-  if (process.platform !== 'darwin' && !active) {
-    app.quit();
-  }
-});
+  app.on('window-all-closed', () => {
+    const active =
+      hostController !== null && isCloseGuardActive(hostController.getSnapshot().state);
+    if (process.platform !== 'darwin' && !active) {
+      app.quit();
+    }
+  });
+}

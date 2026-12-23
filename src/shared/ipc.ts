@@ -9,6 +9,7 @@ import { isWorldPassError } from './errors';
 import {
   LocalConfigSchema,
   SafeAbsoluteNonRootPathSchema,
+  SafePlayitSecretKeySchema,
   SnapshotIdSchema,
   WorldIdSchema,
   type LocalConfig,
@@ -341,7 +342,7 @@ export const WorldsSetSecretsRequestSchema = z
     worldId: WorldIdSchema,
     accessKeyId: z.string().trim().min(1).max(256),
     secretAccessKey: z.string().trim().min(1).max(512),
-    playitSecretKey: z.string().trim().min(1).max(512).nullable().optional(),
+    playitSecretKey: SafePlayitSecretKeySchema.nullable().optional(),
   })
   .strict();
 
@@ -361,26 +362,36 @@ export const WorldsExportInviteRequestSchema = z
   })
   .strict();
 
+function createSafeDialogStringSchema(maxLength: number, label: string) {
+  return z
+    .string()
+    .refine(
+      (value) => !CONTROL_CHARS_PATTERN.test(value),
+      `${label} must not contain NUL or newline characters`,
+    )
+    .pipe(z.string().min(1).max(maxLength));
+}
+
 export const DialogFileFilterSchema = z
   .object({
-    name: z.string().min(1),
-    extensions: z.array(z.string().min(1)).min(1),
+    name: createSafeDialogStringSchema(128, 'Filter name'),
+    extensions: z.array(createSafeDialogStringSchema(32, 'Filter extension')).min(1).max(32),
   })
   .strict();
 
 export const DialogPickDirectoryRequestSchema = z
   .object({
-    title: z.string().min(1).optional(),
-    defaultPath: z.string().min(1).optional(),
+    title: createSafeDialogStringSchema(256, 'Dialog title').optional(),
+    defaultPath: createSafeDialogStringSchema(4096, 'Dialog defaultPath').optional(),
   })
   .strict()
   .optional();
 
 export const DialogPickFileRequestSchema = z
   .object({
-    title: z.string().min(1).optional(),
-    defaultPath: z.string().min(1).optional(),
-    filters: z.array(DialogFileFilterSchema).optional(),
+    title: createSafeDialogStringSchema(256, 'Dialog title').optional(),
+    defaultPath: createSafeDialogStringSchema(4096, 'Dialog defaultPath').optional(),
+    filters: z.array(DialogFileFilterSchema).max(32).optional(),
   })
   .strict()
   .optional();

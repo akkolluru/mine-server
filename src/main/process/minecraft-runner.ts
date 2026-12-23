@@ -6,7 +6,8 @@
  */
 
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { ValidationError, WorldPassError } from '../../shared/errors';
@@ -21,6 +22,7 @@ export const DEFAULT_SERVER_JAR = 'server.jar';
 
 const MAX_LINE_BUFFER_CHARS = 65_536;
 const MAX_JAVA_PROBE_OUTPUT_BYTES = 65_536;
+const MAX_EULA_BYTES = 65_536;
 const TRUNCATED_LINE_SUFFIX = ' [TRUNCATED]';
 
 const ANSI_ESCAPE_PATTERN = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*[a-zA-Z]`, 'g');
@@ -290,6 +292,30 @@ export async function detectJava(
   );
 }
 
+async function statExistingEula(eulaPath: string): Promise<boolean> {
+  let stats: Awaited<ReturnType<typeof lstat>>;
+  try {
+    stats = await lstat(eulaPath);
+  } catch (error) {
+    if (isNodeError(error) && error.code === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    throw new ValidationError('Refusing to read/write non-regular or symlinked eula.txt');
+  }
+
+  if (stats.size > MAX_EULA_BYTES) {
+    throw new ValidationError(
+      `Refusing to read eula.txt exceeding maximum size of ${MAX_EULA_BYTES} bytes.`,
+    );
+  }
+
+  return true;
+}
+
 /**
  * Reads `<serverDir>/eula.txt` without modifying it and checks whether `eula=true`.
  */
@@ -300,6 +326,11 @@ export async function checkEula(serverDir: string): Promise<EulaStatus> {
   }
 
   const eulaPath = path.join(trimmedDir, 'eula.txt');
+  const exists = await statExistingEula(eulaPath);
+  if (!exists) {
+    return { accepted: false, exists: false };
+  }
+
   let contents: string;
   try {
     contents = await readFile(eulaPath, 'utf8');
@@ -336,46 +367,59 @@ export async function acceptEula(serverDir: string): Promise<void> {
   }
 
   const eulaPath = path.join(trimmedDir, 'eula.txt');
+  const exists = await statExistingEula(eulaPath);
+
   let existing: string | null = null;
-  try {
-    existing = await readFile(eulaPath, 'utf8');
-  } catch (error) {
-    if (!isNodeError(error) || error.code !== 'ENOENT') {
-      throw error;
+  if (exists) {
+    try {
+      existing = await readFile(eulaPath, 'utf8');
+    } catch (error) {
+      if (!isNodeError(error) || error.code !== 'ENOENT') {
+        throw error;
+      }
     }
   }
 
+  let nextContent: string;
   if (existing === null) {
     await mkdir(trimmedDir, { recursive: true });
-    await writeFile(eulaPath, '# Accepted via WorldPass\neula=true\n', 'utf8');
-    return;
-  }
+    nextContent = '# Accepted via WorldPass\neula=true\n';
+  } else {
+    const eol = existing.includes('\r\n') ? '\r\n' : '\n';
+    const lines = existing.split(/\r?\n/);
+    // Remove trailing empty element created by a trailing newline before rejoining.
+    if (lines.length > 0 && lines[lines.length - 1] === '') {
+      lines.pop();
+    }
 
-  const eol = existing.includes('\r\n') ? '\r\n' : '\n';
-  const lines = existing.split(/\r?\n/);
-  // Remove trailing empty element created by a trailing newline before rejoining.
-  if (lines.length > 0 && lines[lines.length - 1] === '') {
-    lines.pop();
-  }
-
-  let replaced = false;
-  const updatedLines = lines.map((line) => {
-    const trimmed = line.trim();
-    if (trimmed.length === 0 || trimmed.startsWith('#') || trimmed.startsWith('!')) {
+    let replaced = false;
+    const updatedLines = lines.map((line) => {
+      const trimmed = line.trim();
+      if (trimmed.length === 0 || trimmed.startsWith('#') || trimmed.startsWith('!')) {
+        return line;
+      }
+      if (/^eula\s*=/i.test(trimmed)) {
+        replaced = true;
+        return 'eula=true';
+      }
       return line;
-    }
-    if (/^eula\s*=/i.test(trimmed)) {
-      replaced = true;
-      return 'eula=true';
-    }
-    return line;
-  });
+    });
 
-  if (!replaced) {
-    updatedLines.push('eula=true');
+    if (!replaced) {
+      updatedLines.push('eula=true');
+    }
+
+    nextContent = `${updatedLines.join(eol)}${eol}`;
   }
 
-  await writeFile(eulaPath, `${updatedLines.join(eol)}${eol}`, 'utf8');
+  const tmpPath = path.join(trimmedDir, `eula.txt.tmp-${randomUUID()}`);
+  try {
+    await writeFile(tmpPath, nextContent, { encoding: 'utf8', flag: 'wx' });
+    await rename(tmpPath, eulaPath);
+  } catch (error) {
+    await unlink(tmpPath).catch(() => undefined);
+    throw error;
+  }
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {

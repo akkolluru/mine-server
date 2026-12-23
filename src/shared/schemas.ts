@@ -22,26 +22,48 @@ const WINDOWS_UNC_PREFIX_PATTERN = /^\\\\[^\\/]+\\[^\\/]+/;
 const MAX_LOCAL_PATH_LENGTH = 4096;
 const MAX_HEAP_MB = 131072;
 
-function isAbsoluteNonRootPath(value: string): boolean {
-  if (WINDOWS_DRIVE_ABS_PATTERN.test(value)) {
-    const rest = value.slice(2);
-    return !/^[\\/]+$/.test(rest);
+function hasAsciiControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
   }
+  return false;
+}
 
-  if (value.startsWith('\\\\')) {
+function isAbsoluteNonRootPath(value: string): boolean {
+  let rest: string;
+
+  if (WINDOWS_DRIVE_ABS_PATTERN.test(value)) {
+    rest = value.slice(2);
+  } else if (value.startsWith('\\\\')) {
     const match = WINDOWS_UNC_PREFIX_PATTERN.exec(value);
     if (match === null) {
       return false;
     }
-    const rest = value.slice(match[0].length);
-    return /^[\\/]+[^\\/]/.test(rest);
+    rest = value.slice(match[0].length);
+    if (rest.length === 0 || (rest[0] !== '\\' && rest[0] !== '/')) {
+      return false;
+    }
+  } else if (value.startsWith('/')) {
+    rest = value.slice(1);
+  } else {
+    return false;
   }
 
-  if (value.startsWith('/')) {
-    return !/^\/+$/.test(value);
+  const resolvedSegments: string[] = [];
+  for (const segment of rest.split(/[\\/]+/)) {
+    if (segment === '..') {
+      return false;
+    }
+    if (segment.length === 0 || segment === '.') {
+      continue;
+    }
+    resolvedSegments.push(segment);
   }
 
-  return false;
+  return resolvedSegments.length > 0;
 }
 
 function decodeBase64ByteLength(value: string): number | null {
@@ -107,6 +129,22 @@ export const SafeAbsoluteNonRootPathSchema = SafePathStringSchema.refine(
   isAbsoluteNonRootPath,
   'Path must be an absolute non-root directory path',
 );
+
+export const SafePlayitSecretKeySchema = z
+  .string()
+  .refine(
+    (value) => !hasAsciiControlChars(value),
+    'playitSecretKey must not contain control characters',
+  )
+  .pipe(
+    z
+      .string()
+      .trim()
+      .min(1)
+      .max(512)
+      .refine((value) => !/\s/.test(value), 'playitSecretKey must not contain whitespace')
+      .refine((value) => !value.startsWith('-'), 'playitSecretKey must not start with "-"'),
+  );
 
 // ---------------------------------------------------------------------------
 // 4.1 Primitives
@@ -249,7 +287,7 @@ export const InvitePayloadSchema = z.object({
   worldId: WorldIdSchema,
   worldDisplayName: z.string().min(1),
   r2: InviteR2ConfigSchema,
-  playitSecretKey: z.string().min(1).nullable().optional(),
+  playitSecretKey: SafePlayitSecretKeySchema.nullable().optional(),
   createdAt: IsoTimestampSchema,
 });
 

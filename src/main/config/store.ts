@@ -11,6 +11,7 @@ import { z } from 'zod';
 import {
   LocalConfigSchema,
   LocalWorldEntrySchema,
+  SafePlayitSecretKeySchema,
   SCHEMA_VERSION,
   SnapshotIdSchema,
   ValidationError,
@@ -25,6 +26,9 @@ const SECRETS_FILENAME = 'secrets.enc.json';
 const PRIVATE_FILE_MODE = 0o600;
 const UNSAFE_LINUX_STORAGE_BACKENDS = new Set(['basic_text', 'unknown']);
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const TRANSIENT_RENAME_ERROR_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const RENAME_MAX_ATTEMPTS = 4;
+const RENAME_BASE_DELAY_MS = 20;
 
 class AsyncSerialQueue {
   private tail: Promise<void> = Promise.resolve();
@@ -44,7 +48,7 @@ const SyncEpochSchema = z.number().int().min(0);
 export const WorldSecretsSchema = z.object({
   accessKeyId: z.string().min(1),
   secretAccessKey: z.string().min(1),
-  playitSecretKey: z.string().min(1).nullable().optional(),
+  playitSecretKey: SafePlayitSecretKeySchema.nullable().optional(),
 });
 
 export const EncryptedSecretsFileSchema = z.object({
@@ -121,13 +125,38 @@ export function createElectronSafeStorageAdapter(): SafeStorageAdapter {
   };
 }
 
+function getErrorCode(error: unknown): string | undefined {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === 'string' ? code : undefined;
+  }
+  return undefined;
+}
+
 function isEnoentError(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { code?: unknown }).code === 'ENOENT'
-  );
+  return getErrorCode(error) === 'ENOENT';
+}
+
+async function renameWithRetry(sourcePath: string, destPath: string): Promise<void> {
+  for (let attempt = 1; attempt <= RENAME_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      await rename(sourcePath, destPath);
+      return;
+    } catch (error) {
+      const code = getErrorCode(error);
+      if (
+        attempt >= RENAME_MAX_ATTEMPTS ||
+        code === undefined ||
+        !TRANSIENT_RENAME_ERROR_CODES.has(code)
+      ) {
+        throw error;
+      }
+      const delayMs = RENAME_BASE_DELAY_MS * 2 ** (attempt - 1);
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, delayMs);
+      });
+    }
+  }
 }
 
 function assertNonEmptyDir(userDataDir: string): string {
@@ -189,7 +218,7 @@ async function writeFileAtomic(filePath: string, content: string, mode?: number)
       await chmod(tempPath, mode);
     }
 
-    await rename(tempPath, filePath);
+    await renameWithRetry(tempPath, filePath);
 
     if (mode !== undefined && process.platform !== 'win32') {
       await chmod(filePath, mode);
@@ -210,6 +239,11 @@ function createDefaultConfig(): LocalConfig {
   };
 }
 
+export interface ConfigLoadRecoveryResult {
+  readonly config: LocalConfig;
+  readonly recoveredFromCorruptPath: string | null;
+}
+
 /**
  * Persists non-secret WorldPass client and per-world settings in `<userDataDir>/config.json`.
  */
@@ -228,6 +262,37 @@ export class ConfigStore {
   async load(): Promise<LocalConfig> {
     const loaded = await readValidatedJsonFile(this.configPath, LocalConfigSchema, CONFIG_FILENAME);
     return loaded ?? createDefaultConfig();
+  }
+
+  private async loadOrRecoverUnlocked(): Promise<ConfigLoadRecoveryResult> {
+    try {
+      const config = await this.load();
+      return { config, recoveredFromCorruptPath: null };
+    } catch (error) {
+      if (error instanceof ValidationError) {
+        const corruptPath = `${this.configPath}.corrupt-${Date.now()}`;
+        let recoveredFromCorruptPath: string | null = null;
+        try {
+          await renameWithRetry(this.configPath, corruptPath);
+          recoveredFromCorruptPath = corruptPath;
+        } catch {
+          // Leave recoveredFromCorruptPath as null if quarantine rename fails.
+        }
+        return {
+          config: createDefaultConfig(),
+          recoveredFromCorruptPath,
+        };
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Loads `config.json`, quarantining corrupt JSON/schema files to `config.json.corrupt-<timestamp>`
+   * and returning a fresh default config instead of permanently failing.
+   */
+  async loadOrRecover(): Promise<ConfigLoadRecoveryResult> {
+    return this.writeQueue.run(() => this.loadOrRecoverUnlocked());
   }
 
   private async writeConfigUnlocked(config: LocalConfig): Promise<LocalConfig> {
@@ -251,7 +316,7 @@ export class ConfigStore {
     const validEntry = parseWithSchema(LocalWorldEntrySchema, entry, 'world entry');
 
     return this.writeQueue.run(async () => {
-      const config = await this.load();
+      const { config } = await this.loadOrRecoverUnlocked();
 
       const existingIndex = config.worlds.findIndex(
         (world) => world.worldId === validEntry.worldId,
@@ -276,7 +341,7 @@ export class ConfigStore {
       worldId === null ? null : parseWithSchema(WorldIdSchema, worldId, 'worldId');
 
     return this.writeQueue.run(async () => {
-      const config = await this.load();
+      const { config } = await this.loadOrRecoverUnlocked();
 
       if (validWorldId !== null && !config.worlds.some((world) => world.worldId === validWorldId)) {
         throw new WorldPassError(
@@ -305,7 +370,7 @@ export class ConfigStore {
     const validEpoch = parseWithSchema(SyncEpochSchema, epoch, 'epoch');
 
     return this.writeQueue.run(async () => {
-      const config = await this.load();
+      const { config } = await this.loadOrRecoverUnlocked();
       const index = config.worlds.findIndex((world) => world.worldId === validWorldId);
       const existingWorld = config.worlds[index];
 
@@ -430,6 +495,10 @@ export class SecretStore {
       return null;
     }
 
+    if (!Object.hasOwn(file.worlds, validWorldId)) {
+      return null;
+    }
+
     const encodedCiphertext = file.worlds[validWorldId];
     if (encodedCiphertext === undefined) {
       return null;
@@ -526,7 +595,7 @@ export class SecretStore {
         throw error;
       }
 
-      if (file === null || file.worlds[validWorldId] === undefined) {
+      if (file === null || !Object.hasOwn(file.worlds, validWorldId)) {
         return;
       }
 

@@ -25,6 +25,7 @@ export interface DashboardViewProps {
   readonly onRetryUpload: () => void | Promise<void>;
   readonly onRequestForceTakeover: () => void;
   readonly onResetSession?: () => void | Promise<void>;
+  readonly onRefreshStatus?: () => void | Promise<void>;
   readonly onOpenForceKill?: () => void;
   readonly onOpenConflict?: () => void;
   readonly onOpenDrift?: () => void;
@@ -108,6 +109,7 @@ export function DashboardView({
   onRetryUpload,
   onRequestForceTakeover,
   onResetSession,
+  onRefreshStatus,
   onOpenForceKill,
   onOpenConflict,
   onOpenDrift,
@@ -366,12 +368,28 @@ export function DashboardView({
               : 'No world selected. Open Settings to configure a world or import a .worldpass invite.'}
           </p>
         </div>
-        <span
-          className={`dashboard-pill dashboard-pill--${badge.variant}`}
-          data-testid="dashboard-status-badge"
-        >
-          {badge.label}
-        </span>
+        <div className="dashboard-header-actions">
+          {onRefreshStatus !== undefined &&
+            activeWorld !== null &&
+            (snapshot.state === 'idle' || snapshot.state === 'error') && (
+              <button
+                type="button"
+                className="dashboard-btn dashboard-btn--compact"
+                disabled={busy}
+                onClick={() => {
+                  void onRefreshStatus();
+                }}
+              >
+                Refresh Status
+              </button>
+            )}
+          <span
+            className={`dashboard-pill dashboard-pill--${badge.variant}`}
+            data-testid="dashboard-status-badge"
+          >
+            {badge.label}
+          </span>
+        </div>
       </header>
 
       {snapshot.lastError !== null && (

@@ -1596,5 +1596,284 @@ describe('HostController', () => {
 
       controller.dispose();
     });
+
+    it('subscribes to lockManager.onLeaseRenewed, updates session lease & emits state, and unsubscribes on teardown', async () => {
+      const listeners = new Set<(lease: unknown) => void>();
+      let unsubscribeCalls = 0;
+      const proto = LockManager.prototype as unknown as {
+        onLeaseRenewed?: (listener: (lease: unknown) => void) => () => void;
+      };
+      const originalOnLeaseRenewed = proto.onLeaseRenewed;
+      proto.onLeaseRenewed = (listener: (lease: unknown) => void) => {
+        listeners.add(listener);
+        return () => {
+          unsubscribeCalls += 1;
+          listeners.delete(listener);
+        };
+      };
+
+      try {
+        const { controller } = await setupHarness();
+        const snapshots: HostControllerSnapshot[] = [];
+        controller.onStateChange((snap) => snapshots.push(snap));
+
+        await controller.startHosting();
+        expect(listeners.size).toBe(1);
+
+        const activeSession = (
+          controller as unknown as {
+            session: { lockManager: LockManager; lease: unknown } | null;
+          }
+        ).session;
+        expect(activeSession).not.toBeNull();
+        const currentLease = activeSession!.lockManager.getActiveLease();
+        expect(currentLease).not.toBeNull();
+
+        const snapshotCountBeforeRenewal = snapshots.length;
+        const renewedExpiresAt = '2026-05-01T12:15:00.000Z';
+        const renewedLease = {
+          ...currentLease!,
+          leaseExpiresAt: renewedExpiresAt,
+          updatedAt: '2026-05-01T12:13:00.000Z',
+        };
+
+        (
+          activeSession!.lockManager as unknown as { activeLease: typeof renewedLease }
+        ).activeLease = renewedLease;
+
+        for (const listener of [...listeners]) {
+          listener(renewedLease);
+        }
+
+        expect(activeSession!.lease).toEqual(renewedLease);
+        expect(snapshots.length).toBeGreaterThan(snapshotCountBeforeRenewal);
+        expect(snapshots[snapshots.length - 1]?.lock?.leaseExpiresAt).toBe(renewedExpiresAt);
+
+        await controller.stopAndUpload();
+        expect(unsubscribeCalls).toBe(1);
+        expect(listeners.size).toBe(0);
+
+        controller.dispose();
+      } finally {
+        if (originalOnLeaseRenewed === undefined) {
+          delete proto.onLeaseRenewed;
+        } else {
+          proto.onLeaseRenewed = originalOnLeaseRenewed;
+        }
+      }
+    });
+
+    it('guards cancelConflict() with cancelInFlight, detaches session/conflict before release, and preserves fenced state if fenced mid-cancel', async () => {
+      const now = () => new Date('2026-05-01T12:00:00.000Z');
+      const storage = new InMemoryStorageAdapter({ now });
+      const { controller, worldId, serverDir } = await setupHarness({ storage, now });
+
+      await writeFile(path.join(serverDir, 'world', 'level.dat'), 'local-data', 'utf8');
+      await seedCloudSnapshot({
+        storage,
+        worldId,
+        snapshotId: 'snap-conflict-1',
+        epoch: 1,
+        createdBy: 'Bob',
+        worldContent: 'cloud-data',
+      });
+
+      await controller.startHosting();
+      expect(controller.getSnapshot().state).toBe('conflict');
+
+      let releasePut!: () => void;
+      const putGate = new Promise<void>((resolve) => {
+        releasePut = resolve;
+      });
+      const origPut = storage.putObject.bind(storage);
+      storage.putObject = async (
+        key: string,
+        body: Uint8Array,
+        opts?: PutObjectOptions,
+      ): Promise<PutObjectResult> => {
+        if (key === getLockKey(worldId)) {
+          await putGate;
+        }
+        return origPut(key, body, opts);
+      };
+
+      const cancelPromise = controller.cancelConflict();
+      // Conflict and session must be detached immediately before awaiting release
+      expect(controller.getSnapshot().conflict).toBeNull();
+      expect(controller.getSnapshot().lock).toBeNull();
+
+      // Concurrent operations during cancelConflict must be rejected
+      await expect(controller.cancelConflict()).rejects.toMatchObject({
+        code: 'INVALID_STATE_TRANSITION',
+      });
+      await expect(controller.resolveConflict('keep_local')).rejects.toMatchObject({
+        code: 'INVALID_STATE_TRANSITION',
+      });
+      await expect(controller.startHosting()).rejects.toMatchObject({
+        code: 'INVALID_STATE_TRANSITION',
+      });
+      await expect(controller.resetFromErrorOrFenced()).rejects.toMatchObject({
+        code: 'INVALID_STATE_TRANSITION',
+      });
+
+      releasePut();
+      await cancelPromise;
+      expect(controller.getSnapshot().state).toBe('idle');
+
+      // Second scenario: fenced mid-cancel must NOT be overwritten to 'idle'
+      storage.putObject = async (
+        key: string,
+        body: Uint8Array,
+        opts?: PutObjectOptions,
+      ): Promise<PutObjectResult> => {
+        if (key === getLockKey(worldId)) {
+          const parsed = JSON.parse(Buffer.from(body).toString('utf8')) as { state?: string };
+          if (parsed.state === 'released') {
+            // Simulate fencing occurring concurrently while release() is awaited
+            (controller as unknown as { fenced: boolean; state: HostState }).fenced = true;
+            (controller as unknown as { fenced: boolean; state: HostState }).state = 'fenced';
+          }
+        }
+        return origPut(key, body, opts);
+      };
+
+      await controller.startHosting();
+      expect(controller.getSnapshot().state).toBe('conflict');
+
+      await controller.cancelConflict();
+      expect(controller.getSnapshot().state).toBe('fenced');
+
+      controller.dispose();
+    });
+
+    it('rejects resetFromErrorOrFenced() while stopAndUpload() is still in flight', async () => {
+      const { controller, runner } = await setupHarness();
+      await controller.startHosting();
+
+      let releaseStop!: () => void;
+      runner.stopGate = new Promise<void>((resolve) => {
+        releaseStop = resolve;
+      });
+
+      const stopPromise = controller.stopAndUpload();
+      await Promise.resolve();
+
+      // Even if fenced while stop is in flight, resetFromErrorOrFenced must reject
+      (controller as unknown as { fenced: boolean; state: HostState }).fenced = true;
+      (controller as unknown as { fenced: boolean; state: HostState }).state = 'fenced';
+
+      await expect(controller.resetFromErrorOrFenced()).rejects.toMatchObject({
+        code: 'INVALID_STATE_TRANSITION',
+      });
+
+      releaseStop();
+      runner.stopGate = null;
+      await expect(stopPromise).rejects.toMatchObject({ code: 'LOCK_LOST' });
+
+      // Once stopInFlight clears, reset succeeds
+      await controller.resetFromErrorOrFenced();
+      expect(controller.getSnapshot().state).toBe('idle');
+
+      controller.dispose();
+    });
+
+    it('proceeds to upload and emits PLAYIT_STOP_WARNING if playit.stop() throws during stopAndUpload()', async () => {
+      const { controller, playit } = await setupHarness();
+      const warnings: HostWarning[] = [];
+      controller.onWarning((w) => warnings.push(w));
+
+      await controller.startHosting();
+      playit.stop = async () => {
+        throw new Error('playit SIGTERM failed');
+      };
+
+      const result = await controller.stopAndUpload({ note: 'resilient upload' });
+      expect(result.entry.note).toBe('resilient upload');
+      expect(controller.getSnapshot().state).toBe('idle');
+      expect(warnings.some((w) => w.code === 'PLAYIT_STOP_WARNING')).toBe(true);
+
+      controller.dispose();
+    });
+
+    it('returns snapshot cleanly in refreshStatus() when getWorldSecrets() or createStorageAdapter() throws', async () => {
+      const { controller, configStore, secretStore, runner, playit, worldId } =
+        await setupHarness();
+
+      const origGetSecrets = secretStore.getWorldSecrets.bind(secretStore);
+      secretStore.getWorldSecrets = async () => {
+        throw new Error('keyring locked');
+      };
+      const snap1 = await controller.refreshStatus(worldId);
+      expect(snap1.worldId).toBe(worldId);
+      expect(snap1.lock).toBeNull();
+      secretStore.getWorldSecrets = origGetSecrets;
+
+      const controller2 = new HostController({
+        configStore,
+        secretStore,
+        runner,
+        playit,
+        createStorageAdapter: () => {
+          throw new Error('bad r2 endpoint');
+        },
+      });
+      const snap2 = await controller2.refreshStatus(worldId);
+      expect(snap2.worldId).toBe(worldId);
+      expect(snap2.latestMetadata).toBeNull();
+
+      controller.dispose();
+      controller2.dispose();
+    });
+
+    it('rejects swapped remote metadata.json and manifest.json with mismatched worldId', async () => {
+      const now = () => new Date('2026-05-01T12:00:00.000Z');
+      const storage = new InMemoryStorageAdapter({ now });
+      const { controller, worldId } = await setupHarness({ storage, now });
+
+      // Write metadata with wrong worldId under this world's key
+      const badMetadata = {
+        schemaVersion: SCHEMA_VERSION,
+        worldId: 'other-world',
+        displayName: 'Other World',
+        latestSnapshotId: null,
+        latestEpoch: 0,
+        driftFingerprint: null,
+        updatedAt: now().toISOString(),
+      };
+      await storage.putObject(
+        getMetadataKey(worldId),
+        Buffer.from(JSON.stringify(badMetadata), 'utf8'),
+      );
+
+      await expect(controller.startHosting()).rejects.toMatchObject({
+        code: 'VALIDATION_ERROR',
+      });
+      expect(controller.getSnapshot().state).toBe('error');
+      await controller.resetFromErrorOrFenced();
+
+      // Now write valid metadata, but mismatched manifest worldId
+      const goodMetadata = { ...badMetadata, worldId };
+      await storage.putObject(
+        getMetadataKey(worldId),
+        Buffer.from(JSON.stringify(goodMetadata), 'utf8'),
+      );
+      const badManifest = {
+        schemaVersion: SCHEMA_VERSION,
+        worldId: 'other-world',
+        snapshots: [],
+        updatedAt: now().toISOString(),
+      };
+      await storage.putObject(
+        getSnapshotManifestKey(worldId),
+        Buffer.from(JSON.stringify(badManifest), 'utf8'),
+      );
+
+      await expect(controller.startHosting()).rejects.toMatchObject({
+        code: 'VALIDATION_ERROR',
+      });
+      expect(controller.getSnapshot().state).toBe('error');
+
+      controller.dispose();
+    });
   });
 });

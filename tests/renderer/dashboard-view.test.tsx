@@ -24,6 +24,7 @@ function renderDashboard(overrides?: Partial<DashboardViewProps>) {
   const onRetryUpload = vi.fn();
   const onRequestForceTakeover = vi.fn();
   const onResetSession = vi.fn();
+  const onRefreshStatus = vi.fn();
   const onOpenForceKill = vi.fn();
   const onOpenConflict = vi.fn();
   const onOpenDrift = vi.fn();
@@ -39,6 +40,7 @@ function renderDashboard(overrides?: Partial<DashboardViewProps>) {
     onRetryUpload,
     onRequestForceTakeover,
     onResetSession,
+    onRefreshStatus,
     onOpenForceKill,
     onOpenConflict,
     onOpenDrift,
@@ -55,6 +57,7 @@ function renderDashboard(overrides?: Partial<DashboardViewProps>) {
       onRetryUpload,
       onRequestForceTakeover,
       onResetSession,
+      onRefreshStatus,
       onOpenForceKill,
       onOpenConflict,
       onOpenDrift,
@@ -426,5 +429,81 @@ describe('DashboardView', () => {
 
     unmount();
     expect(clearIntervalSpy).toHaveBeenCalled();
+  });
+
+  it('renders Refresh Status button in idle and error states when activeWorld is present and disables it when busy', () => {
+    const { callbacks, rerender } = renderDashboard({
+      snapshot: buildSnapshot({ state: 'idle' }),
+      busy: false,
+    });
+
+    const refreshBtn = screen.getByRole('button', { name: 'Refresh Status' });
+    expect(refreshBtn).toBeEnabled();
+    fireEvent.click(refreshBtn);
+    expect(callbacks.onRefreshStatus).toHaveBeenCalledTimes(1);
+
+    // Disabled when busy
+    rerender(
+      <DashboardView
+        snapshot={buildSnapshot({ state: 'error' })}
+        activeWorld={ACTIVE_WORLD}
+        clientId={LOCAL_CLIENT_ID}
+        lastSnapshotAtMs={Date.now()}
+        onStartHosting={callbacks.onStartHosting}
+        onStopHosting={callbacks.onStopHosting}
+        onRetryUpload={callbacks.onRetryUpload}
+        onRequestForceTakeover={callbacks.onRequestForceTakeover}
+        onRefreshStatus={callbacks.onRefreshStatus}
+        busy
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'Refresh Status' })).toBeDisabled();
+
+    // Hidden when activeWorld is null
+    rerender(
+      <DashboardView
+        snapshot={buildSnapshot({ state: 'idle' })}
+        activeWorld={null}
+        clientId={LOCAL_CLIENT_ID}
+        lastSnapshotAtMs={Date.now()}
+        onStartHosting={callbacks.onStartHosting}
+        onStopHosting={callbacks.onStopHosting}
+        onRetryUpload={callbacks.onRetryUpload}
+        onRequestForceTakeover={callbacks.onRequestForceTakeover}
+        onRefreshStatus={callbacks.onRefreshStatus}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'Refresh Status' })).not.toBeInTheDocument();
+
+    // Hidden when hosting or fenced
+    rerender(
+      <DashboardView
+        snapshot={buildSnapshot({ state: 'hosting' })}
+        activeWorld={ACTIVE_WORLD}
+        clientId={LOCAL_CLIENT_ID}
+        lastSnapshotAtMs={Date.now()}
+        onStartHosting={callbacks.onStartHosting}
+        onStopHosting={callbacks.onStopHosting}
+        onRetryUpload={callbacks.onRetryUpload}
+        onRequestForceTakeover={callbacks.onRequestForceTakeover}
+        onRefreshStatus={callbacks.onRefreshStatus}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'Refresh Status' })).not.toBeInTheDocument();
+
+    rerender(
+      <DashboardView
+        snapshot={buildSnapshot({ state: 'fenced' })}
+        activeWorld={ACTIVE_WORLD}
+        clientId={LOCAL_CLIENT_ID}
+        lastSnapshotAtMs={Date.now()}
+        onStartHosting={callbacks.onStartHosting}
+        onStopHosting={callbacks.onStopHosting}
+        onRetryUpload={callbacks.onRetryUpload}
+        onRequestForceTakeover={callbacks.onRequestForceTakeover}
+        onRefreshStatus={callbacks.onRefreshStatus}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'Refresh Status' })).not.toBeInTheDocument();
   });
 });

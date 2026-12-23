@@ -3,6 +3,25 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const fsHooks: {
+  onRename?: ((oldPath: string, newPath: string) => void) | undefined;
+} = {};
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    rename: async (
+      oldPath: Parameters<typeof actual.rename>[0],
+      newPath: Parameters<typeof actual.rename>[1],
+    ) => {
+      fsHooks.onRename?.(String(oldPath), String(newPath));
+      return actual.rename(oldPath, newPath);
+    },
+  };
+});
+
 import {
   ConfigStore,
   createElectronSafeStorageAdapter,
@@ -44,6 +63,7 @@ describe('ConfigStore & SecretStore', () => {
   }
 
   afterEach(async () => {
+    fsHooks.onRename = undefined;
     await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   });
 
@@ -217,6 +237,77 @@ describe('ConfigStore & SecretStore', () => {
         code: 'WORLD_NOT_CONFIGURED',
       });
       await expect(store.selectWorld('INVALID SLUG')).rejects.toBeInstanceOf(ValidationError);
+    });
+
+    it('recovers from corrupt config.json via loadOrRecover and mutating methods while load() still throws ValidationError', async () => {
+      const userDataDir = await createTempUserDataDir();
+      const store = new ConfigStore(userDataDir);
+
+      await writeFile(store.configPath, '{ corrupt json !!!', 'utf8');
+      await expect(store.load()).rejects.toBeInstanceOf(ValidationError);
+
+      const recovered = await store.loadOrRecover();
+      expect(LocalConfigSchema.safeParse(recovered.config).success).toBe(true);
+      expect(recovered.config.worlds).toEqual([]);
+      expect(recovered.recoveredFromCorruptPath).not.toBeNull();
+      expect(path.basename(recovered.recoveredFromCorruptPath!)).toMatch(
+        /^config\.json\.corrupt-\d+$/,
+      );
+
+      // Corrupt again with invalid schema, then verify upsertWorld recovers cleanly.
+      await writeFile(store.configPath, JSON.stringify({ schemaVersion: 999, worlds: [] }), 'utf8');
+      const upserted = await store.upsertWorld({
+        worldId: 'recovered-world',
+        displayName: 'Recovered',
+        serverDir: '/mc/recovered',
+      });
+      expect(upserted.worlds.map((w) => w.worldId)).toEqual(['recovered-world']);
+      expect((await store.load()).worlds.map((w) => w.worldId)).toEqual(['recovered-world']);
+    });
+
+    it('retries atomic rename on transient EPERM/EACCES/EBUSY errors', async () => {
+      const userDataDir = await createTempUserDataDir();
+      const store = new ConfigStore(userDataDir);
+
+      let failures = 0;
+      fsHooks.onRename = () => {
+        if (failures < 2) {
+          failures += 1;
+          const err = new Error('EBUSY: transient file lock') as NodeJS.ErrnoException;
+          err.code = failures === 1 ? 'EPERM' : 'EBUSY';
+          throw err;
+        }
+      };
+
+      const saved = await store.save({
+        schemaVersion: SCHEMA_VERSION,
+        clientId: 'client-retry',
+        displayName: 'Alex',
+        activeWorldId: null,
+        worlds: [],
+      });
+      expect(failures).toBe(2);
+      expect(await store.load()).toEqual(saved);
+
+      // Exhausting all 4 attempts must surface the error.
+      let persistentAttempts = 0;
+      fsHooks.onRename = () => {
+        persistentAttempts += 1;
+        const err = new Error('EACCES: persistent lock') as NodeJS.ErrnoException;
+        err.code = 'EACCES';
+        throw err;
+      };
+
+      await expect(
+        store.save({
+          schemaVersion: SCHEMA_VERSION,
+          clientId: 'client-retry-fail',
+          displayName: 'Alex',
+          activeWorldId: null,
+          worlds: [],
+        }),
+      ).rejects.toThrow(/EACCES/);
+      expect(persistentAttempts).toBe(4);
     });
   });
 
@@ -475,6 +566,45 @@ describe('ConfigStore & SecretStore', () => {
       expect(
         entriesAfterDelete.filter((name) => name.startsWith('secrets.enc.json.corrupt-')).length,
       ).toBeGreaterThanOrEqual(1);
+    });
+
+    it('avoids Object.prototype collisions for worldId="constructor" and rejects unsafe playitSecretKey', async () => {
+      const userDataDir = await createTempUserDataDir();
+      const secretStore = new SecretStore(userDataDir, createMockSafeStorage(true));
+
+      await secretStore.setWorldSecrets('other-world', {
+        accessKeyId: 'key-1',
+        secretAccessKey: 'secret-1',
+      });
+
+      // Must NOT resolve Object.prototype.constructor as a secret entry!
+      expect(await secretStore.getWorldSecrets('constructor')).toBeNull();
+      await expect(secretStore.deleteWorldSecrets('constructor')).resolves.toBeUndefined();
+
+      // Storing and reading an actual "constructor" worldId works safely.
+      await secretStore.setWorldSecrets('constructor', {
+        accessKeyId: 'ctor-key',
+        secretAccessKey: 'ctor-secret',
+        playitSecretKey: 'valid-playit-key',
+      });
+      expect(await secretStore.getWorldSecrets('constructor')).toEqual({
+        accessKeyId: 'ctor-key',
+        secretAccessKey: 'ctor-secret',
+        playitSecretKey: 'valid-playit-key',
+      });
+      await secretStore.deleteWorldSecrets('constructor');
+      expect(await secretStore.getWorldSecrets('constructor')).toBeNull();
+
+      // Unsafe playitSecretKey (CLI flag injection / whitespace / control chars) must be rejected.
+      for (const badKey of ['--secret_path=/etc/passwd', '-h', 'bad key', 'key\nval']) {
+        await expect(
+          secretStore.setWorldSecrets('smp-2026', {
+            accessKeyId: 'key-1',
+            secretAccessKey: 'secret-1',
+            playitSecretKey: badKey,
+          }),
+        ).rejects.toBeInstanceOf(ValidationError);
+      }
     });
   });
 });

@@ -1079,4 +1079,173 @@ describe('registerIpcHandlers', () => {
 
     reg.dispose();
   });
+
+  it('cleans up orphaned secrets on world removal, clears controller state on activeWorld/r2 change, uses loadOrRecover, and validates platform serverDir', async () => {
+    const dataDir = await makeTempDir('worldpass-ipc-iter3-');
+    const serverDirA = path.join(dataDir, 'server-a');
+    const serverDirB = path.join(dataDir, 'server-b');
+    await mkdir(serverDirA, { recursive: true });
+    await mkdir(serverDirB, { recursive: true });
+
+    const configStore = new ConfigStore(dataDir);
+    const secretStore = new SecretStore(dataDir, createFakeSafeStorage(true));
+    const ipcMain = new FakeIpcMain();
+    const mock = createMockHostController('idle');
+
+    const initialConfig: LocalConfig = {
+      schemaVersion: SCHEMA_VERSION,
+      clientId: 'client-iter3',
+      displayName: 'Host',
+      activeWorldId: 'world-a',
+      worlds: [
+        {
+          worldId: 'world-a',
+          displayName: 'World A',
+          serverDir: serverDirA,
+          r2: { accountId: 'acc-1', bucket: 'bucket-a' },
+        },
+        {
+          worldId: 'world-b',
+          displayName: 'World B',
+          serverDir: serverDirB,
+          r2: { accountId: 'acc-2', bucket: 'bucket-b' },
+        },
+      ],
+    };
+    await configStore.save(initialConfig);
+    await secretStore.setWorldSecrets('world-a', {
+      accessKeyId: 'ak-a',
+      secretAccessKey: 'sk-a',
+    });
+    await secretStore.setWorldSecrets('world-b', {
+      accessKeyId: 'ak-b',
+      secretAccessKey: 'sk-b',
+    });
+
+    // Attach loadOrRecover spy to verify config:get, config:save, and worlds:importInvite prefer it
+    const loadOrRecoverSpy = vi.fn(async () => ({
+      config: await configStore.load(),
+      recoveredFromCorruptPath: null,
+    }));
+    (
+      configStore as ConfigStore & {
+        loadOrRecover?: typeof loadOrRecoverSpy;
+      }
+    ).loadOrRecover = loadOrRecoverSpy;
+
+    const reg = registerIpcHandlers({
+      ipcMain,
+      dialog: {
+        showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })),
+      },
+      hostController: mock.controller,
+      configStore,
+      secretStore,
+      getMainWindow: () => null,
+    });
+
+    // 1. config:get uses loadOrRecover
+    const getRes = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configGet);
+    expect(getRes.ok).toBe(true);
+    expect(loadOrRecoverSpy).toHaveBeenCalledTimes(1);
+
+    // 2. config:save rejects non-absolute, cross-platform fake, and root serverDir
+    const rootDir = path.parse(serverDirA).root;
+    const fakeCrossPlatformDir =
+      process.platform === 'win32' ? '/unix/only/path' : 'C:\\fake\\windows\\path';
+    for (const badDir of ['relative/server', rootDir, fakeCrossPlatformDir]) {
+      const badSave = await ipcMain.invoke(IPC_CHANNELS.configSave, {
+        ...initialConfig,
+        worlds: [
+          {
+            ...initialConfig.worlds[0]!,
+            serverDir: badDir,
+          },
+        ],
+      });
+      expect(badSave.ok).toBe(false);
+      if (!badSave.ok) {
+        expect(badSave.error.code).toBe('VALIDATION_ERROR');
+      }
+    }
+
+    // 3. worlds:importInvite rejects root and cross-platform fake serverDir
+    const invitePayload: InvitePayload = {
+      schemaVersion: SCHEMA_VERSION,
+      worldId: 'world-c',
+      worldDisplayName: 'World C',
+      r2: {
+        accountId: 'acc-3',
+        bucket: 'bucket-c',
+        accessKeyId: 'ak-c',
+        secretAccessKey: 'sk-c',
+      },
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+    const inviteCode = await encodeInviteCode(invitePayload, 'passphrase-123');
+    for (const badDir of [rootDir, fakeCrossPlatformDir]) {
+      const badImport = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+        invite: inviteCode,
+        passphrase: 'passphrase-123',
+        serverDir: badDir,
+      });
+      expect(badImport.ok).toBe(false);
+      if (!badImport.ok) {
+        expect(badImport.error.code).toBe('VALIDATION_ERROR');
+      }
+    }
+
+    // 4. config:save changing active world's r2 config triggers clearWorldScopedState
+    vi.mocked(mock.controller.clearWorldScopedState!).mockClear();
+    const r2ChangeRes = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configSave, {
+      ...initialConfig,
+      worlds: [
+        {
+          ...initialConfig.worlds[0]!,
+          r2: { accountId: 'acc-1', bucket: 'bucket-a-new' },
+        },
+        initialConfig.worlds[1]!,
+      ],
+    });
+    expect(r2ChangeRes.ok).toBe(true);
+    expect(mock.controller.clearWorldScopedState).toHaveBeenCalledWith('world-a');
+
+    // 5. config:save removing world-b deletes its orphaned secrets
+    vi.mocked(mock.controller.clearWorldScopedState!).mockClear();
+    const removeWorldBRes = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configSave, {
+      ...initialConfig,
+      worlds: [
+        {
+          ...initialConfig.worlds[0]!,
+          r2: { accountId: 'acc-1', bucket: 'bucket-a-new' },
+        },
+      ],
+    });
+    expect(removeWorldBRes.ok).toBe(true);
+    expect(await secretStore.getWorldSecrets('world-b')).toBeNull();
+    expect(await secretStore.getWorldSecrets('world-a')).not.toBeNull();
+    expect(mock.controller.clearWorldScopedState).not.toHaveBeenCalled();
+
+    // 6. config:save deleting the last world (activeWorldId -> null) deletes secrets & clears controller state with null
+    const deleteLastRes = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configSave, {
+      ...initialConfig,
+      activeWorldId: null,
+      worlds: [],
+    });
+    expect(deleteLastRes.ok).toBe(true);
+    expect(await secretStore.getWorldSecrets('world-a')).toBeNull();
+    expect(mock.controller.clearWorldScopedState).toHaveBeenCalledWith(null);
+
+    // 7. worlds:importInvite uses loadOrRecover on valid serverDir
+    loadOrRecoverSpy.mockClear();
+    const goodImport = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+      invite: inviteCode,
+      passphrase: 'passphrase-123',
+      serverDir: serverDirA,
+    });
+    expect(goodImport.ok).toBe(true);
+    expect(loadOrRecoverSpy).toHaveBeenCalledTimes(1);
+
+    reg.dispose();
+  });
 });

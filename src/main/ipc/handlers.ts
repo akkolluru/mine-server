@@ -5,6 +5,7 @@
 
 import type { OpenDialogOptions, OpenDialogReturnValue } from 'electron';
 import { lstat, open } from 'node:fs/promises';
+import path from 'node:path';
 import type { z } from 'zod';
 import {
   ConfigSaveRequestSchema,
@@ -27,6 +28,7 @@ import {
   SnapshotsRestoreRequestSchema,
   SnapshotsSetPinnedRequestSchema,
   SnapshotsUpdateNoteRequestSchema,
+  ValidationError,
   WorldPassError,
   WorldsExportInviteRequestSchema,
   WorldsImportInviteRequestSchema,
@@ -113,6 +115,35 @@ export interface IpcHandlerDeps {
 
 export interface IpcHandlerRegistration {
   dispose(): void;
+}
+
+type ConfigStoreWithRecovery = ConfigStore & {
+  loadOrRecover?: () => Promise<{
+    readonly config: LocalConfig;
+    readonly recoveredFromCorruptPath: string | null;
+  }>;
+};
+
+async function loadConfigWithRecovery(configStore: ConfigStore): Promise<LocalConfig> {
+  const storeWithRecovery = configStore as ConfigStoreWithRecovery;
+  if (typeof storeWithRecovery.loadOrRecover === 'function') {
+    const result = await storeWithRecovery.loadOrRecover();
+    return result.config;
+  }
+  return await configStore.load();
+}
+
+function assertPlatformValidServerDir(serverDir: string): void {
+  const trimmed = serverDir.trim();
+  if (trimmed.length === 0 || !path.isAbsolute(trimmed)) {
+    throw new ValidationError(
+      `serverDir must be an absolute path on this platform: "${serverDir}".`,
+    );
+  }
+  const resolved = path.resolve(trimmed);
+  if (path.parse(resolved).root === resolved) {
+    throw new ValidationError(`serverDir must not be a filesystem root directory: "${serverDir}".`);
+  }
 }
 
 function defaultCreateStorageAdapter(
@@ -486,7 +517,7 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
   // -------------------------------------------------------------------------
 
   registerNoArg<LocalConfig>(IPC_CHANNELS.configGet, async () => {
-    return await deps.configStore.load();
+    return await loadConfigWithRecovery(deps.configStore);
   });
 
   registerValidated(
@@ -500,7 +531,10 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
           `Cannot save configuration while host controller is in state "${currentState}".`,
         );
       }
-      const existing = await deps.configStore.load();
+      for (const world of config.worlds) {
+        assertPlatformValidServerDir(world.serverDir);
+      }
+      const existing = await loadConfigWithRecovery(deps.configStore);
       const existingWorldsById = new Map(existing.worlds.map((world) => [world.worldId, world]));
       const sanitizedWorlds: LocalWorldEntry[] = config.worlds.map((world) => {
         const persisted = existingWorldsById.get(world.worldId);
@@ -525,7 +559,31 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
         clientId: existing.clientId,
         worlds: sanitizedWorlds,
       };
-      return await deps.configStore.save(sanitizedConfig);
+      const saved = await deps.configStore.save(sanitizedConfig);
+
+      const nextWorldIds = new Set(sanitizedConfig.worlds.map((world) => world.worldId));
+      for (const prevWorld of existing.worlds) {
+        if (!nextWorldIds.has(prevWorld.worldId)) {
+          await deps.secretStore.deleteWorldSecrets(prevWorld.worldId).catch(() => undefined);
+        }
+      }
+
+      const activeWorldChanged = sanitizedConfig.activeWorldId !== existing.activeWorldId;
+      let activeWorldR2Changed = false;
+      if (!activeWorldChanged && sanitizedConfig.activeWorldId !== null) {
+        const prevActive = existingWorldsById.get(sanitizedConfig.activeWorldId);
+        const nextActive = sanitizedConfig.worlds.find(
+          (world) => world.worldId === sanitizedConfig.activeWorldId,
+        );
+        activeWorldR2Changed =
+          prevActive?.r2?.accountId !== nextActive?.r2?.accountId ||
+          prevActive?.r2?.bucket !== nextActive?.r2?.bucket;
+      }
+      if (activeWorldChanged || activeWorldR2Changed) {
+        deps.hostController.clearWorldScopedState?.(sanitizedConfig.activeWorldId);
+      }
+
+      return saved;
     },
   );
 
@@ -580,6 +638,8 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
     IPC_CHANNELS.worldsImportInvite,
     WorldsImportInviteRequestSchema,
     async (req): Promise<IpcImportedWorldResult> => {
+      assertPlatformValidServerDir(req.serverDir);
+
       if (req.selectAfterImport === true) {
         const currentState = deps.hostController.getSnapshot().state;
         if (currentState !== 'idle' && currentState !== 'error') {
@@ -658,7 +718,7 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
         ? await decodeInviteCode(rawInvite, req.passphrase)
         : await decryptInvite(rawInvite, req.passphrase);
 
-      const existingConfig = await deps.configStore.load();
+      const existingConfig = await loadConfigWithRecovery(deps.configStore);
       const willSelect =
         req.selectAfterImport === true ||
         (req.selectAfterImport !== false && existingConfig.activeWorldId === null);

@@ -513,4 +513,87 @@ describe('SettingsView', () => {
     expect(saved.worlds[0]?.worldId).toBe('create-modded');
     expect(onConfigUpdated).toHaveBeenCalledWith(saved);
   });
+
+  it('clears stale credential and export <select> state when the selected world is removed', async () => {
+    const user = userEvent.setup();
+    const multiWorldConfig: LocalConfig = {
+      ...DEFAULT_TEST_CONFIG,
+      activeWorldId: 'survival-smp',
+      worlds: [
+        ...DEFAULT_TEST_CONFIG.worlds,
+        {
+          worldId: 'create-modded',
+          displayName: 'Create Modded',
+          serverDir: '/mc/create-modded',
+        },
+      ],
+    };
+    const mock = createMockWorldPass({ initialConfig: multiWorldConfig });
+    mock.mocks.configSaveConfig.mockImplementation(async (cfg: LocalConfig) => ({
+      ok: true,
+      data: cfg,
+    }));
+
+    let latestConfig: LocalConfig = multiWorldConfig;
+    const onConfigUpdated = vi.fn((cfg: LocalConfig) => {
+      latestConfig = cfg;
+    });
+
+    const { rerender } = render(
+      <SettingsView config={multiWorldConfig} onConfigUpdated={onConfigUpdated} />,
+    );
+
+    // Explicitly select 'create-modded' in Credentials dropdown
+    const credSelect = screen.getByLabelText('Target World') as HTMLSelectElement;
+    await user.selectOptions(credSelect, 'create-modded');
+    expect(credSelect.value).toBe('create-modded');
+
+    // Explicitly select 'create-modded' in Export dropdown
+    await user.click(screen.getByRole('tab', { name: '.worldpass Invite Export' }));
+    const exportSelect = screen.getByLabelText('World to Export') as HTMLSelectElement;
+    await user.selectOptions(exportSelect, 'create-modded');
+    expect(exportSelect.value).toBe('create-modded');
+
+    // Switch back to Profile & Worlds and remove 'create-modded'
+    await user.click(screen.getByRole('tab', { name: 'Profile & Worlds' }));
+    const removeButtons = screen.getAllByRole('button', { name: 'Remove' });
+    await user.click(removeButtons[1]!);
+    await user.click(screen.getByRole('button', { name: 'Confirm Remove' }));
+
+    await waitFor(() => {
+      expect(onConfigUpdated).toHaveBeenCalledTimes(1);
+    });
+
+    rerender(<SettingsView config={latestConfig} onConfigUpdated={onConfigUpdated} />);
+
+    // Both selects must now fall back to 'survival-smp' instead of holding stale 'create-modded'
+    expect((screen.getByLabelText('Target World') as HTMLSelectElement).value).toBe('survival-smp');
+
+    await user.click(screen.getByRole('tab', { name: '.worldpass Invite Export' }));
+    expect((screen.getByLabelText('World to Export') as HTMLSelectElement).value).toBe(
+      'survival-smp',
+    );
+  });
+
+  it('invokes onSecretsUpdated when worlds.setSecrets succeeds', async () => {
+    const user = userEvent.setup();
+    createMockWorldPass({ initialConfig: DEFAULT_TEST_CONFIG });
+    const onSecretsUpdated = vi.fn();
+
+    render(
+      <SettingsView
+        config={DEFAULT_TEST_CONFIG}
+        onConfigUpdated={vi.fn()}
+        onSecretsUpdated={onSecretsUpdated}
+      />,
+    );
+
+    await user.type(screen.getByLabelText('R2 Access Key ID'), 'key-123');
+    await user.type(screen.getByLabelText('R2 Secret Access Key'), 'secret-456');
+    await user.click(screen.getByRole('button', { name: 'Save Credentials' }));
+
+    await waitFor(() => {
+      expect(onSecretsUpdated).toHaveBeenCalledWith('survival-smp');
+    });
+  });
 });

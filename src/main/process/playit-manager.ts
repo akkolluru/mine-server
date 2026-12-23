@@ -162,7 +162,21 @@ function normalizeSecretKey(secretKey?: string | null): string | null {
     return null;
   }
   const trimmed = secretKey.trim();
-  return trimmed.length > 0 ? trimmed : null;
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (trimmed.startsWith('-')) {
+    throw new ValidationError('playit secret key must not start with "-".');
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) {
+      throw new ValidationError(
+        'playit secret key must not contain whitespace or control characters.',
+      );
+    }
+  }
+  return trimmed;
 }
 
 function toErrorMessage(error: unknown): string {

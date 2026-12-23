@@ -38,6 +38,7 @@ import {
   parseLevelName,
   validateArchiveSafety,
   validateEntryPath,
+  validateLevelName,
 } from '../../src/main/sync/archive';
 
 const tempDirs: string[] = [];
@@ -668,5 +669,103 @@ describe('archive engine', () => {
     ).rejects.toSatisfy(
       (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
     );
+  });
+
+  it('tightens validateLevelName and rejects symlink, non-regular, or oversized server.properties', async () => {
+    for (const badLevel of [
+      '',
+      '.',
+      '..',
+      '.hidden',
+      'world.',
+      'world ',
+      'a/b',
+      'a\\b',
+      'bad:name',
+      'bad\x07name',
+      'CON',
+      'nul.txt',
+      'mods',
+      'plugins',
+      'whitelist.json',
+      'ops.json',
+      'server.jar',
+      'eula.txt',
+      'server.properties',
+      'world.bak-2026',
+      'evil.sh',
+      'evil.jar',
+    ]) {
+      expect(() => validateLevelName(badLevel), badLevel).toThrowError();
+    }
+
+    const dir = await makeTempDir();
+    const external = await makeTempDir();
+    const externalProps = path.join(external, 'external.properties');
+    await writeFile(externalProps, 'level-name=world\n');
+
+    // Symlink server.properties must be rejected by parseLevelName and extractSnapshotArchive.
+    await symlink(externalProps, path.join(dir, 'server.properties'));
+    await expect(parseLevelName(dir)).rejects.toSatisfy(
+      (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+    );
+
+    const archivePath = path.join(external, 'valid.tar.gz');
+    await writeSyntheticTarGz(archivePath, [{ path: 'world/level.dat', body: 'ok' }]);
+    await expect(extractSnapshotArchive(archivePath, dir)).rejects.toSatisfy(
+      (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+    );
+
+    // Non-regular (directory) server.properties must be rejected.
+    await rm(path.join(dir, 'server.properties'), { force: true });
+    await mkdir(path.join(dir, 'server.properties'));
+    await expect(parseLevelName(dir)).rejects.toSatisfy(
+      (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+    );
+
+    // Oversized (>256 KiB) server.properties must be rejected.
+    await rm(path.join(dir, 'server.properties'), { recursive: true, force: true });
+    await writeFile(path.join(dir, 'server.properties'), 'a'.repeat(256 * 1024 + 1));
+    await expect(parseLevelName(dir)).rejects.toSatisfy(
+      (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+    );
+  });
+
+  it('blocks top-level directory clobbering even when server.properties is absent', async () => {
+    const dir = await makeTempDir();
+    const emptyTargetDir = await makeTempDir();
+
+    const badTopLevelDirs = [
+      'server.jar/evil.dat',
+      'eula.txt/evil.dat',
+      'server.properties/evil.dat',
+      'whitelist.json/evil.dat',
+      'ops.json/evil.dat',
+      'world.bak-2026-01-01/level.dat',
+      'payload.sh/run.dat',
+      'payload.jar/run.dat',
+    ];
+
+    for (const [index, entryPath] of badTopLevelDirs.entries()) {
+      const archivePath = path.join(dir, `clobber-${index}.tar.gz`);
+      await writeSyntheticTarGz(archivePath, [{ path: entryPath, body: 'x' }]);
+      await expect(
+        extractSnapshotArchive(archivePath, emptyTargetDir),
+        entryPath,
+      ).rejects.toSatisfy(
+        (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+      );
+    }
+  });
+
+  it('enforces strict: true on tar.list and tar.extract to reject corrupt archives', async () => {
+    const dir = await makeTempDir();
+    const targetDir = await makeTempDir();
+    const corruptArchive = path.join(dir, 'corrupt.tar.gz');
+
+    await writeFile(corruptArchive, Buffer.from('not-a-valid-gzip-or-tar-stream', 'utf8'));
+
+    await expect(validateArchiveSafety(corruptArchive)).rejects.toThrow();
+    await expect(extractSnapshotArchive(corruptArchive, targetDir)).rejects.toThrow();
   });
 });

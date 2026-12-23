@@ -4,6 +4,9 @@ import {
   AES_GCM_IV_LEN,
   AES_GCM_TAG_LEN,
   DEFAULT_STORAGE_TIMEOUT_MS,
+  DialogFileFilterSchema,
+  DialogPickDirectoryRequestSchema,
+  DialogPickFileRequestSchema,
   DriftFingerprintSchema,
   DriftModEntrySchema,
   EpochSchema,
@@ -31,6 +34,7 @@ import {
   R2AccountIdSchema,
   R2BucketSchema,
   SafeAbsoluteNonRootPathSchema,
+  SafePlayitSecretKeySchema,
   SCHEMA_VERSION,
   SCRYPT_BOUNDS,
   SCRYPT_PARAMS,
@@ -617,11 +621,21 @@ describe('LocalConfigSchema', () => {
       'java',
       '/',
       '///',
+      '/.',
+      '/..',
+      '/foo/..',
+      '/foo/../bar',
       'C:\\',
       'C:/',
+      'C:\\.',
+      'C:\\..',
+      'C:/foo/..',
       'C:relative',
       '\\\\server\\share',
       '\\\\server\\share\\',
+      '\\\\server\\share\\.',
+      '\\\\server\\share\\..',
+      '\\\\server\\share\\a\\..\\b',
       '/srv/mc\0',
       '/srv/mc\n',
       '/srv/mc\r',
@@ -838,5 +852,117 @@ describe('IPC schemas and error serialization', () => {
     expect(serializedUnknown.code).toBe('INTERNAL_ERROR');
     expect(serializedUnknown.message).not.toContain('ultra-secret');
     expect(serializedUnknown.message).not.toContain('abc123XYZ');
+  });
+
+  it('hardens SafePlayitSecretKeySchema against CLI flag injection, whitespace, and control chars', () => {
+    expect(SafePlayitSecretKeySchema.safeParse('playit_secret_123')).toMatchObject({
+      success: true,
+      data: 'playit_secret_123',
+    });
+    expect(SafePlayitSecretKeySchema.safeParse('  playit-key-abc  ')).toMatchObject({
+      success: true,
+      data: 'playit-key-abc',
+    });
+
+    for (const badKey of [
+      '',
+      '   ',
+      '-h',
+      '--secret_path=/etc/passwd',
+      '  --help  ',
+      'key with spaces',
+      'key\twith\ttab',
+      'key\nnewline',
+      'key\rreturn',
+      'key\0null',
+      'key\x1fctrl',
+      'key\x7fdel',
+      'a'.repeat(513),
+    ]) {
+      expect(SafePlayitSecretKeySchema.safeParse(badKey).success, badKey).toBe(false);
+      expect(
+        InvitePayloadSchema.safeParse({
+          schemaVersion: 1,
+          worldId: 'smp-2026',
+          worldDisplayName: 'SMP',
+          r2: {
+            accountId: 'acc-1',
+            bucket: 'worldpass-bucket',
+            accessKeyId: 'key',
+            secretAccessKey: 'secret',
+          },
+          playitSecretKey: badKey,
+          createdAt: ISO_UTC,
+        }).success,
+        badKey,
+      ).toBe(false);
+      expect(
+        WorldsSetSecretsRequestSchema.safeParse({
+          worldId: 'smp-2026',
+          accessKeyId: 'key',
+          secretAccessKey: 'secret',
+          playitSecretKey: badKey,
+        }).success,
+        badKey,
+      ).toBe(false);
+    }
+  });
+
+  it('hardens dialog:pickDirectory and dialog:pickFile schemas with bounds and control-char checks', () => {
+    expect(
+      DialogPickDirectoryRequestSchema.safeParse({
+        title: 'Choose server directory',
+        defaultPath: '/srv/mc',
+      }).success,
+    ).toBe(true);
+    expect(
+      DialogPickFileRequestSchema.safeParse({
+        title: 'Choose JAR',
+        defaultPath: '/srv/mc',
+        filters: [{ name: 'JAR Archives', extensions: ['jar'] }],
+      }).success,
+    ).toBe(true);
+
+    // Reject control chars and over-length strings
+    expect(DialogPickDirectoryRequestSchema.safeParse({ title: 'bad\0title' }).success).toBe(false);
+    expect(DialogPickDirectoryRequestSchema.safeParse({ title: 'bad\ntitle' }).success).toBe(false);
+    expect(DialogPickDirectoryRequestSchema.safeParse({ title: 'bad\rtitle' }).success).toBe(false);
+    expect(DialogPickDirectoryRequestSchema.safeParse({ title: 'a'.repeat(257) }).success).toBe(
+      false,
+    );
+    expect(
+      DialogPickDirectoryRequestSchema.safeParse({ defaultPath: 'a'.repeat(4097) }).success,
+    ).toBe(false);
+    expect(DialogPickDirectoryRequestSchema.safeParse({ defaultPath: '/srv\n/mc' }).success).toBe(
+      false,
+    );
+
+    // File filters bounds and control-char checks
+    expect(
+      DialogFileFilterSchema.safeParse({ name: 'a'.repeat(129), extensions: ['jar'] }).success,
+    ).toBe(false);
+    expect(
+      DialogFileFilterSchema.safeParse({ name: 'bad\nname', extensions: ['jar'] }).success,
+    ).toBe(false);
+    expect(
+      DialogFileFilterSchema.safeParse({ name: 'JAR', extensions: ['a'.repeat(33)] }).success,
+    ).toBe(false);
+    expect(DialogFileFilterSchema.safeParse({ name: 'JAR', extensions: ['jar\0'] }).success).toBe(
+      false,
+    );
+    expect(
+      DialogFileFilterSchema.safeParse({
+        name: 'Too Many Exts',
+        extensions: Array.from({ length: 33 }, (_, i) => `e${i}`),
+      }).success,
+    ).toBe(false);
+    expect(
+      DialogPickFileRequestSchema.safeParse({
+        filters: Array.from({ length: 33 }, (_, i) => ({
+          name: `Filter ${i}`,
+          extensions: ['txt'],
+        })),
+      }).success,
+    ).toBe(false);
   });
 });

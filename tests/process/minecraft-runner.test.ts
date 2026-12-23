@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -819,6 +819,40 @@ describe('MinecraftRunner', () => {
         child.emitExit(0, null);
         await stopPromise;
       }
+    });
+
+    it('rejects symlinked, non-regular, and oversized eula.txt in checkEula() and acceptEula()', async () => {
+      const outsideTarget = path.join(serverDir, 'outside-target.txt');
+      await writeFile(outsideTarget, 'sensitive-data\n', 'utf8');
+
+      // 1. Symlinked eula.txt
+      const eulaPath = path.join(serverDir, 'eula.txt');
+      await rm(eulaPath, { force: true });
+      await symlink(outsideTarget, eulaPath);
+
+      await expect(checkEula(serverDir)).rejects.toThrow(ValidationError);
+      await expect(acceptEula(serverDir)).rejects.toThrow(ValidationError);
+      // Symlink target must remain untouched
+      expect(await readFile(outsideTarget, 'utf8')).toBe('sensitive-data\n');
+      await rm(eulaPath, { force: true });
+
+      // 2. Non-regular eula.txt (directory)
+      await mkdir(eulaPath);
+      await expect(checkEula(serverDir)).rejects.toThrow(ValidationError);
+      await expect(acceptEula(serverDir)).rejects.toThrow(ValidationError);
+      await rm(eulaPath, { recursive: true, force: true });
+
+      // 3. Oversized eula.txt (> 65_536 bytes)
+      await writeFile(eulaPath, 'eula=true\n' + 'A'.repeat(66_000), 'utf8');
+      await expect(checkEula(serverDir)).rejects.toThrow(ValidationError);
+      await expect(acceptEula(serverDir)).rejects.toThrow(ValidationError);
+      await rm(eulaPath, { force: true });
+
+      // 4. Atomic acceptEula writes cleanly with no leftover temp files
+      await acceptEula(serverDir);
+      expect(await checkEula(serverDir)).toEqual({ accepted: true, exists: true });
+      const entries = await readdir(serverDir);
+      expect(entries.filter((name) => name.startsWith('eula.txt.tmp-'))).toEqual([]);
     });
   });
 });

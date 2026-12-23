@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
-import type { IpcHostState, LocalWorldEntry } from '../../shared';
+import type { IpcHostState, LocalConfig, LocalWorldEntry } from '../../shared';
 import { AppShell } from './components/AppShell';
 import { Sidebar } from './components/Sidebar';
 import {
@@ -28,6 +28,7 @@ const ACTIVE_SESSION_STATES: ReadonlySet<IpcHostState> = new Set<IpcHostState>([
   'stopping',
   'uploading',
   'upload_failed',
+  'fenced',
 ]);
 
 export function App(): ReactElement {
@@ -97,7 +98,7 @@ export function App(): ReactElement {
   }, []);
 
   const worlds: readonly LocalWorldEntry[] = config?.worlds ?? EMPTY_WORLDS;
-  const activeWorldId = config?.activeWorldId ?? snapshot.worldId;
+  const activeWorldId = config !== null ? config.activeWorldId : snapshot.worldId;
   const activeWorld = useMemo<LocalWorldEntry | null>(() => {
     if (activeWorldId === null) {
       return null;
@@ -111,6 +112,8 @@ export function App(): ReactElement {
   const sessionActive = ACTIVE_SESSION_STATES.has(snapshot.state);
 
   const configActiveWorldId = config?.activeWorldId ?? null;
+  const prevSnapshotStateRef = useRef<IpcHostState>(snapshot.state);
+  const hasRemoteLock = snapshot.lock !== null;
 
   useEffect(() => {
     if (configActiveWorldId === null) {
@@ -120,6 +123,81 @@ export function App(): ReactElement {
       .refreshStatus({ worldId: configActiveWorldId })
       .catch(() => undefined);
   }, [configActiveWorldId]);
+
+  useEffect(() => {
+    const previousState = prevSnapshotStateRef.current;
+    prevSnapshotStateRef.current = snapshot.state;
+
+    if (previousState !== 'idle' && snapshot.state === 'idle' && activeWorldId !== null) {
+      void window.worldpass.host.refreshStatus({ worldId: activeWorldId }).catch(() => undefined);
+    }
+  }, [snapshot.state, activeWorldId]);
+
+  useEffect(() => {
+    if (snapshot.state !== 'idle' || !hasRemoteLock || activeWorldId === null) {
+      return;
+    }
+    const intervalId = window.setInterval(() => {
+      void window.worldpass.host.refreshStatus({ worldId: activeWorldId }).catch(() => undefined);
+    }, 30_000);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [snapshot.state, hasRemoteLock, activeWorldId]);
+
+  const handleRefreshStatus = useCallback(async () => {
+    if (activeWorldId === null) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await window.worldpass.host.refreshStatus({ worldId: activeWorldId });
+      if (!result.ok) {
+        notify(result.error.message);
+      }
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }, [activeWorldId, notify]);
+
+  const handleConfigUpdated = useCallback(
+    (nextConfig: LocalConfig) => {
+      const prevActiveWorld =
+        config?.activeWorldId !== null && config?.activeWorldId !== undefined
+          ? (config.worlds.find((world) => world.worldId === config.activeWorldId) ?? null)
+          : null;
+      const nextActiveWorld =
+        nextConfig.activeWorldId !== null
+          ? (nextConfig.worlds.find((world) => world.worldId === nextConfig.activeWorldId) ?? null)
+          : null;
+
+      setConfig(nextConfig);
+
+      if (
+        nextActiveWorld !== null &&
+        nextActiveWorld.worldId === prevActiveWorld?.worldId &&
+        (nextActiveWorld.r2?.accountId !== prevActiveWorld.r2?.accountId ||
+          nextActiveWorld.r2?.bucket !== prevActiveWorld.r2?.bucket)
+      ) {
+        void window.worldpass.host
+          .refreshStatus({ worldId: nextActiveWorld.worldId })
+          .catch(() => undefined);
+      }
+    },
+    [config, setConfig],
+  );
+
+  const handleSecretsUpdated = useCallback(
+    (worldId: string) => {
+      if (worldId !== activeWorldId) {
+        return;
+      }
+      void window.worldpass.host.refreshStatus({ worldId }).catch(() => undefined);
+    },
+    [activeWorldId],
+  );
 
   const handleSelectWorld = useCallback(
     async (worldId: string) => {
@@ -428,6 +506,7 @@ export function App(): ReactElement {
             onRetryUpload={handleRetryUpload}
             onRequestForceTakeover={() => setTakeoverModalOpen(true)}
             onResetSession={handleResetSession}
+            onRefreshStatus={handleRefreshStatus}
             onOpenForceKill={() => setForceKillDismissed(false)}
             onOpenConflict={() => setConflictDismissed(false)}
             onOpenDrift={() => {
@@ -463,7 +542,8 @@ export function App(): ReactElement {
         {activeView === 'settings' && (
           <SettingsView
             config={config}
-            onConfigUpdated={setConfig}
+            onConfigUpdated={handleConfigUpdated}
+            onSecretsUpdated={handleSecretsUpdated}
             onNotify={notify}
             disabled={sessionActive || restoringSnapshot}
           />

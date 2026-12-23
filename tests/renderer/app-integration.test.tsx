@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../src/renderer/src/App';
 import { EMPTY_HOST_SNAPSHOT } from '../../src/renderer/src/types';
 import { createMockWorldPass, DEFAULT_TEST_CONFIG } from './mock-worldpass';
@@ -609,4 +609,216 @@ describe('App integration', () => {
     expect(await screen.findByText('R2 credentials missing')).toBeInTheDocument();
     expect(screen.queryByTestId('drift-warning-modal')).not.toBeInTheDocument();
   });
+
+  it('clears activeWorldId to null when deleting the last world instead of falling back to stale snapshot.worldId', async () => {
+    const handle = createMockWorldPass({
+      initialSnapshot: {
+        ...EMPTY_HOST_SNAPSHOT,
+        state: 'idle',
+        worldId: 'survival-smp',
+      },
+    });
+    handle.mocks.configSaveConfig.mockImplementationOnce(async (cfg) => ({
+      ok: true,
+      data: cfg,
+    }));
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByRole('heading', { name: 'Survival SMP' })).toBeInTheDocument();
+
+    // Navigate to Settings and remove the last remaining world
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    await user.click(screen.getByRole('button', { name: 'Remove' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm Remove' }));
+
+    await waitFor(() => {
+      expect(handle.mocks.configSaveConfig).toHaveBeenCalledTimes(1);
+    });
+
+    // Navigate back to Dashboard — must show No World Selected, not stale Survival SMP
+    await user.click(screen.getByRole('button', { name: 'Dashboard' }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'No World Selected' }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Start Hosting' })).toBeDisabled();
+  });
+
+  it('disables Sidebar world switching and Settings forms while fenced', async () => {
+    const handle = createMockWorldPass();
+    const user = userEvent.setup();
+    render(<App />);
+
+    await screen.findByRole('heading', { name: 'Survival SMP' });
+
+    act(() => {
+      handle.emitStateChange({
+        ...EMPTY_HOST_SNAPSHOT,
+        state: 'fenced',
+        worldId: 'survival-smp',
+      });
+    });
+
+    expect(screen.getByLabelText('Active World')).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(screen.getByLabelText('Display Name')).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Save Profile' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Add World' })).toBeDisabled();
+  });
+
+  it('triggers host.refreshStatus when transitioning from non-idle back to idle and via manual Refresh Status button', async () => {
+    const handle = createMockWorldPass();
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledWith({ worldId: 'survival-smp' });
+    });
+    handle.mocks.hostRefreshStatus.mockClear();
+
+    // Transition into fenced, then back to idle (e.g. after reset)
+    act(() => {
+      handle.emitStateChange({
+        ...EMPTY_HOST_SNAPSHOT,
+        state: 'fenced',
+        worldId: 'survival-smp',
+      });
+    });
+    expect(handle.mocks.hostRefreshStatus).not.toHaveBeenCalled();
+
+    act(() => {
+      handle.emitStateChange({
+        ...EMPTY_HOST_SNAPSHOT,
+        state: 'idle',
+        worldId: 'survival-smp',
+      });
+    });
+
+    await waitFor(() => {
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledTimes(1);
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledWith({ worldId: 'survival-smp' });
+    });
+
+    handle.mocks.hostRefreshStatus.mockClear();
+
+    // Manual Refresh Status button on Dashboard
+    await user.click(screen.getByRole('button', { name: 'Refresh Status' }));
+    await waitFor(() => {
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledTimes(1);
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledWith({ worldId: 'survival-smp' });
+    });
+  });
+
+  it('polls host.refreshStatus every 30s while a friend is hosting and cleans up when lock clears', async () => {
+    vi.useFakeTimers();
+    try {
+      const handle = createMockWorldPass({
+        initialSnapshot: {
+          ...EMPTY_HOST_SNAPSHOT,
+          state: 'idle',
+          worldId: 'survival-smp',
+          lock: {
+            ownerId: 'client-friend',
+            ownerName: 'Rohan',
+            epoch: 5,
+            leaseExpiresAt: '2026-12-23T10:02:00Z',
+            state: 'hosting',
+            serverDateIso: '2026-12-23T10:00:00Z',
+          },
+        },
+      });
+
+      const { unmount } = render(<App />);
+
+      // Flush initial async state/config load
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledWith({ worldId: 'survival-smp' });
+      handle.mocks.hostRefreshStatus.mockClear();
+
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledTimes(1);
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledWith({ worldId: 'survival-smp' });
+
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledTimes(2);
+
+      // Clear lock -> polling must stop
+      act(() => {
+        handle.emitStateChange({
+          ...EMPTY_HOST_SNAPSHOT,
+          state: 'idle',
+          worldId: 'survival-smp',
+          lock: null,
+        });
+      });
+
+      handle.mocks.hostRefreshStatus.mockClear();
+      await act(async () => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(handle.mocks.hostRefreshStatus).not.toHaveBeenCalled();
+
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('triggers host.refreshStatus when updating active world R2 config or secrets in Settings', async () => {
+    const handle = createMockWorldPass();
+    handle.mocks.configSaveConfig.mockImplementation(async (cfg) => ({
+      ok: true,
+      data: cfg,
+    }));
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledWith({ worldId: 'survival-smp' });
+    });
+    handle.mocks.hostRefreshStatus.mockClear();
+
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+
+    // 1) Update R2 bucket on active world
+    await user.click(screen.getByRole('button', { name: 'Edit' }));
+    const bucketInput = screen.getByLabelText('Edit R2 Bucket');
+    await user.clear(bucketInput);
+    await user.type(bucketInput, 'worldpass-smp-v2');
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }));
+
+    await waitFor(() => {
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledWith({ worldId: 'survival-smp' });
+    });
+
+    handle.mocks.hostRefreshStatus.mockClear();
+
+    // 2) Update credentials for active world
+    fireEvent.change(screen.getByLabelText('R2 Access Key ID'), {
+      target: { value: 'new-access-key' },
+    });
+    fireEvent.change(screen.getByLabelText('R2 Secret Access Key'), {
+      target: { value: 'new-secret-key' },
+    });
+    await user.click(screen.getByRole('button', { name: 'Save Credentials' }));
+
+    await waitFor(() => {
+      expect(handle.mocks.hostRefreshStatus).toHaveBeenCalledWith({ worldId: 'survival-smp' });
+    });
+  });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });

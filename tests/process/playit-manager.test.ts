@@ -848,5 +848,29 @@ describe('PlayitManager', () => {
       expect(manager.getStatus()).toBe('stopped');
       vi.useRealTimers();
     });
+
+    it('rejects playit secretKey with leading dash, whitespace, or control chars before spawning', async () => {
+      const spawnFn = vi.fn<PlayitSpawnFn>(() => createVersionSuccessProc());
+      const manager = new PlayitManager({ spawn: spawnFn });
+
+      const invalidKeys = [
+        '--claim',
+        '-secret',
+        'has space',
+        'has\ttab',
+        'has\nnewline',
+        'has\rreturn',
+        'has\0null',
+        'has\x1bescape',
+      ];
+
+      for (const secretKey of invalidKeys) {
+        await expect(manager.start({ secretKey })).rejects.toThrow(ValidationError);
+      }
+
+      expect(spawnFn).not.toHaveBeenCalled();
+      expect(manager.isRunning()).toBe(false);
+      expect(manager.getStatus()).toBe('stopped');
+    });
   });
 });

@@ -19,6 +19,7 @@ import './SettingsView.css';
 export interface SettingsViewProps {
   readonly config: LocalConfig | null;
   readonly onConfigUpdated: (config: LocalConfig) => void;
+  readonly onSecretsUpdated?: ((worldId: string) => void) | undefined;
   readonly onNotify?: ((message: string) => void) | undefined;
   readonly disabled?: boolean | undefined;
 }
@@ -39,6 +40,7 @@ const SETTINGS_TABS: ReadonlyArray<{ readonly id: SettingsTabId; readonly label:
 export function SettingsView({
   config,
   onConfigUpdated,
+  onSecretsUpdated,
   onNotify,
   disabled = false,
 }: SettingsViewProps): ReactElement {
@@ -112,10 +114,26 @@ export function SettingsView({
   const displayNameValue = displayNameDraft ?? config?.displayName ?? '';
   const activeWorld =
     config?.worlds.find((world) => world.worldId === config.activeWorldId) ?? null;
-  const effectiveExportWorldId =
-    exportWorldSelection ?? config?.activeWorldId ?? config?.worlds[0]?.worldId ?? '';
-  const effectiveCredWorldId =
-    credWorldSelection ?? config?.activeWorldId ?? config?.worlds[0]?.worldId ?? '';
+  const fallbackWorldId =
+    (config?.activeWorldId !== null &&
+    config?.activeWorldId !== undefined &&
+    config.worlds.some((world) => world.worldId === config.activeWorldId)
+      ? config.activeWorldId
+      : null) ??
+    config?.worlds[0]?.worldId ??
+    null;
+  const validExportSelection =
+    exportWorldSelection !== null &&
+    config?.worlds.some((world) => world.worldId === exportWorldSelection) === true
+      ? exportWorldSelection
+      : null;
+  const validCredSelection =
+    credWorldSelection !== null &&
+    config?.worlds.some((world) => world.worldId === credWorldSelection) === true
+      ? credWorldSelection
+      : null;
+  const effectiveExportWorldId = validExportSelection ?? fallbackWorldId ?? '';
+  const effectiveCredWorldId = validCredSelection ?? fallbackWorldId ?? '';
 
   const notify = (message: string): void => {
     onNotify?.(message);
@@ -461,6 +479,12 @@ export function SettingsView({
       if (editingWorldId === worldId) {
         setEditingWorldId(null);
       }
+      if (credWorldSelection === worldId) {
+        setCredWorldSelection(null);
+      }
+      if (exportWorldSelection === worldId) {
+        setExportWorldSelection(null);
+      }
       setConfiguredWorldFeedback({
         kind: 'success',
         message: `Removed world "${worldId}".`,
@@ -611,6 +635,7 @@ export function SettingsView({
         setCredFeedback({ kind: 'error', message: result.error.message });
         return;
       }
+      onSecretsUpdated?.(effectiveCredWorldId);
       setCredAccessKeyId('');
       setCredSecretAccessKey('');
       setCredPlayitSecretKey('');
@@ -798,6 +823,7 @@ export function SettingsView({
           });
           return;
         }
+        onSecretsUpdated?.(entry.worldId);
       }
 
       setNewWorldId('');
