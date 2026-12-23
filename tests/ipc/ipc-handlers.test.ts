@@ -1,0 +1,738 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import {
+  IPC_CHANNELS,
+  SCHEMA_VERSION,
+  ValidationError,
+  WorldPassError,
+  serializeIpcError,
+  type InvitePayload,
+  type IpcResult,
+  type LocalConfig,
+} from '../../src/shared';
+import { ConfigStore, SecretStore, type SafeStorageAdapter } from '../../src/main/config';
+import type {
+  HostControllerSnapshot,
+  HostLogEntry,
+  HostState,
+  HostWarning,
+} from '../../src/main/controller';
+import { decodeInviteCode, encodeInviteCode, encryptInvite } from '../../src/main/crypto';
+import {
+  registerIpcHandlers,
+  type DialogLike,
+  type HostControllerLike,
+  type IpcMainLike,
+  type MainWindowLike,
+} from '../../src/main/ipc';
+import type { PutObjectOptions, PutObjectResult } from '../../src/main/storage/adapter';
+import { InMemoryStorageAdapter } from '../../src/main/storage/memory-adapter';
+import {
+  listSnapshots,
+  updateSnapshotNote,
+  uploadSnapshot,
+  type SnapshotLockGuard,
+  type UploadSnapshotResult,
+} from '../../src/main/sync';
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix = 'worldpass-ipc-test-'): Promise<string> {
+  const dir = await mkdtemp(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir !== undefined) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function createFakeSafeStorage(available = true): SafeStorageAdapter {
+  const prefix = 'enc:';
+  return {
+    isEncryptionAvailable: () => available,
+    encryptString: (plainText: string) => Buffer.from(`${prefix}${plainText}`, 'utf8'),
+    decryptString: (encrypted: Buffer) => {
+      const text = encrypted.toString('utf8');
+      if (!text.startsWith(prefix)) {
+        throw new Error('corrupt ciphertext');
+      }
+      return text.slice(prefix.length);
+    },
+  };
+}
+
+class FakeIpcMain implements IpcMainLike {
+  readonly handlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+
+  handle(channel: string, listener: (event: unknown, ...args: unknown[]) => unknown): void {
+    this.handlers.set(channel, listener);
+  }
+
+  removeHandler(channel: string): void {
+    this.handlers.delete(channel);
+  }
+
+  async invoke<T>(channel: string, payload?: unknown): Promise<IpcResult<T>> {
+    const handler = this.handlers.get(channel);
+    if (handler === undefined) {
+      throw new Error(`No handler registered for channel "${channel}"`);
+    }
+    return (await handler({}, payload)) as IpcResult<T>;
+  }
+}
+
+function createSnapshot(state: HostState = 'idle'): HostControllerSnapshot {
+  return {
+    state,
+    worldId: 'smp-main',
+    lock: null,
+    tunnelStatus: 'stopped',
+    tunnelAddress: null,
+    drift: null,
+    conflict: null,
+    stopTimedOut: false,
+    lastError: null,
+    latestMetadata: null,
+    serverReady: false,
+  };
+}
+
+function createMockHostController(initialState: HostState = 'idle') {
+  let snapshot = createSnapshot(initialState);
+  const stateListeners = new Set<(s: HostControllerSnapshot) => void>();
+  const logListeners = new Set<(entry: HostLogEntry) => void>();
+  const warningListeners = new Set<(warning: HostWarning) => void>();
+
+  const fakeUploadResult: UploadSnapshotResult = {
+    entry: {
+      snapshotId: 'snap-1',
+      epoch: 1,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      createdBy: 'Alice',
+      sizeBytes: 128,
+      sha256: 'a'.repeat(64),
+      pinned: false,
+      driftFingerprint: null,
+    },
+    manifest: {
+      schemaVersion: SCHEMA_VERSION,
+      worldId: 'smp-main',
+      snapshots: [],
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    },
+    metadata: {
+      schemaVersion: SCHEMA_VERSION,
+      worldId: 'smp-main',
+      displayName: 'SMP Main',
+      latestSnapshotId: 'snap-1',
+      latestEpoch: 1,
+      driftFingerprint: null,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    },
+    prunedSnapshotIds: [],
+    warnings: [],
+  };
+
+  const controller: HostControllerLike = {
+    getSnapshot: vi.fn(() => snapshot),
+    onStateChange: vi.fn((listener) => {
+      stateListeners.add(listener);
+      return () => {
+        stateListeners.delete(listener);
+      };
+    }),
+    onLog: vi.fn((listener) => {
+      logListeners.add(listener);
+      return () => {
+        logListeners.delete(listener);
+      };
+    }),
+    onWarning: vi.fn((listener) => {
+      warningListeners.add(listener);
+      return () => {
+        warningListeners.delete(listener);
+      };
+    }),
+    startHosting: vi.fn(async () => {
+      snapshot = createSnapshot('hosting');
+    }),
+    stopAndUpload: vi.fn(async () => fakeUploadResult),
+    retryUpload: vi.fn(async () => fakeUploadResult),
+    resolveConflict: vi.fn(async () => {
+      snapshot = createSnapshot('hosting');
+    }),
+    sendCommand: vi.fn(),
+    forceKill: vi.fn(async () => undefined),
+    acceptEula: vi.fn(async () => undefined),
+  };
+
+  return {
+    controller,
+    fakeUploadResult,
+    setState(next: HostState) {
+      snapshot = createSnapshot(next);
+    },
+    emitState(next: HostControllerSnapshot) {
+      snapshot = next;
+      for (const listener of stateListeners) {
+        listener(next);
+      }
+    },
+    emitLog(entry: HostLogEntry) {
+      for (const listener of logListeners) {
+        listener(entry);
+      }
+    },
+    emitWarning(warning: HostWarning) {
+      for (const listener of warningListeners) {
+        listener(warning);
+      }
+    },
+    listenerCounts: () => ({
+      state: stateListeners.size,
+      log: logListeners.size,
+      warning: warningListeners.size,
+    }),
+  };
+}
+
+function createLockGuard(epoch = 1): SnapshotLockGuard {
+  return {
+    epoch,
+    async assertHeld() {
+      // held
+    },
+  };
+}
+
+async function seedServerDir(dir: string, levelContent: string): Promise<void> {
+  await mkdir(path.join(dir, 'world'), { recursive: true });
+  await writeFile(path.join(dir, 'server.jar'), 'jar-bytes');
+  await writeFile(path.join(dir, 'server.properties'), 'level-name=world\n');
+  await writeFile(path.join(dir, 'world', 'level.dat'), levelContent);
+}
+
+describe('serializeIpcError', () => {
+  it('maps WorldPassError, ZodError, generic Error, and unknown values cleanly', () => {
+    expect(serializeIpcError(new WorldPassError('LOCK_LOST', 'lost lock'))).toEqual({
+      code: 'LOCK_LOST',
+      message: 'lost lock',
+    });
+
+    expect(serializeIpcError(new ValidationError('bad input'))).toEqual({
+      code: 'VALIDATION_ERROR',
+      message: 'bad input',
+    });
+
+    const parsed = z.object({ name: z.string().min(3) }).safeParse({ name: 'a' });
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      const serialized = serializeIpcError(parsed.error);
+      expect(serialized.code).toBe('VALIDATION_ERROR');
+      expect(serialized.message).toContain('name');
+    }
+
+    expect(serializeIpcError(new Error('boom'))).toEqual({
+      code: 'INTERNAL_ERROR',
+      message: 'boom',
+    });
+
+    expect(serializeIpcError('raw-string')).toEqual({
+      code: 'INTERNAL_ERROR',
+      message: 'raw-string',
+    });
+  });
+});
+
+describe('listSnapshots & updateSnapshotNote', () => {
+  it('returns empty array when manifest is missing and sorts newest-first when present', async () => {
+    const adapter = new InMemoryStorageAdapter({
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+    });
+    expect(await listSnapshots({ adapter, worldId: 'smp-main' })).toEqual([]);
+
+    const serverDir = await makeTempDir('worldpass-srv-');
+    await seedServerDir(serverDir, 'v1');
+
+    let currentMs = Date.parse('2026-01-01T00:00:00.000Z');
+    const timedAdapter = new InMemoryStorageAdapter({
+      now: () => new Date(currentMs),
+    });
+
+    await uploadSnapshot({
+      adapter: timedAdapter,
+      worldId: 'smp-main',
+      snapshotId: 'snap-older',
+      serverDir,
+      createdBy: 'Alice',
+      lockGuard: createLockGuard(1),
+    });
+
+    currentMs = Date.parse('2026-01-02T00:00:00.000Z');
+    await uploadSnapshot({
+      adapter: timedAdapter,
+      worldId: 'smp-main',
+      snapshotId: 'snap-newer',
+      serverDir,
+      createdBy: 'Bob',
+      lockGuard: createLockGuard(2),
+    });
+
+    const listed = await listSnapshots({ adapter: timedAdapter, worldId: 'smp-main' });
+    expect(listed.map((e) => e.snapshotId)).toEqual(['snap-newer', 'snap-older']);
+  });
+
+  it('updates, clears, validates length, and retries CAS on updateSnapshotNote', async () => {
+    const serverDir = await makeTempDir('worldpass-srv-');
+    await seedServerDir(serverDir, 'v1');
+
+    const adapter = new InMemoryStorageAdapter({
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+    });
+
+    await uploadSnapshot({
+      adapter,
+      worldId: 'smp-main',
+      snapshotId: 'snap-1',
+      serverDir,
+      createdBy: 'Alice',
+      lockGuard: createLockGuard(1),
+    });
+
+    // Rejects > 280 chars
+    await expect(
+      updateSnapshotNote({
+        adapter,
+        worldId: 'smp-main',
+        snapshotId: 'snap-1',
+        note: 'x'.repeat(281),
+      }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+    // Inject one CAS conflict to verify retry loop
+    let injectedConflict = false;
+    const origPut = adapter.putObject.bind(adapter);
+    adapter.putObject = async (
+      key: string,
+      body: Uint8Array,
+      options?: PutObjectOptions,
+    ): Promise<PutObjectResult> => {
+      if (!injectedConflict && key.endsWith('manifest.json') && options?.ifMatch !== undefined) {
+        injectedConflict = true;
+        throw new WorldPassError('STORAGE_PRECONDITION_FAILED', 'simulated race');
+      }
+      return origPut(key, body, options);
+    };
+
+    const updated = await updateSnapshotNote({
+      adapter,
+      worldId: 'smp-main',
+      snapshotId: 'snap-1',
+      note: 'Before Ender Dragon',
+    });
+    expect(injectedConflict).toBe(true);
+    expect(updated.snapshots[0]?.note).toBe('Before Ender Dragon');
+
+    // Clearing note with null removes the note property
+    const cleared = await updateSnapshotNote({
+      adapter,
+      worldId: 'smp-main',
+      snapshotId: 'snap-1',
+      note: null,
+    });
+    expect(cleared.snapshots[0]?.note).toBeUndefined();
+  });
+});
+
+describe('registerIpcHandlers', () => {
+  it('handles state, host lifecycle, validation errors, push events, and dispose', async () => {
+    const userDataDir = await makeTempDir('worldpass-user-');
+    const ipcMain = new FakeIpcMain();
+    const sentEvents: Array<{ channel: string; payload: unknown }> = [];
+    let destroyed = false;
+    const mainWindow: MainWindowLike = {
+      isDestroyed: () => destroyed,
+      webContents: {
+        send: (channel, payload) => {
+          sentEvents.push({ channel, payload });
+        },
+      },
+    };
+    const dialog: DialogLike = {
+      showOpenDialog: vi.fn(async () => ({ canceled: false, filePaths: ['/picked/path'] })),
+    };
+
+    const mock = createMockHostController('idle');
+    const configStore = new ConfigStore(userDataDir);
+    const secretStore = new SecretStore(userDataDir, createFakeSafeStorage(true));
+
+    const registration = registerIpcHandlers({
+      ipcMain,
+      dialog,
+      hostController: mock.controller,
+      configStore,
+      secretStore,
+      getMainWindow: () => mainWindow,
+    });
+
+    // state:get
+    const stateRes = await ipcMain.invoke<HostControllerSnapshot>(IPC_CHANNELS.stateGet);
+    expect(stateRes.ok).toBe(true);
+    if (stateRes.ok) {
+      expect(stateRes.data.state).toBe('idle');
+    }
+
+    // host:start with strict Zod validation
+    const invalidStart = await ipcMain.invoke(IPC_CHANNELS.hostStart, {
+      worldId: 'INVALID WORLD ID!',
+    });
+    expect(invalidStart).toEqual({
+      ok: false,
+      error: expect.objectContaining({ code: 'VALIDATION_ERROR' }),
+    });
+
+    const extraFieldStart = await ipcMain.invoke(IPC_CHANNELS.hostStart, {
+      worldId: 'smp-main',
+      unexpectedField: true,
+    });
+    expect(extraFieldStart.ok).toBe(false);
+    if (!extraFieldStart.ok) {
+      expect(extraFieldStart.error.code).toBe('VALIDATION_ERROR');
+    }
+
+    const startRes = await ipcMain.invoke<HostControllerSnapshot>(IPC_CHANNELS.hostStart, {
+      worldId: 'smp-main',
+    });
+    expect(startRes.ok).toBe(true);
+    expect(mock.controller.startHosting).toHaveBeenCalledWith({ worldId: 'smp-main' });
+
+    // host:forceTakeover passes force: true
+    const takeoverRes = await ipcMain.invoke(IPC_CHANNELS.hostForceTakeover, {
+      worldId: 'smp-main',
+    });
+    expect(takeoverRes.ok).toBe(true);
+    expect(mock.controller.startHosting).toHaveBeenLastCalledWith({
+      worldId: 'smp-main',
+      force: true,
+    });
+
+    // host:resolveConflict
+    const invalidResolve = await ipcMain.invoke(IPC_CHANNELS.hostResolveConflict, {
+      resolution: 'delete_everything',
+    });
+    expect(invalidResolve.ok).toBe(false);
+    const resolveRes = await ipcMain.invoke(IPC_CHANNELS.hostResolveConflict, {
+      resolution: 'use_cloud',
+    });
+    expect(resolveRes.ok).toBe(true);
+    expect(mock.controller.resolveConflict).toHaveBeenCalledWith('use_cloud');
+
+    // host:sendCommand
+    const emptyCmd = await ipcMain.invoke(IPC_CHANNELS.hostSendCommand, { command: '' });
+    expect(emptyCmd.ok).toBe(false);
+    const cmdRes = await ipcMain.invoke(IPC_CHANNELS.hostSendCommand, { command: 'say hello' });
+    expect(cmdRes.ok).toBe(true);
+    expect(mock.controller.sendCommand).toHaveBeenCalledWith('say hello');
+
+    // host:stop, host:retryUpload, host:forceKill, host:acceptEula
+    expect((await ipcMain.invoke(IPC_CHANNELS.hostStop, { note: 'bye', pinned: true })).ok).toBe(
+      true,
+    );
+    expect(mock.controller.stopAndUpload).toHaveBeenCalledWith({ note: 'bye', pinned: true });
+
+    expect((await ipcMain.invoke(IPC_CHANNELS.hostRetryUpload, { note: 'retry' })).ok).toBe(true);
+    expect(mock.controller.retryUpload).toHaveBeenCalledWith({ note: 'retry' });
+
+    expect((await ipcMain.invoke(IPC_CHANNELS.hostForceKill)).ok).toBe(true);
+    expect(mock.controller.forceKill).toHaveBeenCalledTimes(1);
+
+    expect((await ipcMain.invoke(IPC_CHANNELS.hostAcceptEula, { worldId: 'smp-main' })).ok).toBe(
+      true,
+    );
+    expect(mock.controller.acceptEula).toHaveBeenCalledWith('smp-main');
+
+    // Push events forwarded when window alive, skipped when destroyed
+    const nextSnap = createSnapshot('hosting');
+    mock.emitState(nextSnap);
+    mock.emitLog({
+      source: 'minecraft',
+      stream: 'stdout',
+      line: 'Done (1.2s)!',
+      timestamp: '2026-01-01T00:00:00.000Z',
+    });
+    mock.emitWarning({ code: 'DRIFT_DETECTED', message: 'Mods differ' });
+    expect(sentEvents.map((e) => e.channel)).toEqual([
+      IPC_CHANNELS.stateChanged,
+      IPC_CHANNELS.stateLog,
+      IPC_CHANNELS.stateWarning,
+    ]);
+
+    destroyed = true;
+    mock.emitState(createSnapshot('idle'));
+    expect(sentEvents).toHaveLength(3);
+
+    // dispose removes all handlers and unsubscribes listeners
+    registration.dispose();
+    expect(ipcMain.handlers.size).toBe(0);
+    expect(mock.listenerCounts()).toEqual({ state: 0, log: 0, warning: 0 });
+  });
+
+  it('handles snapshots channels and blocks snapshots:restore while hosting', async () => {
+    const userDataDir = await makeTempDir('worldpass-user-');
+    const serverDir = await makeTempDir('worldpass-server-');
+    await seedServerDir(serverDir, 'original-level');
+
+    const adapter = new InMemoryStorageAdapter({
+      now: () => new Date('2026-01-01T00:00:00.000Z'),
+    });
+
+    await uploadSnapshot({
+      adapter,
+      worldId: 'smp-main',
+      snapshotId: 'snap-1',
+      serverDir,
+      createdBy: 'Alice',
+      lockGuard: createLockGuard(1),
+    });
+
+    // Mutate local level.dat so we can verify restore overwrites it
+    await writeFile(path.join(serverDir, 'world', 'level.dat'), 'modified-level');
+
+    const configStore = new ConfigStore(userDataDir);
+    const secretStore = new SecretStore(userDataDir, createFakeSafeStorage(true));
+    await secretStore.setWorldSecrets('smp-main', {
+      accessKeyId: 'ak-test',
+      secretAccessKey: 'sk-test',
+    });
+    await configStore.upsertWorld({
+      worldId: 'smp-main',
+      displayName: 'SMP Main',
+      serverDir,
+      r2: { accountId: 'acc-1', bucket: 'bucket-1' },
+    });
+    await configStore.selectWorld('smp-main');
+
+    const ipcMain = new FakeIpcMain();
+    const mock = createMockHostController('hosting');
+    const dialog: DialogLike = {
+      showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })),
+    };
+
+    const registration = registerIpcHandlers({
+      ipcMain,
+      dialog,
+      hostController: mock.controller,
+      configStore,
+      secretStore,
+      createStorageAdapter: () => adapter,
+      getMainWindow: () => null,
+      now: () => new Date('2026-01-02T00:00:00.000Z'),
+    });
+
+    // snapshots:list
+    const listRes = await ipcMain.invoke<Array<{ snapshotId: string }>>(IPC_CHANNELS.snapshotsList);
+    expect(listRes.ok).toBe(true);
+    if (listRes.ok) {
+      expect(listRes.data.map((s) => s.snapshotId)).toEqual(['snap-1']);
+    }
+
+    // snapshots:setPinned
+    const pinRes = await ipcMain.invoke(IPC_CHANNELS.snapshotsSetPinned, {
+      snapshotId: 'snap-1',
+      pinned: true,
+    });
+    expect(pinRes.ok).toBe(true);
+
+    // snapshots:updateNote
+    const noteRes = await ipcMain.invoke(IPC_CHANNELS.snapshotsUpdateNote, {
+      snapshotId: 'snap-1',
+      note: 'Checkpoint 1',
+    });
+    expect(noteRes.ok).toBe(true);
+
+    // snapshots:restore rejected while hosting
+    const blockedRestore = await ipcMain.invoke(IPC_CHANNELS.snapshotsRestore, {
+      snapshotId: 'snap-1',
+    });
+    expect(blockedRestore.ok).toBe(false);
+    if (!blockedRestore.ok) {
+      expect(blockedRestore.error.code).toBe('INVALID_STATE_TRANSITION');
+    }
+
+    // snapshots:restore succeeds when idle and updates config sync state
+    mock.setState('idle');
+    const restoreRes = await ipcMain.invoke(IPC_CHANNELS.snapshotsRestore, {
+      snapshotId: 'snap-1',
+      backupExisting: true,
+    });
+    expect(restoreRes.ok).toBe(true);
+    expect(await readFile(path.join(serverDir, 'world', 'level.dat'), 'utf8')).toBe(
+      'original-level',
+    );
+
+    const updatedConfig = await configStore.load();
+    expect(updatedConfig.worlds[0]?.lastSyncedSnapshotId).toBe('snap-1');
+    expect(updatedConfig.worlds[0]?.lastSyncedEpoch).toBe(1);
+
+    registration.dispose();
+  });
+
+  it('imports WP1 & JSON invites without leaking secrets, enforces KEYRING_UNAVAILABLE, and exports invites', async () => {
+    const userDataDir = await makeTempDir('worldpass-user-');
+    const serverDir = await makeTempDir('worldpass-server-');
+
+    const invitePayload: InvitePayload = {
+      schemaVersion: SCHEMA_VERSION,
+      worldId: 'smp-friends',
+      worldDisplayName: 'Friends SMP',
+      r2: {
+        accountId: 'acc-123',
+        bucket: 'worldpass-bucket',
+        accessKeyId: 'SUPER_SECRET_AK',
+        secretAccessKey: 'SUPER_SECRET_SK',
+      },
+      playitSecretKey: 'SUPER_SECRET_PLAYIT',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+
+    const wp1Code = await encodeInviteCode(invitePayload, 'strong-passphrase');
+    const jsonEnvelope = JSON.stringify(await encryptInvite(invitePayload, 'strong-passphrase'));
+
+    const ipcMain = new FakeIpcMain();
+    const mock = createMockHostController('idle');
+    const dialog: DialogLike = {
+      showOpenDialog: vi
+        .fn<DialogLike['showOpenDialog']>()
+        .mockResolvedValueOnce({ canceled: false, filePaths: ['/my/server'] })
+        .mockResolvedValueOnce({ canceled: true, filePaths: [] }),
+    };
+
+    // 1. Keyring unavailable must fail with KEYRING_UNAVAILABLE and not write config
+    const unavailableConfigStore = new ConfigStore(userDataDir);
+    const unavailableSecretStore = new SecretStore(userDataDir, createFakeSafeStorage(false));
+    const regUnavailable = registerIpcHandlers({
+      ipcMain,
+      dialog,
+      hostController: mock.controller,
+      configStore: unavailableConfigStore,
+      secretStore: unavailableSecretStore,
+      getMainWindow: () => null,
+    });
+
+    const keyringFail = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+      invite: wp1Code,
+      passphrase: 'strong-passphrase',
+      serverDir,
+    });
+    expect(keyringFail.ok).toBe(false);
+    if (!keyringFail.ok) {
+      expect(keyringFail.error.code).toBe('KEYRING_UNAVAILABLE');
+    }
+    expect((await unavailableConfigStore.load()).worlds).toHaveLength(0);
+    regUnavailable.dispose();
+
+    // 2. Keyring available: import WP1 code, verify sanitized return & stored secrets
+    const configStore = new ConfigStore(userDataDir);
+    const secretStore = new SecretStore(userDataDir, createFakeSafeStorage(true));
+    const reg = registerIpcHandlers({
+      ipcMain,
+      dialog,
+      hostController: mock.controller,
+      configStore,
+      secretStore,
+      getMainWindow: () => null,
+      now: () => new Date('2026-02-01T00:00:00.000Z'),
+    });
+
+    const importWp1 = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+      invite: wp1Code,
+      passphrase: 'strong-passphrase',
+      serverDir,
+    });
+    expect(importWp1.ok).toBe(true);
+    const serializedImport = JSON.stringify(importWp1);
+    expect(serializedImport).not.toContain('SUPER_SECRET_AK');
+    expect(serializedImport).not.toContain('SUPER_SECRET_SK');
+    expect(serializedImport).not.toContain('SUPER_SECRET_PLAYIT');
+
+    const storedSecrets = await secretStore.getWorldSecrets('smp-friends');
+    expect(storedSecrets).toEqual({
+      accessKeyId: 'SUPER_SECRET_AK',
+      secretAccessKey: 'SUPER_SECRET_SK',
+      playitSecretKey: 'SUPER_SECRET_PLAYIT',
+    });
+
+    // 3. Import raw JSON envelope string as well
+    const importJson = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+      invite: jsonEnvelope,
+      passphrase: 'strong-passphrase',
+      serverDir,
+    });
+    expect(importJson.ok).toBe(true);
+
+    // 4. Export invite validates min 8-char passphrase and round-trips cleanly
+    const shortExport = await ipcMain.invoke(IPC_CHANNELS.worldsExportInvite, {
+      passphrase: 'short',
+    });
+    expect(shortExport.ok).toBe(false);
+    if (!shortExport.ok) {
+      expect(shortExport.error.code).toBe('VALIDATION_ERROR');
+    }
+
+    const exported = await ipcMain.invoke<{ inviteCode: string }>(IPC_CHANNELS.worldsExportInvite, {
+      passphrase: 'export-passphrase',
+    });
+    expect(exported.ok).toBe(true);
+    if (exported.ok) {
+      expect(exported.data.inviteCode.startsWith('WP1.')).toBe(true);
+      const decoded = await decodeInviteCode(exported.data.inviteCode, 'export-passphrase');
+      expect(decoded.worldId).toBe('smp-friends');
+      expect(decoded.r2.accessKeyId).toBe('SUPER_SECRET_AK');
+      expect(decoded.playitSecretKey).toBe('SUPER_SECRET_PLAYIT');
+    }
+
+    // 5. config:get, config:save, worlds:select, dialog:pickDirectory, dialog:pickFile
+    const loadedConfig = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configGet);
+    expect(loadedConfig.ok).toBe(true);
+    if (loadedConfig.ok) {
+      const saved = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configSave, {
+        ...loadedConfig.data,
+        displayName: 'NewHostName',
+      });
+      expect(saved.ok).toBe(true);
+      if (saved.ok) {
+        expect(saved.data.displayName).toBe('NewHostName');
+      }
+    }
+
+    const selected = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.worldsSelect, {
+      worldId: null,
+    });
+    expect(selected.ok).toBe(true);
+    if (selected.ok) {
+      expect(selected.data.activeWorldId).toBeNull();
+    }
+
+    const pickedDir = await ipcMain.invoke<string | null>(IPC_CHANNELS.dialogPickDirectory, {
+      title: 'Pick Server Dir',
+    });
+    expect(pickedDir).toEqual({ ok: true, data: '/my/server' });
+
+    const pickedFile = await ipcMain.invoke<string | null>(IPC_CHANNELS.dialogPickFile, {
+      title: 'Pick Java',
+      filters: [{ name: 'Executables', extensions: ['exe', 'bin'] }],
+    });
+    expect(pickedFile).toEqual({ ok: true, data: null });
+
+    reg.dispose();
+  });
+});
