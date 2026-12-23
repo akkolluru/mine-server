@@ -1,0 +1,225 @@
+/**
+ * Shared test utilities and typed `window.worldpass` mock for renderer component tests.
+ */
+
+import '@testing-library/jest-dom/vitest';
+import { cleanup } from '@testing-library/react';
+import { afterEach, vi, type Mock } from 'vitest';
+import type {
+  IpcHostControllerSnapshot,
+  IpcHostLogEntry,
+  IpcHostWarning,
+  LocalConfig,
+  WorldPassApi,
+} from '../../src/shared';
+import { EMPTY_HOST_SNAPSHOT } from '../../src/renderer/src/types';
+
+afterEach(() => {
+  cleanup();
+});
+
+export interface MockWorldPassHandle {
+  readonly api: WorldPassApi;
+  readonly emitStateChange: (snapshot: IpcHostControllerSnapshot) => void;
+  readonly emitLog: (entry: IpcHostLogEntry) => void;
+  readonly emitWarning: (warning: IpcHostWarning) => void;
+  readonly mocks: {
+    readonly stateGet: Mock;
+    readonly hostStart: Mock;
+    readonly hostStop: Mock;
+    readonly hostRetryUpload: Mock;
+    readonly hostResolveConflict: Mock;
+    readonly hostForceTakeover: Mock;
+    readonly hostSendCommand: Mock;
+    readonly hostForceKill: Mock;
+    readonly hostAcceptEula: Mock;
+    readonly snapshotsList: Mock;
+    readonly snapshotsSetPinned: Mock;
+    readonly snapshotsRestore: Mock;
+    readonly snapshotsUpdateNote: Mock;
+    readonly worldsSelectWorld: Mock;
+    readonly worldsImportInvite: Mock;
+    readonly worldsExportInvite: Mock;
+    readonly configGetConfig: Mock;
+    readonly configSaveConfig: Mock;
+    readonly configPickDirectory: Mock;
+    readonly configPickFile: Mock;
+  };
+}
+
+export const DEFAULT_TEST_CONFIG: LocalConfig = {
+  schemaVersion: 1,
+  clientId: 'client-local-1',
+  displayName: 'Kaushik',
+  activeWorldId: 'survival-smp',
+  worlds: [
+    {
+      worldId: 'survival-smp',
+      displayName: 'Survival SMP',
+      serverDir: '/mc/survival-smp',
+      r2: {
+        accountId: 'acc123',
+        bucket: 'worldpass-smp',
+      },
+    },
+  ],
+};
+
+export function createMockWorldPass(options?: {
+  initialSnapshot?: IpcHostControllerSnapshot;
+  initialConfig?: LocalConfig;
+}): MockWorldPassHandle {
+  const stateListeners = new Set<(snapshot: IpcHostControllerSnapshot) => void>();
+  const logListeners = new Set<(entry: IpcHostLogEntry) => void>();
+  const warningListeners = new Set<(warning: IpcHostWarning) => void>();
+
+  const initialSnapshot = options?.initialSnapshot ?? EMPTY_HOST_SNAPSHOT;
+  const initialConfig = options?.initialConfig ?? DEFAULT_TEST_CONFIG;
+
+  const stateGet = vi.fn().mockResolvedValue({ ok: true, data: initialSnapshot });
+  const hostStart = vi.fn().mockResolvedValue({ ok: true, data: initialSnapshot });
+  const hostStop = vi.fn().mockResolvedValue({ ok: true, data: {} });
+  const hostRetryUpload = vi.fn().mockResolvedValue({ ok: true, data: {} });
+  const hostResolveConflict = vi.fn().mockResolvedValue({ ok: true, data: initialSnapshot });
+  const hostForceTakeover = vi.fn().mockResolvedValue({ ok: true, data: initialSnapshot });
+  const hostSendCommand = vi.fn().mockResolvedValue({ ok: true, data: undefined });
+  const hostForceKill = vi.fn().mockResolvedValue({ ok: true, data: undefined });
+  const hostAcceptEula = vi.fn().mockResolvedValue({ ok: true, data: undefined });
+
+  const snapshotsList = vi.fn().mockResolvedValue({ ok: true, data: [] });
+  const snapshotsSetPinned = vi.fn().mockResolvedValue({
+    ok: true,
+    data: {
+      schemaVersion: 1,
+      worldId: 'survival-smp',
+      snapshots: [],
+      updatedAt: '2026-12-23T10:00:00Z',
+    },
+  });
+  const snapshotsRestore = vi.fn().mockResolvedValue({ ok: true, data: {} });
+  const snapshotsUpdateNote = vi.fn().mockResolvedValue({
+    ok: true,
+    data: {
+      schemaVersion: 1,
+      worldId: 'survival-smp',
+      snapshots: [],
+      updatedAt: '2026-12-23T10:00:00Z',
+    },
+  });
+
+  const worldsSelectWorld = vi.fn().mockResolvedValue({ ok: true, data: initialConfig });
+  const worldsImportInvite = vi.fn().mockResolvedValue({
+    ok: true,
+    data: {
+      world: initialConfig.worlds[0],
+      config: initialConfig,
+    },
+  });
+  const worldsExportInvite = vi.fn().mockResolvedValue({
+    ok: true,
+    data: { inviteCode: 'WP1.mockinvitecode' },
+  });
+
+  const configGetConfig = vi.fn().mockResolvedValue({ ok: true, data: initialConfig });
+  const configSaveConfig = vi.fn().mockResolvedValue({ ok: true, data: initialConfig });
+  const configPickDirectory = vi.fn().mockResolvedValue({ ok: true, data: null });
+  const configPickFile = vi.fn().mockResolvedValue({ ok: true, data: null });
+
+  const api: WorldPassApi = {
+    state: {
+      get: stateGet,
+      onStateChange(listener) {
+        stateListeners.add(listener);
+        return () => {
+          stateListeners.delete(listener);
+        };
+      },
+      onLog(listener) {
+        logListeners.add(listener);
+        return () => {
+          logListeners.delete(listener);
+        };
+      },
+      onWarning(listener) {
+        warningListeners.add(listener);
+        return () => {
+          warningListeners.delete(listener);
+        };
+      },
+    },
+    host: {
+      start: hostStart,
+      stop: hostStop,
+      retryUpload: hostRetryUpload,
+      resolveConflict: hostResolveConflict,
+      forceTakeover: hostForceTakeover,
+      sendCommand: hostSendCommand,
+      forceKill: hostForceKill,
+      acceptEula: hostAcceptEula,
+    },
+    snapshots: {
+      list: snapshotsList,
+      setPinned: snapshotsSetPinned,
+      restore: snapshotsRestore,
+      updateNote: snapshotsUpdateNote,
+    },
+    worlds: {
+      selectWorld: worldsSelectWorld,
+      importInvite: worldsImportInvite,
+      exportInvite: worldsExportInvite,
+    },
+    config: {
+      getConfig: configGetConfig,
+      saveConfig: configSaveConfig,
+      pickDirectory: configPickDirectory,
+      pickFile: configPickFile,
+    },
+  };
+
+  Object.defineProperty(window, 'worldpass', {
+    value: api,
+    writable: true,
+    configurable: true,
+  });
+
+  return {
+    api,
+    emitStateChange(snapshot) {
+      for (const listener of stateListeners) {
+        listener(snapshot);
+      }
+    },
+    emitLog(entry) {
+      for (const listener of logListeners) {
+        listener(entry);
+      }
+    },
+    emitWarning(warning) {
+      for (const listener of warningListeners) {
+        listener(warning);
+      }
+    },
+    mocks: {
+      stateGet,
+      hostStart,
+      hostStop,
+      hostRetryUpload,
+      hostResolveConflict,
+      hostForceTakeover,
+      hostSendCommand,
+      hostForceKill,
+      hostAcceptEula,
+      snapshotsList,
+      snapshotsSetPinned,
+      snapshotsRestore,
+      snapshotsUpdateNote,
+      worldsSelectWorld,
+      worldsImportInvite,
+      worldsExportInvite,
+      configGetConfig,
+      configSaveConfig,
+      configPickDirectory,
+      configPickFile,
+    },
+  };
+}

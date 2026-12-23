@@ -4,6 +4,7 @@
  */
 
 import type { OpenDialogOptions, OpenDialogReturnValue } from 'electron';
+import { readFile, stat } from 'node:fs/promises';
 import type { z } from 'zod';
 import {
   ConfigSaveRequestSchema,
@@ -444,10 +445,20 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
     IPC_CHANNELS.worldsImportInvite,
     WorldsImportInviteRequestSchema,
     async (req): Promise<IpcImportedWorldResult> => {
-      const trimmedInvite = req.invite.trim();
-      const payload = trimmedInvite.startsWith(INVITE_CODE_PREFIX)
-        ? await decodeInviteCode(trimmedInvite, req.passphrase)
-        : await decryptInvite(trimmedInvite, req.passphrase);
+      let rawInvite = req.invite.trim();
+      if (!rawInvite.startsWith(INVITE_CODE_PREFIX) && !rawInvite.startsWith('{')) {
+        try {
+          const info = await stat(rawInvite);
+          if (info.isFile() && info.size <= 1_048_576) {
+            rawInvite = (await readFile(rawInvite, 'utf8')).trim();
+          }
+        } catch {
+          // Not a readable local file; fall through to decryptInvite for standard validation error.
+        }
+      }
+      const payload = rawInvite.startsWith(INVITE_CODE_PREFIX)
+        ? await decodeInviteCode(rawInvite, req.passphrase)
+        : await decryptInvite(rawInvite, req.passphrase);
 
       const secrets: WorldSecrets = {
         accessKeyId: payload.r2.accessKeyId,
