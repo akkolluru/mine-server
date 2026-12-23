@@ -1,0 +1,975 @@
+import { mkdtemp, readdir, readFile, rm, writeFile, mkdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { ConfigStore, SecretStore, type SafeStorageAdapter } from '../../src/main/config';
+import {
+  HostController,
+  type HostControllerSnapshot,
+  type HostLogEntry,
+  type HostState,
+  type HostWarning,
+  type MinecraftRunnerLike,
+  type PlayitManagerLike,
+} from '../../src/main/controller';
+import { LockManager } from '../../src/main/lock';
+import type {
+  JavaDetectionResult,
+  MinecraftExitEvent,
+  MinecraftLogLine,
+  MinecraftStartOptions,
+  PlayitDetectionResult,
+  PlayitLineListener,
+  PlayitStartOptions,
+  PlayitStatus,
+  PlayitStatusListener,
+  PlayitUnexpectedExitEvent,
+  PlayitUnexpectedExitListener,
+} from '../../src/main/process';
+import {
+  InMemoryStorageAdapter,
+  type PutObjectOptions,
+  type PutObjectResult,
+  type StorageAdapter,
+} from '../../src/main/storage';
+import { uploadSnapshot } from '../../src/main/sync';
+import {
+  getLockKey,
+  getMetadataKey,
+  getSnapshotManifestKey,
+  isWorldPassError,
+  SCHEMA_VERSION,
+  SnapshotManifestSchema,
+  WorldMetadataSchema,
+  WorldPassError,
+  type LocalConfig,
+} from '../../src/shared';
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir !== undefined) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function createFakeSafeStorage(): SafeStorageAdapter {
+  return {
+    isEncryptionAvailable: () => true,
+    encryptString: (plainText: string) => Buffer.from(`enc:${plainText}`, 'utf8'),
+    decryptString: (encrypted: Buffer) => {
+      const text = encrypted.toString('utf8');
+      if (!text.startsWith('enc:')) {
+        throw new Error('Corrupt fake ciphertext');
+      }
+      return text.slice(4);
+    },
+  };
+}
+
+class FakeMinecraftRunner implements MinecraftRunnerLike {
+  running = false;
+  ready = false;
+  stopTimedOut = false;
+  commands: string[] = [];
+  startCalls: MinecraftStartOptions[] = [];
+  stopCalls = 0;
+  forceKillCalls = 0;
+  failNextStopWithTimeout = false;
+
+  private readonly lineListeners = new Set<(event: MinecraftLogLine) => void>();
+  private readonly readyListeners = new Set<() => void>();
+  private readonly exitListeners = new Set<(event: MinecraftExitEvent) => void>();
+  private readonly stopTimeoutListeners = new Set<() => void>();
+
+  isRunning(): boolean {
+    return this.running;
+  }
+
+  isReady(): boolean {
+    return this.running && this.ready;
+  }
+
+  isStopTimedOut(): boolean {
+    return this.stopTimedOut;
+  }
+
+  onLine(listener: (event: MinecraftLogLine) => void): () => void {
+    this.lineListeners.add(listener);
+    return () => this.lineListeners.delete(listener);
+  }
+
+  onReady(listener: () => void): () => void {
+    this.readyListeners.add(listener);
+    return () => this.readyListeners.delete(listener);
+  }
+
+  onExit(listener: (event: MinecraftExitEvent) => void): () => void {
+    this.exitListeners.add(listener);
+    return () => this.exitListeners.delete(listener);
+  }
+
+  onStopTimeout(listener: () => void): () => void {
+    this.stopTimeoutListeners.add(listener);
+    return () => this.stopTimeoutListeners.delete(listener);
+  }
+
+  async start(options: MinecraftStartOptions): Promise<JavaDetectionResult> {
+    this.startCalls.push(options);
+    this.running = true;
+    this.ready = false;
+    this.stopTimedOut = false;
+    return {
+      executablePath: options.javaPath ?? 'java',
+      versionRaw: 'openjdk version "21.0.2"',
+      majorVersion: 21,
+    };
+  }
+
+  sendCommand(command: string): void {
+    if (!this.running) {
+      throw new WorldPassError('PROCESS_NOT_RUNNING', 'Server not running');
+    }
+    this.commands.push(command);
+  }
+
+  async stop(): Promise<void> {
+    this.stopCalls += 1;
+    if (!this.running) {
+      return;
+    }
+    if (this.failNextStopWithTimeout) {
+      this.failNextStopWithTimeout = false;
+      this.stopTimedOut = true;
+      for (const listener of [...this.stopTimeoutListeners]) {
+        listener();
+      }
+      throw new WorldPassError(
+        'STOP_TIMEOUT',
+        'Minecraft server did not exit within 60000ms after sending "stop".',
+      );
+    }
+    this.running = false;
+    this.ready = false;
+    this.stopTimedOut = false;
+    for (const listener of [...this.exitListeners]) {
+      listener({ code: 0, signal: null, expected: true });
+    }
+  }
+
+  async forceKill(): Promise<void> {
+    this.forceKillCalls += 1;
+    if (!this.running) {
+      return;
+    }
+    this.running = false;
+    this.ready = false;
+    this.stopTimedOut = false;
+    for (const listener of [...this.exitListeners]) {
+      listener({ code: null, signal: 'SIGKILL', expected: true });
+    }
+  }
+
+  emitLine(line: string, stream: 'stdout' | 'stderr' = 'stdout'): void {
+    const event: MinecraftLogLine = {
+      stream,
+      line,
+      timestamp: new Date().toISOString(),
+    };
+    for (const listener of [...this.lineListeners]) {
+      listener(event);
+    }
+  }
+
+  emitReady(): void {
+    this.ready = true;
+    for (const listener of [...this.readyListeners]) {
+      listener();
+    }
+  }
+}
+
+class FakePlayitManager implements PlayitManagerLike {
+  running = false;
+  status: PlayitStatus = 'stopped';
+  tunnelAddress: string | null = null;
+  startCalls: PlayitStartOptions[] = [];
+  stopCalls = 0;
+
+  private readonly lineListeners = new Set<PlayitLineListener>();
+  private readonly statusListeners = new Set<PlayitStatusListener>();
+  private readonly unexpectedExitListeners = new Set<PlayitUnexpectedExitListener>();
+
+  isRunning(): boolean {
+    return this.running;
+  }
+
+  getStatus(): PlayitStatus {
+    return this.status;
+  }
+
+  getTunnelAddress(): string | null {
+    return this.tunnelAddress;
+  }
+
+  onLine(callback: PlayitLineListener): () => void {
+    this.lineListeners.add(callback);
+    return () => this.lineListeners.delete(callback);
+  }
+
+  onStatusChange(callback: PlayitStatusListener): () => void {
+    this.statusListeners.add(callback);
+    return () => this.statusListeners.delete(callback);
+  }
+
+  onUnexpectedExit(callback: PlayitUnexpectedExitListener): () => void {
+    this.unexpectedExitListeners.add(callback);
+    return () => this.unexpectedExitListeners.delete(callback);
+  }
+
+  async start(options: PlayitStartOptions = {}): Promise<PlayitDetectionResult> {
+    this.startCalls.push(options);
+    this.running = true;
+    this.tunnelAddress = 'demo-world.gl.joinmc.link';
+    this.setStatus('connected');
+    return {
+      binaryPath: options.playitPath ?? 'playit',
+      version: 'playit 0.15.26',
+    };
+  }
+
+  async stop(): Promise<void> {
+    this.stopCalls += 1;
+    this.running = false;
+    this.tunnelAddress = null;
+    this.setStatus('stopped');
+  }
+
+  emitLine(line: string, stream: 'stdout' | 'stderr' = 'stdout'): void {
+    for (const listener of [...this.lineListeners]) {
+      listener(line, stream);
+    }
+  }
+
+  emitUnexpectedExit(event: PlayitUnexpectedExitEvent): void {
+    this.running = false;
+    this.tunnelAddress = null;
+    this.setStatus('error');
+    for (const listener of [...this.unexpectedExitListeners]) {
+      listener(event);
+    }
+  }
+
+  private setStatus(next: PlayitStatus): void {
+    if (this.status === next) return;
+    this.status = next;
+    for (const listener of [...this.statusListeners]) {
+      listener(next);
+    }
+  }
+}
+
+async function seedServerDir(
+  serverDir: string,
+  options: {
+    eulaAccepted?: boolean;
+    createWorld?: boolean;
+    worldContent?: string;
+    serverJarContent?: string;
+    mods?: Record<string, string>;
+  } = {},
+): Promise<void> {
+  await mkdir(serverDir, { recursive: true });
+  if (options.eulaAccepted !== false) {
+    await writeFile(path.join(serverDir, 'eula.txt'), 'eula=true\n', 'utf8');
+  } else {
+    await writeFile(path.join(serverDir, 'eula.txt'), 'eula=false\n', 'utf8');
+  }
+
+  await writeFile(
+    path.join(serverDir, 'server.jar'),
+    options.serverJarContent ?? 'fake-server-jar-v1',
+    'utf8',
+  );
+
+  if (options.mods !== undefined) {
+    const modsDir = path.join(serverDir, 'mods');
+    await mkdir(modsDir, { recursive: true });
+    for (const [filename, content] of Object.entries(options.mods)) {
+      await writeFile(path.join(modsDir, filename), content, 'utf8');
+    }
+  }
+
+  if (options.createWorld !== false) {
+    const worldDir = path.join(serverDir, 'world');
+    await mkdir(worldDir, { recursive: true });
+    await writeFile(
+      path.join(worldDir, 'level.dat'),
+      options.worldContent ?? 'local-world-data',
+      'utf8',
+    );
+  }
+}
+
+async function setupHarness(options?: {
+  worldId?: string;
+  clientId?: string;
+  displayName?: string;
+  eulaAccepted?: boolean;
+  createWorld?: boolean;
+  worldContent?: string;
+  serverJarContent?: string;
+  mods?: Record<string, string>;
+  lastSyncedSnapshotId?: string | null;
+  lastSyncedEpoch?: number;
+  storage?: StorageAdapter;
+  now?: () => Date;
+  lockHeartbeatIntervalMs?: number;
+}) {
+  const worldId = options?.worldId ?? 'smp-world';
+  const userDataDir = await makeTempDir('worldpass-userdata-');
+  const serverDir = await makeTempDir('worldpass-server-');
+
+  await seedServerDir(serverDir, {
+    ...(options?.eulaAccepted !== undefined ? { eulaAccepted: options.eulaAccepted } : {}),
+    ...(options?.createWorld !== undefined ? { createWorld: options.createWorld } : {}),
+    ...(options?.worldContent !== undefined ? { worldContent: options.worldContent } : {}),
+    ...(options?.serverJarContent !== undefined
+      ? { serverJarContent: options.serverJarContent }
+      : {}),
+    ...(options?.mods !== undefined ? { mods: options.mods } : {}),
+  });
+
+  const configStore = new ConfigStore(userDataDir);
+  const secretStore = new SecretStore(userDataDir, createFakeSafeStorage());
+
+  const initialConfig: LocalConfig = {
+    schemaVersion: SCHEMA_VERSION,
+    clientId: options?.clientId ?? 'client-alice',
+    displayName: options?.displayName ?? 'Alice',
+    activeWorldId: worldId,
+    worlds: [
+      {
+        worldId,
+        displayName: 'SMP World',
+        serverDir,
+        r2: { accountId: 'acct-1', bucket: 'worldpass-bucket' },
+        ...(options?.lastSyncedSnapshotId !== undefined
+          ? { lastSyncedSnapshotId: options.lastSyncedSnapshotId }
+          : {}),
+        ...(options?.lastSyncedEpoch !== undefined
+          ? { lastSyncedEpoch: options.lastSyncedEpoch }
+          : {}),
+      },
+    ],
+  };
+  await configStore.save(initialConfig);
+  await secretStore.setWorldSecrets(worldId, {
+    accessKeyId: 'r2-key',
+    secretAccessKey: 'r2-secret',
+    playitSecretKey: 'playit-secret-token',
+  });
+
+  const nowFn = options?.now ?? (() => new Date('2026-05-01T12:00:00.000Z'));
+  const storage = options?.storage ?? new InMemoryStorageAdapter({ now: nowFn });
+  const runner = new FakeMinecraftRunner();
+  const playit = new FakePlayitManager();
+
+  let snapCounter = 0;
+  const controller = new HostController({
+    configStore,
+    secretStore,
+    createStorageAdapter: () => storage,
+    runner,
+    playit,
+    detectJavaFn: async () => ({
+      executablePath: '/usr/bin/java',
+      versionRaw: 'openjdk version "21.0.2"',
+      majorVersion: 21,
+    }),
+    detectPlayitFn: async () => ({
+      binaryPath: '/usr/local/bin/playit',
+      version: 'playit 0.15.26',
+    }),
+    now: nowFn,
+    generateSnapshotId: () => {
+      snapCounter += 1;
+      return `snap-test-${snapCounter}`;
+    },
+    ...(options?.lockHeartbeatIntervalMs !== undefined
+      ? { lockHeartbeatIntervalMs: options.lockHeartbeatIntervalMs }
+      : {}),
+  });
+
+  return {
+    worldId,
+    userDataDir,
+    serverDir,
+    configStore,
+    secretStore,
+    storage,
+    runner,
+    playit,
+    controller,
+  };
+}
+
+async function seedCloudSnapshot(params: {
+  storage: StorageAdapter;
+  worldId: string;
+  snapshotId: string;
+  epoch: number;
+  createdBy: string;
+  worldContent: string;
+  serverJarContent?: string;
+  mods?: Record<string, string>;
+}): Promise<void> {
+  const remoteDir = await makeTempDir('worldpass-remote-seed-');
+  await seedServerDir(remoteDir, {
+    createWorld: true,
+    worldContent: params.worldContent,
+    ...(params.serverJarContent !== undefined ? { serverJarContent: params.serverJarContent } : {}),
+    ...(params.mods !== undefined ? { mods: params.mods } : {}),
+  });
+
+  await uploadSnapshot({
+    adapter: params.storage,
+    worldId: params.worldId,
+    snapshotId: params.snapshotId,
+    serverDir: remoteDir,
+    createdBy: params.createdBy,
+    displayName: 'SMP World',
+    lockGuard: {
+      epoch: params.epoch,
+      assertHeld: async () => undefined,
+    },
+  });
+}
+
+describe('HostController', () => {
+  it('executes happy-path full lifecycle: idle -> checking -> starting -> hosting -> stopping -> uploading -> idle', async () => {
+    const { controller, runner, playit, storage, configStore, worldId } = await setupHarness();
+    const states: HostState[] = [];
+    const logs: HostLogEntry[] = [];
+
+    const unsubState = controller.onStateChange((snap: HostControllerSnapshot) => {
+      if (states[states.length - 1] !== snap.state) {
+        states.push(snap.state);
+      }
+    });
+    const unsubLog = controller.onLog((entry) => logs.push(entry));
+
+    expect(controller.getSnapshot().state).toBe('idle');
+
+    await controller.startHosting();
+
+    expect(controller.getSnapshot().state).toBe('hosting');
+    expect(controller.getSnapshot().worldId).toBe(worldId);
+    expect(controller.getSnapshot().lock?.ownerName).toBe('Alice');
+    expect(controller.getSnapshot().lock?.epoch).toBe(1);
+    expect(controller.getSnapshot().tunnelStatus).toBe('connected');
+    expect(controller.getSnapshot().tunnelAddress).toBe('demo-world.gl.joinmc.link');
+    expect(playit.startCalls).toHaveLength(1);
+    expect(playit.startCalls[0]?.secretKey).toBe('playit-secret-token');
+    expect(runner.startCalls).toHaveLength(1);
+
+    // Log relay and server readiness
+    runner.emitLine('Done (3.21s)! For help, type "help"');
+    runner.emitReady();
+    playit.emitLine('tunnel connected');
+    expect(controller.getSnapshot().serverReady).toBe(true);
+    expect(logs.some((l) => l.source === 'minecraft' && l.line.includes('Done'))).toBe(true);
+    expect(logs.some((l) => l.source === 'playit' && l.line.includes('tunnel connected'))).toBe(
+      true,
+    );
+
+    // sendCommand works while hosting
+    controller.sendCommand('say Hello WorldPass');
+    expect(runner.commands).toContain('say Hello WorldPass');
+
+    // Lock exists in storage
+    const lockObj = await storage.getObject(getLockKey(worldId));
+    expect(lockObj.body.byteLength).toBeGreaterThan(0);
+
+    // Stop and upload
+    const uploadResult = await controller.stopAndUpload({ note: 'Session 1', pinned: true });
+    expect(uploadResult.entry.snapshotId).toBe('snap-test-1');
+    expect(uploadResult.entry.pinned).toBe(true);
+    expect(uploadResult.entry.note).toBe('Session 1');
+
+    expect(controller.getSnapshot().state).toBe('idle');
+    expect(controller.getSnapshot().lock).toBeNull();
+    expect(controller.getSnapshot().latestMetadata?.latestSnapshotId).toBe('snap-test-1');
+
+    // Verify manifest & metadata committed in storage
+    const manifestObj = await storage.getObject(getSnapshotManifestKey(worldId));
+    const manifest = SnapshotManifestSchema.parse(
+      JSON.parse(Buffer.from(manifestObj.body).toString('utf8')),
+    );
+    expect(manifest.snapshots).toHaveLength(1);
+    expect(manifest.snapshots[0]?.snapshotId).toBe('snap-test-1');
+
+    const metadataObj = await storage.getObject(getMetadataKey(worldId));
+    const metadata = WorldMetadataSchema.parse(
+      JSON.parse(Buffer.from(metadataObj.body).toString('utf8')),
+    );
+    expect(metadata.latestSnapshotId).toBe('snap-test-1');
+    expect(metadata.latestEpoch).toBe(1);
+
+    // Verify lock released
+    await expect(storage.getObject(getLockKey(worldId))).rejects.toMatchObject({
+      code: 'STORAGE_NOT_FOUND',
+    });
+
+    // Verify ConfigStore updated with sync state
+    const updatedConfig = await configStore.load();
+    const updatedWorld = updatedConfig.worlds.find((w) => w.worldId === worldId);
+    expect(updatedWorld?.lastSyncedSnapshotId).toBe('snap-test-1');
+    expect(updatedWorld?.lastSyncedEpoch).toBe(1);
+
+    // Verify full transition order
+    expect(states).toEqual(['checking', 'starting', 'hosting', 'stopping', 'uploading', 'idle']);
+
+    // sendCommand outside hosting throws INVALID_STATE_TRANSITION
+    expect(() => controller.sendCommand('list')).toThrow(WorldPassError);
+    try {
+      controller.sendCommand('list');
+    } catch (error) {
+      expect(isWorldPassError(error) && error.code === 'INVALID_STATE_TRANSITION').toBe(true);
+    }
+
+    unsubState();
+    unsubLog();
+    controller.dispose();
+  });
+
+  it('auto-downloads cloud snapshot when local server directory has no world data yet', async () => {
+    const { controller, storage, serverDir, configStore, worldId } = await setupHarness({
+      createWorld: false,
+    });
+
+    await seedCloudSnapshot({
+      storage,
+      worldId,
+      snapshotId: 'snap-cloud-initial',
+      epoch: 2,
+      createdBy: 'Bob',
+      worldContent: 'cloud-initial-world-bytes',
+    });
+
+    const states: HostState[] = [];
+    controller.onStateChange((snap) => {
+      if (states[states.length - 1] !== snap.state) {
+        states.push(snap.state);
+      }
+    });
+
+    await controller.startHosting();
+
+    expect(states).toEqual(['checking', 'downloading', 'starting', 'hosting']);
+    const downloaded = await readFile(path.join(serverDir, 'world', 'level.dat'), 'utf8');
+    expect(downloaded).toBe('cloud-initial-world-bytes');
+
+    const cfg = await configStore.load();
+    expect(cfg.worlds[0]?.lastSyncedSnapshotId).toBe('snap-cloud-initial');
+    expect(cfg.worlds[0]?.lastSyncedEpoch).toBe(2);
+
+    controller.dispose();
+  });
+
+  describe('pre-flight failures and force takeover', () => {
+    it('fails with JAVA_NOT_FOUND when Java is missing', async () => {
+      const { configStore, secretStore, storage } = await setupHarness();
+      const controller = new HostController({
+        configStore,
+        secretStore,
+        createStorageAdapter: () => storage,
+        runner: new FakeMinecraftRunner(),
+        playit: new FakePlayitManager(),
+        detectJavaFn: async () => {
+          throw new WorldPassError('JAVA_NOT_FOUND', 'Java not installed');
+        },
+        detectPlayitFn: async () => ({ binaryPath: 'playit', version: '0.15' }),
+      });
+
+      await expect(controller.startHosting()).rejects.toMatchObject({ code: 'JAVA_NOT_FOUND' });
+      expect(controller.getSnapshot().state).toBe('error');
+      expect(controller.getSnapshot().lastError?.code).toBe('JAVA_NOT_FOUND');
+      controller.dispose();
+    });
+
+    it('fails with EULA_NOT_ACCEPTED until acceptEula() is explicitly called', async () => {
+      const { controller } = await setupHarness({ eulaAccepted: false });
+
+      await expect(controller.startHosting()).rejects.toMatchObject({ code: 'EULA_NOT_ACCEPTED' });
+      expect(controller.getSnapshot().state).toBe('error');
+
+      await controller.acceptEula();
+      await controller.startHosting();
+      expect(controller.getSnapshot().state).toBe('hosting');
+      controller.dispose();
+    });
+
+    it('fails with PLAYIT_NOT_FOUND when playit binary is missing', async () => {
+      const { configStore, secretStore, storage } = await setupHarness();
+      const controller = new HostController({
+        configStore,
+        secretStore,
+        createStorageAdapter: () => storage,
+        runner: new FakeMinecraftRunner(),
+        playit: new FakePlayitManager(),
+        detectJavaFn: async () => ({
+          executablePath: 'java',
+          versionRaw: '21',
+          majorVersion: 21,
+        }),
+        detectPlayitFn: async () => {
+          throw new WorldPassError('PLAYIT_NOT_FOUND', 'playit missing');
+        },
+      });
+
+      await expect(controller.startHosting()).rejects.toMatchObject({ code: 'PLAYIT_NOT_FOUND' });
+      expect(controller.getSnapshot().state).toBe('error');
+      controller.dispose();
+    });
+
+    it('fails with LOCK_HELD_BY_OTHER and succeeds with force: true takeover', async () => {
+      const now = () => new Date('2026-05-01T12:00:00.000Z');
+      const storage = new InMemoryStorageAdapter({ now });
+      const { controller, worldId } = await setupHarness({ storage, now });
+
+      // Bob acquires the lock first
+      const bobLock = new LockManager({
+        storage,
+        worldId,
+        ownerId: 'client-bob',
+        ownerName: 'Bob',
+      });
+      await bobLock.acquire();
+
+      // Alice tries without force -> LOCK_HELD_BY_OTHER
+      await expect(controller.startHosting()).rejects.toMatchObject({
+        code: 'LOCK_HELD_BY_OTHER',
+      });
+      expect(controller.getSnapshot().state).toBe('error');
+      expect(controller.getSnapshot().lastError?.code).toBe('LOCK_HELD_BY_OTHER');
+
+      // Alice retries with force: true -> succeeds with epoch 2
+      await controller.startHosting({ force: true });
+      expect(controller.getSnapshot().state).toBe('hosting');
+      expect(controller.getSnapshot().lock?.epoch).toBe(2);
+      expect(controller.getSnapshot().lock?.ownerName).toBe('Alice');
+
+      controller.dispose();
+    });
+  });
+
+  it('emits DRIFT_DETECTED warning when local server.jar or mods differ from remote metadata', async () => {
+    const { controller, storage, worldId } = await setupHarness({
+      serverJarContent: 'local-server-jar-v2',
+      mods: { 'mod-a.jar': 'v2-changed', 'mod-c.jar': 'new-mod' },
+      lastSyncedSnapshotId: 'snap-1',
+      lastSyncedEpoch: 1,
+    });
+
+    await seedCloudSnapshot({
+      storage,
+      worldId,
+      snapshotId: 'snap-1',
+      epoch: 1,
+      createdBy: 'Alice',
+      worldContent: 'world-v1',
+      serverJarContent: 'remote-server-jar-v1',
+      mods: { 'mod-a.jar': 'v1-old', 'mod-b.jar': 'removed-mod' },
+    });
+
+    const warnings: HostWarning[] = [];
+    controller.onWarning((w) => warnings.push(w));
+
+    await controller.startHosting();
+
+    expect(controller.getSnapshot().state).toBe('hosting');
+    expect(controller.getSnapshot().drift).toEqual({
+      matches: false,
+      jarChanged: true,
+      addedMods: ['mod-c.jar'],
+      removedMods: ['mod-b.jar'],
+      changedMods: ['mod-a.jar'],
+    });
+    expect(warnings.some((w) => w.code === 'DRIFT_DETECTED')).toBe(true);
+
+    controller.dispose();
+  });
+
+  describe('conflict pause & resolution', () => {
+    it('pauses in conflict and resolves with use_cloud (creating .bak backup and updating sync state)', async () => {
+      const { controller, storage, serverDir, configStore, worldId } = await setupHarness({
+        worldContent: 'my-local-unsynced-world',
+        lastSyncedSnapshotId: 'snap-old',
+        lastSyncedEpoch: 1,
+      });
+
+      await seedCloudSnapshot({
+        storage,
+        worldId,
+        snapshotId: 'snap-cloud-2',
+        epoch: 3,
+        createdBy: 'Bob',
+        worldContent: 'cloud-latest-world-content',
+      });
+
+      await controller.startHosting();
+
+      const conflictSnap = controller.getSnapshot();
+      expect(conflictSnap.state).toBe('conflict');
+      expect(conflictSnap.conflict).toMatchObject({
+        localSnapshotId: 'snap-old',
+        localEpoch: 1,
+        cloudSnapshotId: 'snap-cloud-2',
+        cloudEpoch: 3,
+        cloudCreatedBy: 'Bob',
+      });
+
+      await controller.resolveConflict('use_cloud');
+
+      expect(controller.getSnapshot().state).toBe('hosting');
+      expect(controller.getSnapshot().conflict).toBeNull();
+
+      // Cloud world was extracted
+      const currentLevelDat = await readFile(path.join(serverDir, 'world', 'level.dat'), 'utf8');
+      expect(currentLevelDat).toBe('cloud-latest-world-content');
+
+      // Local world was backed up with .bak- suffix
+      const dirEntries = await readdir(serverDir);
+      const backupDir = dirEntries.find((name) => name.startsWith('world.bak-'));
+      expect(backupDir).toBeDefined();
+      const backedUpData = await readFile(path.join(serverDir, backupDir!, 'level.dat'), 'utf8');
+      expect(backedUpData).toBe('my-local-unsynced-world');
+
+      // Sync state updated
+      const cfg = await configStore.load();
+      expect(cfg.worlds[0]?.lastSyncedSnapshotId).toBe('snap-cloud-2');
+      expect(cfg.worlds[0]?.lastSyncedEpoch).toBe(3);
+
+      controller.dispose();
+    });
+
+    it('pauses in conflict and resolves with keep_local (skipping download)', async () => {
+      const { controller, storage, serverDir, worldId } = await setupHarness({
+        worldContent: 'keep-my-local-world',
+        lastSyncedSnapshotId: 'snap-old',
+        lastSyncedEpoch: 1,
+      });
+
+      await seedCloudSnapshot({
+        storage,
+        worldId,
+        snapshotId: 'snap-cloud-2',
+        epoch: 3,
+        createdBy: 'Bob',
+        worldContent: 'cloud-world-should-not-overwrite',
+      });
+
+      await controller.startHosting();
+      expect(controller.getSnapshot().state).toBe('conflict');
+
+      await controller.resolveConflict('keep_local');
+
+      expect(controller.getSnapshot().state).toBe('hosting');
+      expect(controller.getSnapshot().conflict).toBeNull();
+
+      const currentLevelDat = await readFile(path.join(serverDir, 'world', 'level.dat'), 'utf8');
+      expect(currentLevelDat).toBe('keep-my-local-world');
+
+      controller.dispose();
+    });
+  });
+
+  it('keeps lock on upload failure, transitions to upload_failed, and succeeds on retryUpload()', async () => {
+    const innerStorage = new InMemoryStorageAdapter({
+      now: () => new Date('2026-05-01T12:00:00.000Z'),
+    });
+    let failSnapshotPuts = false;
+
+    const flakyStorage: StorageAdapter = {
+      getObject: (key, opts) => innerStorage.getObject(key, opts),
+      headObject: (key, opts) => innerStorage.headObject(key, opts),
+      deleteObject: (key, opts) => innerStorage.deleteObject(key, opts),
+      listObjects: (prefix, opts) => innerStorage.listObjects(prefix, opts),
+      getServerTime: (opts) => innerStorage.getServerTime(opts),
+      putObject: (
+        key: string,
+        body: Uint8Array,
+        opts?: PutObjectOptions,
+      ): Promise<PutObjectResult> => {
+        if (failSnapshotPuts && key.includes('/snapshots/')) {
+          return Promise.reject(new WorldPassError('STORAGE_ERROR', 'Simulated network outage'));
+        }
+        return innerStorage.putObject(key, body, opts);
+      },
+    };
+
+    const { controller, configStore, worldId } = await setupHarness({ storage: flakyStorage });
+
+    await controller.startHosting();
+    expect(controller.getSnapshot().state).toBe('hosting');
+
+    // Simulate network drop during upload
+    failSnapshotPuts = true;
+    await expect(controller.stopAndUpload({ note: 'Retry test' })).rejects.toMatchObject({
+      code: 'STORAGE_ERROR',
+    });
+
+    // Controller must be in upload_failed and STILL HOLD the lock!
+    expect(controller.getSnapshot().state).toBe('upload_failed');
+    expect(controller.getSnapshot().lastError?.code).toBe('STORAGE_ERROR');
+    expect(controller.getSnapshot().lock).not.toBeNull();
+    const stillLocked = await innerStorage.getObject(getLockKey(worldId));
+    expect(stillLocked.body.byteLength).toBeGreaterThan(0);
+
+    // Network recovers -> retryUpload succeeds, commits snapshot, releases lock, returns to idle
+    failSnapshotPuts = false;
+    const retryResult = await controller.retryUpload();
+    expect(retryResult.entry.note).toBe('Retry test');
+    expect(controller.getSnapshot().state).toBe('idle');
+    expect(controller.getSnapshot().lock).toBeNull();
+
+    // Lock released from storage
+    await expect(innerStorage.getObject(getLockKey(worldId))).rejects.toMatchObject({
+      code: 'STORAGE_NOT_FOUND',
+    });
+
+    // ConfigStore sync state updated
+    const cfg = await configStore.load();
+    expect(cfg.worlds[0]?.lastSyncedSnapshotId).toBe(retryResult.entry.snapshotId);
+
+    controller.dispose();
+  });
+
+  it('transitions to fenced on LOCK_LOST from heartbeat and blocks further uploads', async () => {
+    const now = () => new Date('2026-05-01T12:00:00.000Z');
+    const storage = new InMemoryStorageAdapter({ now });
+    const { controller, worldId } = await setupHarness({
+      storage,
+      now,
+      lockHeartbeatIntervalMs: 25,
+    });
+
+    const warnings: HostWarning[] = [];
+    controller.onWarning((w) => warnings.push(w));
+
+    const fencedPromise = new Promise<void>((resolve) => {
+      const unsub = controller.onStateChange((snap) => {
+        if (snap.state === 'fenced') {
+          unsub();
+          resolve();
+        }
+      });
+    });
+
+    await controller.startHosting();
+    expect(controller.getSnapshot().state).toBe('hosting');
+
+    // Bob force-steals the lock mid-session
+    const bobLock = new LockManager({
+      storage,
+      worldId,
+      ownerId: 'client-bob',
+      ownerName: 'Bob',
+    });
+    const bobLease = await bobLock.acquire({ force: true });
+    expect(bobLease.epoch).toBe(2);
+
+    // Wait for Alice's heartbeat to detect LOCK_LOST and fence her controller
+    await fencedPromise;
+
+    expect(controller.getSnapshot().state).toBe('fenced');
+    expect(controller.getSnapshot().lock).toBeNull();
+    expect(warnings.some((w) => w.code === 'LOCK_LOST')).toBe(true);
+
+    // Subsequent upload attempts are blocked
+    await expect(controller.retryUpload()).rejects.toMatchObject({ code: 'LOCK_LOST' });
+    await expect(controller.stopAndUpload()).rejects.toMatchObject({
+      code: 'INVALID_STATE_TRANSITION',
+    });
+
+    // Resetting from fenced returns to idle and does NOT delete Bob's lock
+    await controller.resetFromErrorOrFenced();
+    expect(controller.getSnapshot().state).toBe('idle');
+
+    const lockAfterReset = await storage.getObject(getLockKey(worldId));
+    const parsedLock = JSON.parse(Buffer.from(lockAfterReset.body).toString('utf8')) as {
+      ownerName: string;
+      epoch: number;
+    };
+    expect(parsedLock.ownerName).toBe('Bob');
+    expect(parsedLock.epoch).toBe(2);
+
+    controller.dispose();
+  });
+
+  it('handles STOP_TIMEOUT without auto-killing and supports explicit forceKill()', async () => {
+    const { controller, runner } = await setupHarness();
+    const warnings: HostWarning[] = [];
+    controller.onWarning((w) => warnings.push(w));
+
+    await controller.startHosting();
+    expect(controller.getSnapshot().state).toBe('hosting');
+
+    runner.failNextStopWithTimeout = true;
+    await expect(controller.stopAndUpload()).rejects.toMatchObject({ code: 'STOP_TIMEOUT' });
+
+    // Remains in 'stopping' with stopTimedOut: true and NEVER auto-kills
+    expect(controller.getSnapshot().state).toBe('stopping');
+    expect(controller.getSnapshot().stopTimedOut).toBe(true);
+    expect(runner.isRunning()).toBe(true);
+    expect(runner.forceKillCalls).toBe(0);
+    expect(warnings.some((w) => w.code === 'STOP_TIMEOUT')).toBe(true);
+
+    // Explicit forceKill() terminates the process and clears stopTimedOut
+    await controller.forceKill();
+    expect(runner.forceKillCalls).toBe(1);
+    expect(runner.isRunning()).toBe(false);
+    expect(controller.getSnapshot().stopTimedOut).toBe(false);
+
+    // Now stopAndUpload() from 'stopping' completes upload and returns to 'idle'
+    const result = await controller.stopAndUpload();
+    expect(result.entry.snapshotId).toBe('snap-test-1');
+    expect(controller.getSnapshot().state).toBe('idle');
+
+    controller.dispose();
+  });
+
+  it('rejects invalid state transitions cleanly', async () => {
+    const { controller } = await setupHarness();
+
+    await expect(controller.stopAndUpload()).rejects.toMatchObject({
+      code: 'INVALID_STATE_TRANSITION',
+    });
+    await expect(controller.retryUpload()).rejects.toMatchObject({
+      code: 'INVALID_STATE_TRANSITION',
+    });
+    await expect(controller.resolveConflict('use_cloud')).rejects.toMatchObject({
+      code: 'INVALID_STATE_TRANSITION',
+    });
+    await expect(controller.resetFromErrorOrFenced()).rejects.toMatchObject({
+      code: 'INVALID_STATE_TRANSITION',
+    });
+
+    await controller.startHosting();
+    await expect(controller.startHosting()).rejects.toMatchObject({
+      code: 'INVALID_STATE_TRANSITION',
+    });
+
+    controller.dispose();
+  });
+});
