@@ -1,0 +1,240 @@
+:root {
+  color-scheme: dark;
+  --bg: #0a0d12;
+  --window: #0f131b;
+  --sidebar: #0c1017;
+  --card: #151b26;
+  --card-2: #1b2332;
+  --border: #253045;
+  --text: #eef2f9;
+  --muted: #93a1b8;
+  --emerald: #34d399;
+  --emerald-dim: rgba(52, 211, 153, 0.14);
+  --sky: #38bdf8;
+  --sky-dim: rgba(56, 189, 248, 0.14);
+  --amber: #fbbf24;
+  --amber-dim: rgba(251, 191, 36, 0.15);
+  --rose: #fb7185;
+  --rose-dim: rgba(251, 113, 133, 0.15);
+  --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  scrollbar-color: #313f59 #0c1017;
+  accent-color: #34d399;
+}
+
+@supports not (scrollbar-color: auto) {
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: #0c1017;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: #313f59;
+    border-radius: 6px;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background:
+    radial-gradient(900px 420px at 18% -5%, rgba(52, 211, 153, 0.11), transparent 60%),
+    radial-gradient(900px 420px at 88% 0%, rgba(56, 189, 248, 0.09), transparent 60%), var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible {
+  outline: 2px solid var(--emerald);
+  outline-offset: 2px;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 18px;
+}
+
+.card.warn {
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(54, 41, 14, 0.35);
+}
+
+.card.danger {
+  border-color: rgba(251, 113, 133, 0.45);
+  background: rgba(56, 20, 30, 0.35);
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--card-2);
+  color: var(--text);
+  font: 600 13.5px / 1 var(--font);
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease;
+}
+
+.btn:hover:not(:disabled) {
+  background: #242f42;
+}
+
+.btn.primary {
+  background: var(--emerald);
+  border-color: var(--emerald);
+  color: #052219;
+  font-weight: 700;
+}
+
+.btn.primary:hover:not(:disabled) {
+  background: #4be4ab;
+}
+
+.btn.danger {
+  background: var(--rose);
+  border-color: var(--rose);
+  color: #2a0710;
+  font-weight: 700;
+}
+
+.btn.danger:hover:not(:disabled) {
+  background: #fc8da0;
+}
+
+.btn.amber {
+  background: var(--amber);
+  border-color: var(--amber);
+  color: #261a04;
+  font-weight: 700;
+}
+
+.btn.amber:hover:not(:disabled) {
+  background: #fcd056;
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font: 700 12px / 1 var(--mono);
+  padding: 6px 12px;
+  border-radius: 999px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+}
+
+.status-pill.idle {
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+}
+
+.status-pill.hosting {
+  background: var(--emerald-dim);
+  color: var(--emerald);
+}
+
+.status-pill.friend {
+  background: var(--sky-dim);
+  color: var(--sky);
+}
+
+.status-pill.uploading {
+  background: var(--sky-dim);
+  color: var(--sky);
+}
+
+.status-pill.busy {
+  background: var(--sky-dim);
+  color: var(--sky);
+}
+
+.status-pill.retry {
+  background: var(--amber-dim);
+  color: var(--amber);
+}
+
+.status-pill.fenced {
+  background: var(--rose-dim);
+  color: var(--rose);
+}
+
+.status-pill.error {
+  background: var(--rose-dim);
+  color: var(--rose);
+}
+
+.input {
+  width: 100%;
+  background: #0b0f17;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  color: var(--text);
+  font: 13px var(--mono);
+}
+
+.input:focus {
+  border-color: var(--emerald);
+}
+
+.input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.page-head h1 {
+  margin: 0;
+  font-size: 24px;
+  letter-spacing: -0.02em;
+}
+
+.page-head p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 13.5px;
+}
+
+.toast {
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  z-index: 50;
+  background: #14261f;
+  border: 1px solid rgba(52, 211, 153, 0.5);
+  color: #b8f5da;
+  padding: 10px 14px;
+  border-radius: 10px;
+  font: 600 13px / 1.3 var(--font);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
