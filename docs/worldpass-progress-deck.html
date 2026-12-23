@@ -1,0 +1,1443 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>WorldPass — Sprint 5 Complete: Progress &amp; Your Next Steps</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e14;
+      --bg-glow-1: rgba(52, 211, 153, 0.13);
+      --bg-glow-2: rgba(56, 189, 248, 0.11);
+      --surface: #121824;
+      --surface-2: #192233;
+      --surface-3: #202c42;
+      --slide-bg-top: rgba(21, 28, 42, 0.96);
+      --slide-bg-bot: rgba(14, 19, 30, 0.96);
+      --border: #2c3a54;
+      --border-strong: #465b80;
+      --text: #f1f5fb;
+      --muted: #a9b8cf;
+      --emerald: #34d399;
+      --emerald-ink: #042419;
+      --emerald-dim: rgba(52, 211, 153, 0.15);
+      --sky: #38bdf8;
+      --sky-dim: rgba(56, 189, 248, 0.15);
+      --amber: #fbbf24;
+      --amber-ink: #2a1a00;
+      --amber-dim: rgba(251, 191, 36, 0.15);
+      --rose: #fb7185;
+      --rose-dim: rgba(251, 113, 133, 0.15);
+      --violet: #c4b5fd;
+      --violet-dim: rgba(167, 139, 250, 0.16);
+      --focus: #38bdf8;
+      --radius: 16px;
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      scrollbar-color: #3a4c6b #0f141e;
+    }
+
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #f3f6fb;
+      --bg-glow-1: rgba(16, 185, 129, 0.10);
+      --bg-glow-2: rgba(14, 165, 233, 0.10);
+      --surface: #ffffff;
+      --surface-2: #eef3fa;
+      --surface-3: #e2eaf6;
+      --slide-bg-top: rgba(255, 255, 255, 0.98);
+      --slide-bg-bot: rgba(248, 251, 255, 0.98);
+      --border: #c9d5e8;
+      --border-strong: #8fa6c9;
+      --text: #0f172a;
+      --muted: #42526b;
+      --emerald: #059669;
+      --emerald-ink: #ffffff;
+      --emerald-dim: rgba(5, 150, 105, 0.12);
+      --sky: #0284c7;
+      --sky-dim: rgba(2, 132, 199, 0.12);
+      --amber: #b45309;
+      --amber-ink: #ffffff;
+      --amber-dim: rgba(180, 83, 9, 0.12);
+      --rose: #be123c;
+      --rose-dim: rgba(190, 18, 60, 0.11);
+      --violet: #6d28d9;
+      --violet-dim: rgba(109, 40, 217, 0.11);
+      --focus: #0284c7;
+      scrollbar-color: #9bb0cf #e7eef8;
+    }
+
+    @media (prefers-contrast: more) {
+      :root {
+        --border: #6077a0;
+        --muted: #d2def0;
+      }
+      :root[data-theme="light"] {
+        --border: #4d6285;
+        --muted: #1f2b3d;
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      height: 100%;
+      background:
+        radial-gradient(900px 520px at 14% -10%, var(--bg-glow-1), transparent 60%),
+        radial-gradient(900px 520px at 88% 8%, var(--bg-glow-2), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      line-height: 1.5;
+      overflow: hidden;
+    }
+
+    .visually-hidden:where(:not(:focus-within, :active)) {
+      position: absolute !important;
+      clip-path: inset(50%) !important;
+      overflow: hidden !important;
+      width: 1px !important;
+      height: 1px !important;
+      margin: -1px !important;
+      padding: 0 !important;
+      border: 0 !important;
+      white-space: nowrap !important;
+    }
+
+    .skip-link {
+      position: fixed;
+      top: 10px;
+      left: 10px;
+      z-index: 100;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: var(--emerald);
+      color: var(--emerald-ink);
+      font-weight: 700;
+      text-decoration: none;
+    }
+
+    :where(a:any-link, button, input, [tabindex]):focus-visible {
+      outline: 3px solid var(--focus);
+      outline-offset: 3px;
+    }
+
+    .app-shell {
+      display: grid;
+      grid-template-rows: auto 4px 1fr auto;
+      height: 100vh;
+    }
+
+    /* Header */
+    header.topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 22px;
+      border-bottom: 1px solid var(--border);
+      background: color-mix(in oklab, var(--bg) 88%, transparent);
+      backdrop-filter: blur(12px);
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      font-size: 15px;
+    }
+
+    .brand-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      display: grid;
+      place-items: center;
+      background: linear-gradient(135deg, #10b981, #0ea5e9);
+      color: #05161a;
+      font-weight: 900;
+      font-size: 16px;
+      border: 1px solid transparent;
+    }
+
+    .brand-sub {
+      font-weight: 500;
+      color: var(--muted);
+      font-size: 13px;
+      margin-left: 4px;
+    }
+
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .status-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 11px;
+      border-radius: 999px;
+      font: 700 12px/1 var(--mono);
+      background: var(--emerald-dim);
+      color: var(--emerald);
+      border: 1px solid color-mix(in oklab, var(--emerald) 45%, transparent);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      min-height: 36px;
+      min-width: 36px;
+      padding: 8px 13px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font: 600 13px/1 var(--font);
+      text-decoration: none;
+      cursor: pointer;
+      transition: background 140ms ease, border-color 140ms ease, transform 110ms ease;
+    }
+
+    .btn:hover { background: var(--surface-2); border-color: var(--border-strong); }
+    .btn:active { transform: translateY(1px); }
+    .btn.primary {
+      background: var(--emerald);
+      border-color: var(--emerald);
+      color: var(--emerald-ink);
+      font-weight: 800;
+    }
+    .btn.primary:hover { filter: brightness(1.08); }
+    .btn[aria-disabled="true"], .btn:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+      transform: none;
+    }
+
+    .progress-track {
+      background: var(--surface-2);
+      width: 100%;
+      height: 4px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 12.5%;
+      background: linear-gradient(90deg, var(--emerald), var(--sky));
+      transition: width 220ms ease;
+    }
+
+    /* Main stage */
+    main.stage {
+      position: relative;
+      overflow-y: auto;
+      padding: 24px 20px 34px;
+      display: grid;
+      place-items: start center;
+    }
+
+    .slide {
+      width: min(1080px, 100%);
+      margin: auto 0;
+      background: linear-gradient(180deg, var(--slide-bg-top), var(--slide-bg-bot));
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      padding: clamp(22px, 3.6vw, 44px);
+      box-shadow: 0 22px 72px rgba(0, 0, 0, 0.36);
+      animation: fadeSlide 200ms ease-out;
+    }
+
+    .slide[hidden] { display: none; }
+
+    @keyframes fadeSlide {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .slide { animation: none; }
+      .progress-fill, .btn, .sprint-tab, .os-tab { transition: none; }
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font: 700 12px/1 var(--mono);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--emerald);
+      background: var(--emerald-dim);
+      border: 1px solid color-mix(in oklab, var(--emerald) 35%, transparent);
+      padding: 6px 11px;
+      border-radius: 999px;
+      margin-bottom: 14px;
+    }
+
+    .eyebrow.sky { color: var(--sky); background: var(--sky-dim); border-color: color-mix(in oklab, var(--sky) 35%, transparent); }
+    .eyebrow.amber { color: var(--amber); background: var(--amber-dim); border-color: color-mix(in oklab, var(--amber) 35%, transparent); }
+    .eyebrow.violet { color: var(--violet); background: var(--violet-dim); border-color: color-mix(in oklab, var(--violet) 35%, transparent); }
+
+    .slide-title {
+      font-size: clamp(26px, 3.8vw, 42px);
+      line-height: 1.12;
+      letter-spacing: -0.03em;
+      margin: 0 0 12px;
+      font-weight: 800;
+    }
+
+    .lead {
+      font-size: clamp(15px, 1.55vw, 17.5px);
+      color: var(--muted);
+      margin: 0 0 22px;
+      max-width: 78ch;
+    }
+
+    h3 {
+      margin: 0 0 8px;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    p { margin: 0 0 10px; }
+    p:last-child { margin-bottom: 0; }
+
+    code, pre {
+      font-family: var(--mono);
+      font-size: 0.88em;
+    }
+
+    code {
+      background: var(--surface-3);
+      padding: 2px 6px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+    }
+
+    /* Grids & Cards */
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+
+    @media (max-width: 860px) {
+      .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-3 { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 720px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+    }
+
+    .card.accent-emerald { border-color: color-mix(in oklab, var(--emerald) 50%, var(--border)); }
+    .card.accent-sky { border-color: color-mix(in oklab, var(--sky) 50%, var(--border)); }
+    .card.accent-amber { border-color: color-mix(in oklab, var(--amber) 55%, var(--border)); }
+    .card.accent-rose { border-color: color-mix(in oklab, var(--rose) 50%, var(--border)); }
+
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 15px 16px;
+    }
+    .stat-num {
+      font-size: 28px;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1.1;
+      margin-bottom: 4px;
+    }
+    .stat-num.emerald { color: var(--emerald); }
+    .stat-num.sky { color: var(--sky); }
+    .stat-num.amber { color: var(--amber); }
+    .stat-num.violet { color: var(--violet); }
+    .stat-label { font-size: 13px; color: var(--muted); font-weight: 600; }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font: 700 11.5px/1.2 var(--mono);
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+    }
+    .badge.done { background: var(--emerald-dim); color: var(--emerald); border-color: color-mix(in oklab, var(--emerald) 45%, transparent); }
+    .badge.todo { background: var(--amber-dim); color: var(--amber); border-color: color-mix(in oklab, var(--amber) 45%, transparent); }
+    .badge.info { background: var(--sky-dim); color: var(--sky); border-color: color-mix(in oklab, var(--sky) 45%, transparent); }
+    .badge.warn { background: var(--rose-dim); color: var(--rose); border-color: color-mix(in oklab, var(--rose) 45%, transparent); }
+
+    .clean-list {
+      margin: 10px 0 0;
+      padding-left: 18px;
+      color: var(--muted);
+      font-size: 14px;
+    }
+    .clean-list li { margin-bottom: 7px; }
+    .clean-list li strong { color: var(--text); }
+
+    .callout {
+      margin-top: 16px;
+      padding: 14px 16px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      font-size: 14px;
+      display: flex;
+      gap: 12px;
+      align-items: flex-start;
+    }
+    .callout.amber {
+      background: var(--amber-dim);
+      border-color: color-mix(in oklab, var(--amber) 45%, transparent);
+    }
+    .callout.emerald {
+      background: var(--emerald-dim);
+      border-color: color-mix(in oklab, var(--emerald) 45%, transparent);
+    }
+    .callout.sky {
+      background: var(--sky-dim);
+      border-color: color-mix(in oklab, var(--sky) 45%, transparent);
+    }
+    .callout-icon {
+      font-size: 18px;
+      line-height: 1.2;
+      flex: 0 0 auto;
+    }
+
+    /* Sprint Tabs */
+    .tab-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 16px;
+    }
+
+    .sprint-tab, .os-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-height: 40px;
+      padding: 9px 14px;
+      border-radius: 11px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      font: 700 13px/1.2 var(--font);
+      cursor: pointer;
+      transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+    .sprint-tab:hover, .os-tab:hover { background: var(--surface-2); color: var(--text); }
+    .sprint-tab[aria-selected="true"], .os-tab[aria-selected="true"] {
+      background: var(--emerald-dim);
+      border-color: var(--emerald);
+      color: var(--text);
+    }
+
+    .panel-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px;
+    }
+
+    /* Pipeline steps on Slide 4 */
+    .pipeline {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 8px;
+    }
+    @media (max-width: 900px) {
+      .pipeline { grid-template-columns: 1fr; }
+    }
+    .pipe-step {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 15px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .pipe-num {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      display: grid;
+      place-items: center;
+      font: 800 13px/1 var(--mono);
+      background: var(--sky-dim);
+      color: var(--sky);
+      border: 1px solid color-mix(in oklab, var(--sky) 40%, transparent);
+    }
+    .pipe-step h3 { font-size: 14.5px; margin: 0; }
+    .pipe-step p { font-size: 13px; color: var(--muted); margin: 0; }
+    .pipe-time { font: 700 11.5px/1 var(--mono); color: var(--emerald); margin-top: auto; padding-top: 6px; }
+
+    /* Copyable command bar */
+    .cmd-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 9px 12px;
+      margin: 8px 0;
+    }
+    .cmd-box code {
+      background: transparent;
+      border: none;
+      padding: 0;
+      color: var(--emerald);
+      font-size: 13px;
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+    .copy-btn {
+      flex: 0 0 auto;
+      min-height: 30px;
+      padding: 5px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font: 600 12px/1 var(--font);
+      cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--border-strong); background: var(--surface-3); }
+
+    /* Modal pills */
+    .modal-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .modal-pill {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 11px;
+      font-size: 13px;
+    }
+    .modal-pill strong { color: var(--text); display: block; font-size: 12.5px; }
+    .modal-pill span { color: var(--muted); font-size: 12px; }
+
+    /* Interactive Checklist */
+    .check-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+      padding: 12px 16px;
+      border-radius: 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+    .meter-wrap {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex: 1 1 260px;
+    }
+    .meter {
+      flex: 1;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--surface-3);
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .meter-bar {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--emerald), var(--sky));
+      transition: width 180ms ease;
+    }
+
+    .checklist-group {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+    }
+    .checklist-group h3 {
+      font-size: 14px;
+      margin-bottom: 10px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .check-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 7px 6px;
+      border-radius: 9px;
+      cursor: pointer;
+    }
+    .check-row:hover { background: var(--surface-2); }
+    .check-row input[type="checkbox"] {
+      width: 20px;
+      height: 20px;
+      margin: 2px 0 0;
+      accent-color: var(--emerald);
+      flex: 0 0 auto;
+      cursor: pointer;
+    }
+    .check-row label {
+      font-size: 13.5px;
+      color: var(--text);
+      cursor: pointer;
+      flex: 1;
+    }
+    .check-row label small {
+      display: block;
+      color: var(--muted);
+      font-size: 12px;
+      margin-top: 2px;
+    }
+    .check-row.checked label {
+      text-decoration: line-through;
+      color: var(--muted);
+    }
+
+    /* Footer nav */
+    footer.bottombar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 22px;
+      border-top: 1px solid var(--border);
+      background: color-mix(in oklab, var(--bg) 90%, transparent);
+      backdrop-filter: blur(12px);
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .slide-dots {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .dot-btn {
+      min-width: 30px;
+      min-height: 30px;
+      padding: 4px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      font: 700 12px/1 var(--mono);
+      cursor: pointer;
+    }
+    .dot-btn:hover { background: var(--surface-2); color: var(--text); }
+    .dot-btn[aria-current="step"] {
+      background: var(--emerald);
+      border-color: var(--emerald);
+      color: var(--emerald-ink);
+    }
+
+    .nav-controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .counter {
+      font: 700 13px/1 var(--mono);
+      color: var(--muted);
+      min-width: 54px;
+      text-align: center;
+    }
+    .kbd-hint {
+      font-size: 12px;
+      color: var(--muted);
+    }
+    @media (max-width: 700px) {
+      .kbd-hint { display: none; }
+    }
+
+    /* Table */
+    table.data-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+      margin-top: 8px;
+    }
+    table.data-table caption {
+      text-align: left;
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+    table.data-table th, table.data-table td {
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    table.data-table th {
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      background: var(--surface-2);
+    }
+
+    /* Forced Colors Mode (Windows High Contrast) */
+    @media (forced-colors: active) {
+      .slide, .card, .stat-card, .panel-box, .pipe-step, .callout, .btn, .dot-btn, .cmd-box, .badge {
+        border: 1px solid CanvasText;
+        box-shadow: none;
+        background: Canvas;
+        color: CanvasText;
+      }
+      .btn.primary, .dot-btn[aria-current="step"], .sprint-tab[aria-selected="true"], .os-tab[aria-selected="true"] {
+        background: Highlight;
+        color: HighlightText;
+        border-color: Highlight;
+      }
+      .progress-fill, .meter-bar {
+        background: Highlight;
+      }
+    }
+  </style>
+</head>
+<body>
+  <a href="#slide-stage" class="skip-link visually-hidden">Skip to presentation slides</a>
+  <div id="live-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-icon" aria-hidden="true">W</span>
+        <span>WorldPass</span>
+        <span class="brand-sub">Progress &amp; Launch Guide</span>
+      </div>
+      <div class="top-actions">
+        <span class="status-chip"><span aria-hidden="true">✓</span> Sprints 1–5 Complete (v0.1.0)</span>
+        <button type="button" class="btn" id="themeToggle" aria-pressed="false">Light Theme</button>
+        <button type="button" class="btn" id="jumpChecklist">Jump to Checklist</button>
+      </div>
+    </header>
+
+    <div class="progress-track" aria-hidden="true">
+      <div class="progress-fill" id="progressFill"></div>
+    </div>
+
+    <main id="slide-stage" class="stage" tabindex="-1">
+
+      <!-- SLIDE 1: THE SHORT ANSWER -->
+      <article class="slide" data-title="What Sprint 5 Done Means">
+        <span class="eyebrow"><span aria-hidden="true">✓</span> Status Briefing · WorldPass v0.1.0</span>
+        <h1 class="slide-title">Sprint 5 is done — what does that actually mean?</h1>
+        <p class="lead">
+          <strong>All 5 planned engineering sprints are 100% finished and merged into <code>main</code>.</strong>
+          You have a complete, tested desktop app on your machine. There are no more coding sprints left for v1 — what remains is <strong>one-time cloud setup, packaging, and a real-world test run with a friend</strong>.
+        </p>
+
+        <div class="grid-4" style="margin-bottom: 18px;">
+          <div class="stat-card">
+            <div class="stat-num emerald">5 / 5</div>
+            <div class="stat-label">Sprints Merged to <code>main</code></div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-num sky">284 / 284</div>
+            <div class="stat-label">Automated Tests Passing</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-num violet">58 Files</div>
+            <div class="stat-label">App Source Across 10 Layers</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-num amber">65 Commits</div>
+            <div class="stat-label">Local Only (Not Pushed Yet)</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card accent-emerald">
+            <h3><span class="badge done"><span aria-hidden="true">✓</span> Done (Code &amp; Tests)</span></h3>
+            <ul class="clean-list">
+              <li><strong>Full Electron + React desktop app:</strong> Dashboard, Live Console, Snapshots manager, Settings &amp; Onboarding, System Tray, and 7 safety modals.</li>
+              <li><strong>Anti-corruption engine:</strong> Distributed Cloudflare R2 lease lock (120s TTL, 30s heartbeat, monotonic epoch fencing), safe tar.gz snapshots, drift detection, and OS keyring encryption.</li>
+              <li><strong>Packaging &amp; Docs:</strong> <code>electron-builder.yml</code>, app icons, plain-English <code>README.md</code>, and release checklist.</li>
+            </ul>
+          </div>
+
+          <div class="card accent-amber">
+            <h3><span class="badge todo"><span aria-hidden="true">→</span> Still Needed (Human Steps)</span></h3>
+            <ul class="clean-list">
+              <li><strong>Push to GitHub:</strong> Your 65 local commits are ahead of <code>origin/main</code>.</li>
+              <li><strong>Free cloud accounts:</strong> Create your Cloudflare R2 bucket + scoped API token, and your shared <code>playit.gg</code> Minecraft tunnel.</li>
+              <li><strong>Build real installers &amp; smoke-test:</strong> Automated tests used an in-memory fake R2; you still need to test with live R2 + <code>playit.gg</code> on Windows/Linux before game night.</li>
+            </ul>
+          </div>
+        </div>
+      </article>
+
+      <!-- SLIDE 2: WHAT WE BUILT ACROSS SPRINTS 1-5 -->
+      <article class="slide" data-title="Sprints 1 to 5 Breakdown" hidden>
+        <span class="eyebrow sky"><span aria-hidden="true">★</span> Engineering Recap</span>
+        <h2 class="slide-title">What was built across Sprints 1 to 5</h2>
+        <p class="lead">
+          Every sprint was built in isolated branches, verified by automated QA, and merged cleanly into <code>main</code>. Click any sprint below to see what it delivered in plain English.
+        </p>
+
+        <div class="tab-row" role="tablist" aria-label="Sprint breakdown">
+          <button type="button" class="sprint-tab" role="tab" aria-selected="true" data-sprint="0"><span aria-hidden="true">✓</span> Sprint 1: Foundation</button>
+          <button type="button" class="sprint-tab" role="tab" aria-selected="false" data-sprint="1"><span aria-hidden="true">✓</span> Sprint 2: Lock &amp; Sync (+Audit)</button>
+          <button type="button" class="sprint-tab" role="tab" aria-selected="false" data-sprint="2"><span aria-hidden="true">✓</span> Sprint 3: Engine &amp; Tray</button>
+          <button type="button" class="sprint-tab" role="tab" aria-selected="false" data-sprint="3"><span aria-hidden="true">✓</span> Sprint 4: React UI &amp; Modals</button>
+          <button type="button" class="sprint-tab" role="tab" aria-selected="false" data-sprint="4"><span aria-hidden="true">✓</span> Sprint 5: Packaging &amp; QA</button>
+        </div>
+
+        <div class="panel-box" id="sprintPanel" role="tabpanel">
+          <!-- Populated by JS -->
+        </div>
+
+        <div class="callout emerald">
+          <span class="callout-icon" aria-hidden="true">✓</span>
+          <div>
+            <strong>Verified just now:</strong> Running <code>npm test</code> executed all <strong>26 test suites (284 tests)</strong> in 2.6 seconds with zero failures across all 10 architecture layers.
+          </div>
+        </div>
+      </article>
+
+      <!-- SLIDE 3: INSIDE YOUR FINISHED APP -->
+      <article class="slide" data-title="Inside Your Finished App" hidden>
+        <span class="eyebrow violet"><span aria-hidden="true">◈</span> What You Get in v0.1.0</span>
+        <h2 class="slide-title">Inside the WorldPass Desktop App</h2>
+        <p class="lead">
+          Here is what already works inside the app today — plus the few things intentionally left out of v1 so you are not surprised.
+        </p>
+
+        <div class="grid-2" style="margin-bottom: 16px;">
+          <div class="card">
+            <h3>4 Complete Views + System Tray</h3>
+            <ul class="clean-list">
+              <li><strong>Dashboard:</strong> One-click <code>Start Hosting</code> / <code>Stop &amp; Upload</code> / <code>Retry Upload</code>, live R2 lease countdown, fencing epoch badge, and tunnel address copy.</li>
+              <li><strong>Live Console:</strong> Real-time Minecraft logs capped at 1,000 lines, command bar, Clear, and Save <code>.log</code> export.</li>
+              <li><strong>Snapshots:</strong> Browse cloud saves, Pin favorites (exempt from the 10-unpinned retention limit), add notes, or Restore.</li>
+              <li><strong>Settings &amp; Onboarding:</strong> Manage worlds, pick folders/Java/playit paths, and Export/Import encrypted <code>.worldpass</code> invites.</li>
+            </ul>
+          </div>
+
+          <div class="card">
+            <h3>7 Built-In Safety Modals</h3>
+            <div class="modal-grid">
+              <div class="modal-pill"><strong>1. Conflict Modal</strong><span>Use Cloud (.bak backup) vs Keep Local</span></div>
+              <div class="modal-pill"><strong>2. Retry Upload</strong><span>Keeps lock if Wi-Fi drops mid-upload</span></div>
+              <div class="modal-pill"><strong>3. Drift Warning</strong><span>Catches server.jar or mods/ mismatch</span></div>
+              <div class="modal-pill"><strong>4. Force Takeover</strong><span>Explicit epoch + 1 crash override</span></div>
+              <div class="modal-pill"><strong>5. EULA Prompt</strong><span>Explicitly accept eula.txt</span></div>
+              <div class="modal-pill"><strong>6. Close Guard</strong><span>Hide to Tray or Stop &amp; Upload safely</span></div>
+              <div class="modal-pill"><strong>7. Force Kill</strong><span>Only if graceful stop exceeds 60s</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout amber">
+          <span class="callout-icon" aria-hidden="true">⚠</span>
+          <div>
+            <strong>Intentionally out of scope for v0.1.0:</strong>
+            (1) <strong>No auto-updater</strong> yet — updates are installed manually.
+            (2) <strong>No code-signing certificate</strong> — Windows Defender SmartScreen will show an "unknown publisher" prompt (click <em>More info &rarr; Run anyway</em>).
+            (3) <strong>Target installers are Windows NSIS (<code>.exe</code>) &amp; Linux (<code>AppImage</code> / <code>.deb</code>)</strong> — macOS works in dev/unpacked mode for previewing.
+          </div>
+        </div>
+      </article>
+
+      <!-- SLIDE 4: YOUR 5-PHASE ROADMAP -->
+      <article class="slide" data-title="Your 5-Step Action Plan" hidden>
+        <span class="eyebrow amber"><span aria-hidden="true">→</span> Your Action Plan</span>
+        <h2 class="slide-title">The 5 steps YOU need to do next</h2>
+        <p class="lead">
+          You are moving from <strong>"coding the app"</strong> to <strong>"setting up your group's world and trying it live."</strong> Follow these 5 steps in order:
+        </p>
+
+        <div class="pipeline">
+          <div class="pipe-step">
+            <span class="pipe-num">1</span>
+            <h3>Push &amp; Preview Locally</h3>
+            <p>Push your 65 commits to GitHub and launch <code>npm run dev</code> on your Mac to click around the finished UI.</p>
+            <span class="pipe-time">~2 mins</span>
+          </div>
+          <div class="pipe-step">
+            <span class="pipe-num">2</span>
+            <h3>Cloudflare R2 + playit.gg</h3>
+            <p>One-time free setup: create your R2 bucket + scoped API token, and create your shared Minecraft TCP tunnel.</p>
+            <span class="pipe-time">~10 mins (once)</span>
+          </div>
+          <div class="pipe-step">
+            <span class="pipe-num">3</span>
+            <h3>First Live Host Test</h3>
+            <p>Put <code>server.jar</code> in a folder, add your world + keys in Settings, and test <code>Start Hosting</code> &rarr; <code>Stop &amp; Upload</code>.</p>
+            <span class="pipe-time">~10 mins</span>
+          </div>
+          <div class="pipe-step">
+            <span class="pipe-num">4</span>
+            <h3>Build Installers &amp; Invite</h3>
+            <p>Build Windows <code>.exe</code> / Linux <code>AppImage</code>, export a <code>.worldpass</code> invite, and send it to friends.</p>
+            <span class="pipe-time">~5 mins</span>
+          </div>
+          <div class="pipe-step">
+            <span class="pipe-num">5</span>
+            <h3>2-Host Smoke Test</h3>
+            <p>Test Host A &rarr; Host B world handoff, conflict warning, and tray/close guard with one friend before inviting everyone.</p>
+            <span class="pipe-time">~15 mins</span>
+          </div>
+        </div>
+
+        <div class="callout sky">
+          <span class="callout-icon" aria-hidden="true">ℹ</span>
+          <div>
+            <strong>Total hands-on time:</strong> Roughly <strong>40 minutes</strong> from right now until you and a friend are actually passing a real Minecraft world back and forth with zero paid hosting bills.
+          </div>
+        </div>
+      </article>
+
+      <!-- SLIDE 5: STEP 1 & 2 - PUSH + CLOUD SETUP -->
+      <article class="slide" data-title="Step 1 and 2: Push and Cloud Setup" hidden>
+        <span class="eyebrow"><span aria-hidden="true">1–2</span> Setup Walkthrough</span>
+        <h2 class="slide-title">Step 1 &amp; 2: Save your code &amp; set up free cloud services</h2>
+        <p class="lead">
+          Only <strong>one person</strong> (you) ever has to touch Cloudflare or <code>playit.gg</code>. Your friends will get everything automatically via an encrypted invite.
+        </p>
+
+        <div class="card accent-sky" style="margin-bottom: 14px;">
+          <h3>Step 1: Push your 65 commits to GitHub &amp; open the app right now</h3>
+          <div class="cmd-box">
+            <code>git push origin main</code>
+            <button type="button" class="copy-btn" data-copy="git push origin main">Copy</button>
+          </div>
+          <div class="cmd-box">
+            <code>npm run dev</code>
+            <button type="button" class="copy-btn" data-copy="npm run dev">Copy</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card accent-emerald">
+            <h3>Step 2A: Cloudflare R2 (World Storage &amp; Lock)</h3>
+            <ol class="clean-list">
+              <li>Sign in to <strong>dash.cloudflare.com</strong> &rarr; open <strong>R2 Object Storage</strong>.</li>
+              <li>Click <strong>Create bucket</strong> (e.g. <code>worldpass-minecraft</code>).</li>
+              <li>Go to <strong>Manage R2 API Tokens &rarr; Create API Token</strong>.</li>
+              <li>Grant <strong>Object Read &amp; Write</strong> scoped <em>only</em> to that bucket (never account-wide admin).</li>
+              <li>Save these 4 values for Settings:
+                <strong>Account ID</strong>, <strong>Bucket Name</strong>, <strong>Access Key ID</strong>, <strong>Secret Access Key</strong>.
+              </li>
+            </ol>
+          </div>
+
+          <div class="card accent-emerald">
+            <h3>Step 2B: playit.gg (Shared Static Address)</h3>
+            <ol class="clean-list">
+              <li>Create a free account at <strong>playit.gg</strong>.</li>
+              <li>Install the <code>playit</code> CLI on each host PC and verify <code>playit --version</code> works.</li>
+              <li>In the dashboard, create an agent and add a <strong>Minecraft Java (TCP)</strong> tunnel &rarr; local port <code>25565</code>.</li>
+              <li>Copy your public address (e.g. <code>your-world.gl.joinmc.link</code>) and the shared <strong>agent secret key</strong>.</li>
+              <li><em>Optional:</em> Skip the key if you only play on local LAN.</li>
+            </ol>
+          </div>
+        </div>
+      </article>
+
+      <!-- SLIDE 6: STEP 3 & 4 - PACKAGING & OS GUIDE -->
+      <article class="slide" data-title="Step 3 and 4: Packaging and Running by OS" hidden>
+        <span class="eyebrow sky"><span aria-hidden="true">3–4</span> Packaging &amp; Platform Guide</span>
+        <h2 class="slide-title">Step 3 &amp; 4: Running &amp; building installers by OS</h2>
+        <p class="lead">
+          You are developing on <strong>macOS</strong>, while v1 ships installers for <strong>Windows 10/11</strong> and <strong>Linux</strong>. Pick a platform below for the exact commands and gotchas.
+        </p>
+
+        <div class="tab-row" role="tablist" aria-label="Platform instructions">
+          <button type="button" class="os-tab" role="tab" aria-selected="true" data-os="mac">Your Mac (Try It Today)</button>
+          <button type="button" class="os-tab" role="tab" aria-selected="false" data-os="win">Windows 10/11 (.exe Installer)</button>
+          <button type="button" class="os-tab" role="tab" aria-selected="false" data-os="linux">Linux (AppImage &amp; .deb)</button>
+        </div>
+
+        <div class="panel-box" id="osPanel" role="tabpanel">
+          <!-- Populated by JS -->
+        </div>
+
+        <div class="callout emerald">
+          <span class="callout-icon" aria-hidden="true">📁</span>
+          <div>
+            <strong>Server Folder Rule (All OSes):</strong> Place your matching <code>server.jar</code> (and <code>mods/</code> if modded) in your chosen server folder. WorldPass syncs world folders (<code>world</code>, <code>_nether</code>, <code>_the_end</code>) and <code>whitelist.json</code> / <code>ops.json</code> / bans via R2 — <strong>never</strong> <code>server.jar</code> or <code>mods/</code>, so every host needs matching jars (Drift Detection will warn you if they don't match!).
+          </div>
+        </div>
+      </article>
+
+      <!-- SLIDE 7: STEP 5 - INVITING FRIENDS -->
+      <article class="slide" data-title="Onboarding Your Friends" hidden>
+        <span class="eyebrow violet"><span aria-hidden="true">5</span> Friend Onboarding</span>
+        <h2 class="slide-title">How your friends get set up in ~2 minutes</h2>
+        <p class="lead">
+          Once your first test host works, onboarding a friend requires zero Cloudflare setup on their side. Everything travels inside an AES-256-GCM encrypted <code>.worldpass</code> invite.
+        </p>
+
+        <div class="grid-2">
+          <div class="card accent-sky">
+            <h3><span class="badge info">You (World Creator)</span></h3>
+            <ol class="clean-list">
+              <li>Open <strong>Settings &amp; Onboarding &rarr; <code>.worldpass Invite Export</code></strong>.</li>
+              <li>Select your world under <strong>World to Export</strong>.</li>
+              <li>Type an <strong>Encryption Passphrase</strong> (at least <strong>8 characters</strong>).</li>
+              <li>Click <strong>Generate Invite</strong>, then either <strong>Copy Invite Code</strong> (<code>WP1.&lt;code&gt;</code>) or <strong>Save .worldpass File</strong>.</li>
+              <li>Send the invite file/code in Discord, and send the <strong>passphrase over a separate channel</strong> (voice chat or SMS).</li>
+            </ol>
+          </div>
+
+          <div class="card accent-emerald">
+            <h3><span class="badge done">Each Friend (~2 mins)</span></h3>
+            <ol class="clean-list">
+              <li>Install <strong>WorldPass</strong>, <strong>Java</strong> (matching Minecraft version, e.g. OpenJDK 21), and the <strong><code>playit</code> CLI</strong>.</li>
+              <li>Open <strong>Settings &rarr; <code>.worldpass Invite Import</code></strong>, paste <code>WP1.&lt;code&gt;</code> (or pick the file), enter the passphrase, and pick their local server folder.</li>
+              <li>Drop the matching <code>server.jar</code> (and <code>mods/</code> if modded) into that folder.</li>
+              <li>Open <strong>Dashboard &rarr; Start Hosting</strong> (accept EULA once). When done playing, click <strong>Stop &amp; Upload</strong>.</li>
+            </ol>
+          </div>
+        </div>
+
+        <table class="data-table">
+          <caption>Quick cheat-sheet for common situations during gameplay</caption>
+          <thead>
+            <tr>
+              <th scope="col">Situation</th>
+              <th scope="col">What WorldPass Does</th>
+              <th scope="col">What You Click</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Internet drops during Stop &amp; Upload</td>
+              <td>Keeps your R2 lock &amp; local save untouched so nobody overwrites you</td>
+              <td>Reconnect Wi-Fi &rarr; click <strong>Retry Upload</strong></td>
+            </tr>
+            <tr>
+              <td>Host's PC crashes mid-session</td>
+              <td>Lock automatically expires after <strong>120 seconds</strong> (server clock)</td>
+              <td>Next friend clicks <strong>Force Takeover</strong> (bumps fencing epoch)</td>
+            </tr>
+            <tr>
+              <td>Closing window while server is running</td>
+              <td>Close Guard intercepts the quit so you never corrupt the world</td>
+              <td><strong>Hide to Tray</strong> (keep running) or <strong>Stop &amp; Upload</strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </article>
+
+      <!-- SLIDE 8: INTERACTIVE LAUNCH CHECKLIST -->
+      <article class="slide" data-title="Interactive Launch Checklist" hidden>
+        <span class="eyebrow amber"><span aria-hidden="true">☑</span> Interactive Tracker</span>
+        <h2 class="slide-title">Your Launch Readiness Checklist</h2>
+        <p class="lead">
+          Automated tests cannot verify live Cloudflare R2, live <code>playit.gg</code>, or physical Windows/Linux installers. Check off each item below as you go — your progress saves automatically in this browser.
+        </p>
+
+        <div class="check-header">
+          <div class="meter-wrap">
+            <strong id="checkSummary" style="font-size: 14px; white-space: nowrap;">0 / 12 completed</strong>
+            <div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax="12" aria-valuenow="0" id="checkProgressBar" aria-label="Launch readiness progress">
+              <div class="meter-bar" id="checkMeterBar"></div>
+            </div>
+          </div>
+          <button type="button" class="btn" id="resetChecklist">Reset Checks</button>
+        </div>
+
+        <div class="grid-2">
+          <div class="checklist-group">
+            <h3><span class="badge info">Phase A</span> Repo, Cloud &amp; First Boot</h3>
+            <div class="check-row">
+              <input type="checkbox" id="chk-push">
+              <label for="chk-push">Push 65 commits to GitHub <small>Run <code>git push origin main</code></small></label>
+            </div>
+            <div class="check-row">
+              <input type="checkbox" id="chk-dev">
+              <label for="chk-dev">Preview WorldPass locally <small>Run <code>npm run dev</code> and inspect Dashboard, Console, Snapshots, Settings</small></label>
+            </div>
+            <div class="check-row">
+              <input type="checkbox" id="chk-r2">
+              <label for="chk-r2">Create Cloudflare R2 bucket &amp; bucket-scoped API token <small>Save Account ID, Bucket Name, Access Key ID, Secret Access Key</small></label>
+            </div>
+            <div class="check-row">
+              <input type="checkbox" id="chk-playit">
+              <label for="chk-playit">Create playit.gg Minecraft TCP tunnel (port 25565) <small>Install <code>playit</code> CLI &amp; save shared tunnel secret key</small></label>
+            </div>
+            <div class="check-row">
+              <input type="checkbox" id="chk-firsthost">
+              <label for="chk-firsthost">Complete first live Start Hosting &rarr; Stop &amp; Upload <small>Verify <code>lock.json</code>, snapshot tarball, and <code>metadata.json</code> appear in R2</small></label>
+            </div>
+            <div class="check-row">
+              <input type="checkbox" id="chk-redaction">
+              <label for="chk-redaction">Verify playit secret redaction in Live Console <small>Confirm secret key never appears in Console or exported <code>.log</code></small></label>
+            </div>
+          </div>
+
+          <div class="checklist-group">
+            <h3><span class="badge todo">Phase B</span> Installers &amp; 2-Host Real-World Tests</h3>
+            <div class="check-row">
+              <input type="checkbox" id="chk-win">
+              <label for="chk-win">Test Windows NSIS <code>.exe</code> installer &amp; Credential Manager <small>Build with <code>npm run dist:win</code>; confirm secrets persist across restart</small></label>
+            </div>
+            <div class="check-row">
+              <input type="checkbox" id="chk-linux">
+              <label for="chk-linux">Test Linux <code>AppImage</code> / <code>.deb</code> &amp; Keyring <small>Build with <code>npm run dist:linux</code>; verify GNOME Keyring / KWallet</small></label>
+            </div>
+            <div class="check-row">
+              <input type="checkbox" id="chk-invite">
+              <label for="chk-invite">Export &amp; import a real <code>.worldpass</code> invite on Friend's PC <small>Verify remote friend joins via live <code>*.gl.joinmc.link</code> address</small></label>
+            </div>
+            <div class="check-row">
+              <input type="checkbox" id="chk-handoff">
+              <label for="chk-handoff">Test Two-Host Handoff (Host A &rarr; Host B) <small>Place blocks on A, Stop &amp; Upload, boot on B and verify blocks are there</small></label>
+            </div>
+            <div class="check-row">
+              <input type="checkbox" id="chk-recovery">
+              <label for="chk-recovery">Test Retry Upload &amp; Force Takeover <small>Disconnect Wi-Fi mid-upload &rarr; Retry Upload; test expired lock takeover</small></label>
+            </div>
+            <div class="check-row">
+              <input type="checkbox" id="chk-tray">
+              <label for="chk-tray">Test Close Guard &amp; System Tray actions <small>Try closing while hosting &rarr; verify Hide to Tray &amp; Stop &amp; Upload</small></label>
+            </div>
+          </div>
+        </div>
+      </article>
+
+    </main>
+
+    <footer class="bottombar">
+      <nav aria-label="Slide jump navigation" class="slide-dots" id="slideDots"></nav>
+      <div class="nav-controls">
+        <span class="kbd-hint">Use <kbd>&larr;</kbd> / <kbd>&rarr;</kbd> keys</span>
+        <button type="button" class="btn" id="prevBtn">&larr; Previous</button>
+        <span class="counter" id="slideCounter">1 / 8</span>
+        <button type="button" class="btn primary" id="nextBtn">Next &rarr;</button>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    const slides = Array.from(document.querySelectorAll('.slide'));
+    const dotsContainer = document.getElementById('slideDots');
+    const prevBtn = document.getElementById('prevBtn');
+    const nextBtn = document.getElementById('nextBtn');
+    const counterEl = document.getElementById('slideCounter');
+    const progressFill = document.getElementById('progressFill');
+    const stageEl = document.getElementById('slide-stage');
+    const announcer = document.getElementById('live-announcer');
+
+    let current = 0;
+
+    function announce(msg) {
+      announcer.textContent = '';
+      window.setTimeout(() => { announcer.textContent = msg; }, 30);
+    }
+
+    // Build slide jump buttons
+    slides.forEach((slide, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'dot-btn';
+      btn.textContent = String(idx + 1);
+      btn.setAttribute('aria-label', `Slide ${idx + 1}: ${slide.dataset.title}`);
+      btn.addEventListener('click', () => goTo(idx));
+      dotsContainer.appendChild(btn);
+    });
+    const dotBtns = Array.from(dotsContainer.querySelectorAll('.dot-btn'));
+
+    function goTo(index, updateHash = true) {
+      const clamped = Math.max(0, Math.min(slides.length - 1, index));
+      current = clamped;
+      slides.forEach((s, i) => {
+        if (i === current) s.removeAttribute('hidden');
+        else s.setAttribute('hidden', '');
+      });
+      dotBtns.forEach((d, i) => {
+        if (i === current) d.setAttribute('aria-current', 'step');
+        else d.removeAttribute('aria-current');
+      });
+      prevBtn.disabled = current === 0;
+      nextBtn.disabled = current === slides.length - 1;
+      counterEl.textContent = `${current + 1} / ${slides.length}`;
+      progressFill.style.width = `${((current + 1) / slides.length) * 100}%`;
+      stageEl.scrollTop = 0;
+      if (updateHash) {
+        history.replaceState(null, '', `#slide-${current + 1}`);
+      }
+      announce(`Slide ${current + 1} of ${slides.length}: ${slides[current].dataset.title}`);
+    }
+
+    prevBtn.addEventListener('click', () => goTo(current - 1));
+    nextBtn.addEventListener('click', () => goTo(current + 1));
+    document.getElementById('jumpChecklist').addEventListener('click', () => goTo(slides.length - 1));
+
+    window.addEventListener('keydown', (e) => {
+      const tag = e.target && e.target.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return;
+      if (e.key === 'ArrowRight') { e.preventDefault(); goTo(current + 1); }
+      if (e.key === 'ArrowLeft') { e.preventDefault(); goTo(current - 1); }
+    });
+
+    // Theme toggle
+    const themeToggle = document.getElementById('themeToggle');
+    const savedTheme = localStorage.getItem('worldpass-deck-theme') || 'dark';
+    function applyTheme(theme) {
+      document.documentElement.dataset.theme = theme;
+      const isLight = theme === 'light';
+      themeToggle.setAttribute('aria-pressed', String(isLight));
+      themeToggle.textContent = isLight ? 'Dark Theme' : 'Light Theme';
+      localStorage.setItem('worldpass-deck-theme', theme);
+    }
+    applyTheme(savedTheme);
+    themeToggle.addEventListener('click', () => {
+      const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+      applyTheme(next);
+    });
+
+    // Slide 2: Interactive Sprint Breakdown
+    const sprintData = [
+      {
+        badge: 'Sprint 1 · 4 Tasks Merged',
+        title: 'Foundation, Contracts, Invite Crypto & Storage Adapter',
+        summary: 'Built the project skeleton, strict Zod data schemas, encrypted .worldpass invites, and the Cloudflare R2 S3 adapter (plus a deterministic in-memory fake for fast offline testing).',
+        bullets: [
+          '<strong>Shared Contracts:</strong> Slug/key validation (<code>worlds/&lt;worldId&gt;/...</code>), constants, and typed <code>WorldPassError</code> codes.',
+          '<strong>Invite Crypto:</strong> Zero-dependency Node <code>scrypt</code> + <code>AES-256-GCM</code> encoder/decoder for <code>.worldpass</code> files and <code>WP1.&lt;code&gt;</code> strings.',
+          '<strong>Storage Layer:</strong> Real <code>R2StorageAdapter</code> using conditional ETags (<code>If-None-Match</code> / <code>If-Match</code>) and R2 HTTP server <code>Date</code> headers.'
+        ],
+        tests: 'tests/shared/*, tests/crypto/invite.test.ts, tests/storage/*'
+      },
+      {
+        badge: 'Sprint 2 · 2 Tasks + 4 Audit Hotfixes Merged',
+        title: 'Distributed Lock Manager, Drift Fingerprint & Safe Snapshot Sync',
+        summary: 'Built the safety brain that guarantees only one friend hosts at a time and protects world folders from corruption, stale uploads, or malicious archives.',
+        bullets: [
+          '<strong>LockManager:</strong> 120s lease evaluated against R2 server clock, 30s heartbeat renewal, and monotonic fencing epochs (<code>epoch + 1</code>) so stale hosts are fenced out.',
+          '<strong>Safe Tar.gz Sync:</strong> Blocks tar-slip/symlinks/devices, backs up local worlds to <code>.bak-&lt;timestamp&gt;</code> before replacing, and prunes >10 unpinned snapshots via CAS.',
+          '<strong>Drift Fingerprint:</strong> SHA-256 hashes <code>server.jar</code> + <code>mods/*.jar</code> (ignoring <code>server.properties</code>) so mismatched mods trigger a warning before launch.'
+        ],
+        tests: 'tests/lock/*, tests/sync/*, tests/integration/lock-sync.test.ts'
+      },
+      {
+        badge: 'Sprint 3 · 5 Tasks Merged',
+        title: 'Minecraft Runner, playit.gg Tunnel, Secret Store, Orchestrator & Tray',
+        summary: 'Wired the real OS processes, OS keyring encryption, the 11-state HostController state machine, typed Electron IPC, system tray, and Close Guard.',
+        bullets: [
+          '<strong>MinecraftRunner &amp; PlayitManager:</strong> Safe <code>shell: false</code> process spawning, EULA check, <code>save-off &rarr; save-all flush &rarr; save-on</code>, graceful 60s <code>stop</code>, and automatic <code>[REDACTED]</code> secret scrubbing.',
+          '<strong>Config &amp; SecretStore:</strong> Stores R2 and playit keys via OS keyring (<code>safeStorage</code>, <code>0600</code> permissions) and refuses plaintext fallback.',
+          '<strong>HostController &amp; IPC/Tray:</strong> Single state machine (<code>idle</code> through <code>upload_failed</code> / <code>fenced</code>), sandboxed <code>contextBridge</code>, and tray Close Guard.'
+        ],
+        tests: 'tests/process/*, tests/config/*, tests/controller/*, tests/ipc/*'
+      },
+      {
+        badge: 'Sprint 4 · 5 Tasks Merged',
+        title: 'Complete React 19 UI, 4 Views & 7 Safety Modals',
+        summary: 'Built the entire desktop interface with vanilla CSS design tokens, live state syncing, a bounded 1,000-line console buffer, and every safety workflow modal.',
+        bullets: [
+          '<strong>4 Views:</strong> <code>DashboardView</code> (live lease countdown + state controls), <code>ConsoleView</code> (1,000-line ring buffer + Save Log), <code>SnapshotsView</code> (pin/note/restore), and <code>SettingsView</code> (worlds + invite import/export).',
+          '<strong>7 Safety Modals:</strong> Conflict, Retry Upload, Drift Warning, Force Takeover, EULA Acceptance, Close Guard, and Force Kill.',
+          '<strong>Integration QA fixes:</strong> Hardened invite file import, drift modal triggers, and modal dismissal resets.'
+        ],
+        tests: 'tests/renderer/* (7 React Testing Library suites)'
+      },
+      {
+        badge: 'Sprint 5 · 3 Tasks Merged (Just Finished!)',
+        title: 'Packaging Config, App Icons, Setup Guide & Release QA',
+        summary: 'Prepared the project to be built into real installers, wrote plain-English setup and troubleshooting docs, and added automated release-hygiene security checks.',
+        bullets: [
+          '<strong>Packaging:</strong> Added <code>electron-builder.yml</code> (Windows NSIS <code>.exe</code>, Linux <code>AppImage</code> + <code>.deb</code>), app icons in <code>build/</code>, and <code>dist:*</code> npm scripts.',
+          '<strong>Documentation:</strong> Wrote full plain-English <code>README.md</code> (R2 setup, playit setup, 2-min friend onboarding, troubleshooting) and <code>docs/release-checklist.md</code>.',
+          '<strong>Release Hygiene Tests:</strong> Automated checks scanning for leaked keys, sandbox/contextIsolation settings, and packaging exclusions.'
+        ],
+        tests: 'tests/packaging/*, tests/integration/release-hygiene.test.ts'
+      }
+    ];
+
+    const sprintTabs = Array.from(document.querySelectorAll('.sprint-tab'));
+    const sprintPanel = document.getElementById('sprintPanel');
+
+    function renderSprint(idx) {
+      const s = sprintData[idx];
+      sprintTabs.forEach((t, i) => t.setAttribute('aria-selected', String(i === idx)));
+      sprintPanel.innerHTML = `
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:10px;">
+          <span class="badge done"><span aria-hidden="true">✓</span> ${s.badge}</span>
+          <span style="font:600 12px/1 var(--mono); color:var(--muted);">Verified by: ${s.tests}</span>
+        </div>
+        <h3 style="font-size:19px; margin-bottom:8px;">${s.title}</h3>
+        <p style="color:var(--muted); margin-bottom:12px;">${s.summary}</p>
+        <ul class="clean-list">${s.bullets.map((b) => `<li>${b}</li>`).join('')}</ul>
+      `;
+    }
+    sprintTabs.forEach((tab) => {
+      tab.addEventListener('click', () => renderSprint(Number(tab.dataset.sprint)));
+    });
+    renderSprint(0);
+
+    // Slide 6: Interactive OS Guide
+    const osData = {
+      mac: {
+        badge: 'Your Current Machine (macOS)',
+        title: 'Launch & test the app locally right now on your Mac',
+        note: 'v1 installers target Windows & Linux, while macOS runs the full app in dev mode or as an unpacked test build.',
+        commands: [
+          { label: 'Run the live Electron desktop app in dev mode', cmd: 'npm run dev' },
+          { label: 'Run full quality gate (types, lint, format, 284 tests, build)', cmd: 'npm run typecheck && npm run lint && npm run format:check && npm test && npm run build' },
+          { label: 'Smoke-test unpacked app packaging on macOS', cmd: 'npm run dist:dir' }
+        ],
+        tip: 'You can even test real Cloudflare R2 + playit.gg hosting right from npm run dev on your Mac before building Windows/Linux installers!'
+      },
+      win: {
+        badge: 'Target Platform · Windows 10/11',
+        title: 'Build the Windows NSIS Installer (.exe)',
+        note: 'Run on a Windows machine (or a Windows GitHub Actions runner) for clean native packaging.',
+        commands: [
+          { label: 'Build production bundles & Windows NSIS .exe installer (output in dist/)', cmd: 'npm run dist:win' }
+        ],
+        tip: 'Because v0.1.0 is unsigned, Windows Defender SmartScreen will show "Windows protected your PC" on first launch. Click "More info" → "Run anyway". Secrets are stored in Windows Credential Manager automatically.'
+      },
+      linux: {
+        badge: 'Target Platform · Linux (x64)',
+        title: 'Build Linux AppImage & .deb Packages',
+        note: 'Run on a Linux machine (or a Linux GitHub Actions runner) to emit both AppImage and Debian packages.',
+        commands: [
+          { label: 'Build production bundles, AppImage, and .deb (output in dist/)', cmd: 'npm run dist:linux' },
+          { label: 'Make AppImage executable on a friend\'s Linux PC', cmd: 'chmod +x dist/WorldPass-*.AppImage && ./dist/WorldPass-*.AppImage' }
+        ],
+        tip: 'Linux desktop sessions need an unlocked keyring (GNOME Keyring / libsecret or KWallet). WorldPass intentionally refuses to save R2 keys in plaintext if the keyring is locked.'
+      }
+    };
+
+    const osTabs = Array.from(document.querySelectorAll('.os-tab'));
+    const osPanel = document.getElementById('osPanel');
+
+    function renderOS(key) {
+      const o = osData[key];
+      osTabs.forEach((t) => t.setAttribute('aria-selected', String(t.dataset.os === key)));
+      osPanel.innerHTML = `
+        <span class="badge info" style="margin-bottom:10px;">${o.badge}</span>
+        <h3 style="font-size:18px; margin-bottom:6px;">${o.title}</h3>
+        <p style="color:var(--muted); font-size:14px; margin-bottom:12px;">${o.note}</p>
+        ${o.commands.map((c) => `
+          <div style="margin-bottom:10px;">
+            <div style="font-size:12.5px; color:var(--muted); font-weight:600;">${c.label}</div>
+            <div class="cmd-box">
+              <code>${c.cmd}</code>
+              <button type="button" class="copy-btn" data-copy="${c.cmd.replace(/"/g, '&quot;')}">Copy</button>
+            </div>
+          </div>
+        `).join('')}
+        <p style="font-size:13.5px; color:var(--muted); margin-top:10px;"><strong>Good to know:</strong> ${o.tip}</p>
+      `;
+      wireCopyButtons(osPanel);
+    }
+
+    osTabs.forEach((tab) => {
+      tab.addEventListener('click', () => renderOS(tab.dataset.os));
+    });
+
+    // Copy buttons
+    function wireCopyButtons(root) {
+      root.querySelectorAll('.copy-btn').forEach((btn) => {
+        if (btn.dataset.wired) return;
+        btn.dataset.wired = '1';
+        btn.addEventListener('click', async () => {
+          const text = btn.dataset.copy;
+          try {
+            await navigator.clipboard.writeText(text);
+            const orig = btn.textContent;
+            btn.textContent = 'Copied ✓';
+            announce(`Copied command: ${text}`);
+            window.setTimeout(() => { btn.textContent = orig; }, 1400);
+          } catch {
+            btn.textContent = 'Select & Copy';
+            window.setTimeout(() => { btn.textContent = 'Copy'; }, 1400);
+          }
+        });
+      });
+    }
+    wireCopyButtons(document);
+    renderOS('mac');
+
+    // Slide 8: Interactive Launch Checklist with localStorage
+    const STORAGE_KEY = 'worldpass-v010-launch-checklist';
+    const checkboxes = Array.from(document.querySelectorAll('.check-row input[type="checkbox"]'));
+    const checkSummary = document.getElementById('checkSummary');
+    const checkMeterBar = document.getElementById('checkMeterBar');
+    const checkProgressBar = document.getElementById('checkProgressBar');
+
+    function loadChecklist() {
+      try {
+        return JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+      } catch {
+        return {};
+      }
+    }
+
+    function updateChecklistUI() {
+      const state = {};
+      let done = 0;
+      checkboxes.forEach((cb) => {
+        state[cb.id] = cb.checked;
+        if (cb.checked) done++;
+        cb.closest('.check-row').classList.toggle('checked', cb.checked);
+      });
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      const total = checkboxes.length;
+      checkSummary.textContent = `${done} / ${total} completed`;
+      checkMeterBar.style.width = `${(done / total) * 100}%`;
+      checkProgressBar.setAttribute('aria-valuenow', String(done));
+    }
+
+    const savedState = loadChecklist();
+    checkboxes.forEach((cb) => {
+      cb.checked = Boolean(savedState[cb.id]);
+      cb.addEventListener('change', updateChecklistUI);
+    });
+    updateChecklistUI();
+
+    document.getElementById('resetChecklist').addEventListener('click', () => {
+      checkboxes.forEach((cb) => { cb.checked = false; });
+      updateChecklistUI();
+      announce('Checklist reset to 0 completed');
+    });
+
+    // Initialize from URL hash if present
+    const hashMatch = window.location.hash.match(/^#slide-(\d+)$/);
+    if (hashMatch) {
+      goTo(Number(hashMatch[1]) - 1, false);
+    } else {
+      goTo(0, false);
+    }
+  </script>
+</body>
+</html>
