@@ -3,11 +3,13 @@ import { describe, expect, it, vi } from 'vitest';
 import type { HostControllerSnapshot, HostState } from '../../src/main/controller';
 import {
   CLOSE_GUARD_STATES,
+  createCloseGuardStopAction,
   createTrayController,
   getTrayStatusLabel,
   handleCloseGuard,
   isCloseGuardActive,
   type CloseGuardAction,
+  type CloseGuardControllerLike,
   type TrayHostControllerLike,
   type TrayLike,
 } from '../../src/main/tray';
@@ -291,5 +293,161 @@ describe('handleCloseGuard', () => {
     expect(hideWindow).not.toHaveBeenCalled();
     expect(stopAndUpload).not.toHaveBeenCalled();
     expect(closeWindow).not.toHaveBeenCalled();
+  });
+});
+
+describe('createCloseGuardStopAction (state-aware Close Guard stop/upload)', () => {
+  function createMockCloseGuardController(initial: HostControllerSnapshot) {
+    let current = initial;
+    const listeners = new Set<(snapshot: HostControllerSnapshot) => void>();
+    const stopAndUpload = vi.fn(async () => {
+      current = makeSnapshot('idle');
+    });
+    const retryUpload = vi.fn(async () => {
+      current = makeSnapshot('idle');
+    });
+
+    const controller: CloseGuardControllerLike = {
+      getSnapshot: () => current,
+      onStateChange: (listener) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      stopAndUpload,
+      retryUpload,
+    };
+
+    return {
+      controller,
+      stopAndUpload,
+      retryUpload,
+      emit(next: HostControllerSnapshot) {
+        current = next;
+        for (const listener of listeners) {
+          listener(next);
+        }
+      },
+      listenerCount: () => listeners.size,
+    };
+  }
+
+  it('invokes retryUpload() in upload_failed state and closes window on success', async () => {
+    const mock = createMockCloseGuardController(makeSnapshot('upload_failed'));
+    const preventDefault = vi.fn();
+    const closeWindow = vi.fn();
+    const onStopError = vi.fn();
+
+    const outcome = await handleCloseGuard({
+      event: { preventDefault },
+      state: 'upload_failed',
+      promptAction: async () => 'stop_and_upload',
+      hideWindow: vi.fn(),
+      stopAndUpload: createCloseGuardStopAction(mock.controller),
+      closeWindow,
+      onStopError,
+    });
+
+    expect(outcome).toBe('stop_and_upload');
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(mock.retryUpload).toHaveBeenCalledTimes(1);
+    expect(mock.stopAndUpload).not.toHaveBeenCalled();
+    expect(closeWindow).toHaveBeenCalledTimes(1);
+    expect(onStopError).not.toHaveBeenCalled();
+  });
+
+  it('waits for in-progress uploading state to reach idle and then closes window', async () => {
+    const mock = createMockCloseGuardController(makeSnapshot('uploading'));
+    const preventDefault = vi.fn();
+    const closeWindow = vi.fn();
+    const onStopError = vi.fn();
+
+    const guardPromise = handleCloseGuard({
+      event: { preventDefault },
+      state: 'uploading',
+      promptAction: async () => 'stop_and_upload',
+      hideWindow: vi.fn(),
+      stopAndUpload: createCloseGuardStopAction(mock.controller),
+      closeWindow,
+      onStopError,
+    });
+
+    // Wait a tick for subscription to attach, then transition to idle
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mock.listenerCount()).toBe(1);
+
+    mock.emit(makeSnapshot('idle'));
+
+    const outcome = await guardPromise;
+    expect(outcome).toBe('stop_and_upload');
+    expect(mock.stopAndUpload).not.toHaveBeenCalled();
+    expect(mock.retryUpload).not.toHaveBeenCalled();
+    expect(closeWindow).toHaveBeenCalledTimes(1);
+    expect(onStopError).not.toHaveBeenCalled();
+    expect(mock.listenerCount()).toBe(0);
+  });
+
+  it('reports error and keeps window open if in-progress uploading transitions to upload_failed', async () => {
+    const mock = createMockCloseGuardController(makeSnapshot('uploading'));
+    const preventDefault = vi.fn();
+    const closeWindow = vi.fn();
+    const onStopError = vi.fn();
+
+    const guardPromise = handleCloseGuard({
+      event: { preventDefault },
+      state: 'uploading',
+      promptAction: async () => 'stop_and_upload',
+      hideWindow: vi.fn(),
+      stopAndUpload: createCloseGuardStopAction(mock.controller),
+      closeWindow,
+      onStopError,
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+
+    mock.emit({
+      ...makeSnapshot('upload_failed'),
+      lastError: { code: 'UPLOAD_FAILED', message: 'R2 unreachable' },
+    });
+
+    const outcome = await guardPromise;
+    expect(outcome).toBe('stop_failed');
+    expect(closeWindow).not.toHaveBeenCalled();
+    expect(onStopError).toHaveBeenCalledTimes(1);
+    expect((onStopError.mock.calls[0]?.[0] as Error).message).toContain('R2 unreachable');
+    expect(mock.listenerCount()).toBe(0);
+  });
+
+  it('reports error and keeps window open if stopping times out', async () => {
+    const mock = createMockCloseGuardController(makeSnapshot('stopping'));
+    const closeWindow = vi.fn();
+    const onStopError = vi.fn();
+
+    const guardPromise = handleCloseGuard({
+      event: { preventDefault: vi.fn() },
+      state: 'stopping',
+      promptAction: async () => 'stop_and_upload',
+      hideWindow: vi.fn(),
+      stopAndUpload: createCloseGuardStopAction(mock.controller),
+      closeWindow,
+      onStopError,
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+
+    mock.emit({
+      ...makeSnapshot('stopping'),
+      stopTimedOut: true,
+    });
+
+    const outcome = await guardPromise;
+    expect(outcome).toBe('stop_failed');
+    expect(closeWindow).not.toHaveBeenCalled();
+    expect(onStopError).toHaveBeenCalledTimes(1);
+    expect(mock.listenerCount()).toBe(0);
   });
 });

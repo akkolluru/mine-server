@@ -209,6 +209,92 @@ export async function handleCloseGuard(deps: HandleCloseGuardDeps): Promise<Clos
   }
 }
 
+export interface CloseGuardControllerLike {
+  getSnapshot(): Pick<HostControllerSnapshot, 'state' | 'stopTimedOut' | 'lastError'>;
+  onStateChange(listener: (snapshot: HostControllerSnapshot) => void): () => void;
+  stopAndUpload(): Promise<unknown>;
+  retryUpload(): Promise<unknown>;
+}
+
+/**
+ * Returns a state-aware async action for the Close Guard's "Stop & Upload" choice:
+ * - `hosting`: invokes `stopAndUpload()`.
+ * - `upload_failed`: invokes `retryUpload()`.
+ * - `stopping` / `uploading`: awaits the in-progress transition until `idle` (resolves)
+ *   or a failure/timeout state (`upload_failed`, `fenced`, `error`, or `stopTimedOut`).
+ */
+export function createCloseGuardStopAction(
+  controller: CloseGuardControllerLike,
+): () => Promise<void> {
+  return async (): Promise<void> => {
+    const initial = controller.getSnapshot();
+    if (initial.state === 'hosting') {
+      await controller.stopAndUpload();
+      return;
+    }
+
+    if (initial.state === 'upload_failed') {
+      await controller.retryUpload();
+      return;
+    }
+
+    if (initial.state !== 'stopping' && initial.state !== 'uploading') {
+      return;
+    }
+
+    const isFailureSnapshot = (
+      snapshot: Pick<HostControllerSnapshot, 'state' | 'stopTimedOut'>,
+    ): boolean =>
+      snapshot.stopTimedOut ||
+      snapshot.state === 'upload_failed' ||
+      snapshot.state === 'fenced' ||
+      snapshot.state === 'error';
+
+    if (isFailureSnapshot(initial)) {
+      throw new Error(
+        initial.lastError?.message ??
+          `Stop & Upload cannot complete while in state "${initial.state}".`,
+      );
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finish = (fn: () => void): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        unsubscribe();
+        fn();
+      };
+
+      const checkSnapshot = (
+        snapshot: Pick<HostControllerSnapshot, 'state' | 'stopTimedOut' | 'lastError'>,
+      ): void => {
+        if (snapshot.state === 'idle') {
+          finish(resolve);
+          return;
+        }
+        if (isFailureSnapshot(snapshot)) {
+          const message =
+            snapshot.lastError?.message ??
+            (snapshot.stopTimedOut
+              ? 'Minecraft server stop timed out. Use Force Kill or wait before closing.'
+              : `Stop & Upload did not complete (state: ${snapshot.state}).`);
+          finish(() => reject(new Error(message)));
+        }
+      };
+
+      const unsubscribe = controller.onStateChange((snapshot) => {
+        checkSnapshot(snapshot);
+      });
+
+      // Re-check immediately in case state transitioned before subscription attached.
+      checkSnapshot(controller.getSnapshot());
+    });
+  };
+}
+
 /**
  * Default Electron message-box prompt for the Close Guard.
  */

@@ -4,6 +4,7 @@ import { ConfigStore, createElectronSafeStorageAdapter, SecretStore } from './co
 import { HostController } from './controller';
 import { registerIpcHandlers, type IpcHandlerRegistration } from './ipc';
 import {
+  createCloseGuardStopAction,
   createTrayController,
   handleCloseGuard,
   isCloseGuardActive,
@@ -74,15 +75,21 @@ function createMainWindow(): BrowserWindow {
           win.hide();
         }
       },
-      stopAndUpload: async () => {
-        await controller.stopAndUpload();
-      },
+      stopAndUpload: createCloseGuardStopAction(controller),
       closeWindow: () => {
         isQuitting = true;
         if (!win.isDestroyed()) {
           win.close();
         }
         app.quit();
+      },
+      onStopError: (error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        showOrFocusMainWindow();
+        dialog.showErrorBox(
+          'Stop & Upload Failed',
+          `${message}\n\nWorldPass stayed open so you can retry the upload or inspect the server status.`,
+        );
       },
     }).finally(() => {
       closeGuardInFlight = false;
