@@ -456,13 +456,15 @@ describe('PlayitManager', () => {
     expect(unexpectedExits[0]?.message).toBe('playit process error: child failure with [REDACTED]');
   });
 
-  it('redacts secret if spawn throws synchronously during start()', async () => {
+  it('redacts secret and does not leak it via Error.cause if spawn throws synchronously during start()', async () => {
     const secret = 'sync-throw-secret';
     const spawnFn: PlayitSpawnFn = (_command, args) => {
       if (args[0] === '--version') {
         return createVersionSuccessProc();
       }
-      throw new Error(`bad args --secret ${secret}`);
+      const err = new Error(`bad args --secret ${secret}`) as Error & { spawnargs?: string[] };
+      err.spawnargs = ['playit', '--secret', secret];
+      throw err;
     };
 
     const manager = new PlayitManager({ spawn: spawnFn });
@@ -472,11 +474,101 @@ describe('PlayitManager', () => {
         expect(err.code).toBe('PROCESS_START_FAILED');
         expect(err.message).not.toContain(secret);
         expect(err.message).toContain('[REDACTED]');
+        expect(err.cause).toBeUndefined();
+        expect(err.stack ?? '').not.toContain(secret);
       }
       return true;
     });
     expect(manager.getStatus()).toBe('error');
     expect(manager.isRunning()).toBe(false);
+  });
+
+  it('stop() awaits in-flight start() during detectPlayit(), resets state, and allows clean restart', async () => {
+    let versionProc: MockChildProcess | undefined;
+    let runProc: MockChildProcess | undefined;
+    let runSpawnCount = 0;
+
+    const spawnFn: PlayitSpawnFn = (_command, args) => {
+      if (args[0] === '--version') {
+        versionProc = new MockChildProcess();
+        return versionProc;
+      }
+      runSpawnCount += 1;
+      runProc = new MockChildProcess();
+      return runProc;
+    };
+
+    const manager = new PlayitManager({ spawn: spawnFn });
+    const statuses: PlayitStatus[] = [];
+    manager.onStatusChange((status) => statuses.push(status));
+
+    const cancelledSecret = 'mid-detect-secret';
+    const startPromise = manager.start({ secretKey: cancelledSecret });
+    expect(manager.isRunning()).toBe(true);
+    expect(manager.getStatus()).toBe('starting');
+
+    let stopResolved = false;
+    const stopPromise = manager.stop().then(() => {
+      stopResolved = true;
+    });
+
+    // stop() must wait while detectPlayit() is still pending.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(stopResolved).toBe(false);
+
+    // Complete detectPlayit(); start() must abort before spawning the tunnel process.
+    versionProc?.stdout.write('playit 0.15.26\n');
+    versionProc?.emitClose(0, null);
+
+    await Promise.all([startPromise, stopPromise]);
+
+    expect(stopResolved).toBe(true);
+    expect(runSpawnCount).toBe(0);
+    expect(manager.isRunning()).toBe(false);
+    expect(manager.getStatus()).toBe('stopped');
+    expect(manager.getTunnelAddress()).toBeNull();
+    expect(statuses).toEqual(['starting', 'stopped']);
+
+    // Subsequent start() works cleanly and does not retain the cancelled secret.
+    const lines: string[] = [];
+    manager.onLine((line) => lines.push(line));
+    const restartPromise = manager.start({ secretKey: null });
+    queueMicrotask(() => {
+      versionProc?.stdout.write('playit 0.15.26\n');
+      versionProc?.emitClose(0, null);
+    });
+    await restartPromise;
+
+    expect(runSpawnCount).toBe(1);
+    expect(manager.isRunning()).toBe(true);
+    runProc?.stdout.write(`clean restart ${cancelledSecret}\n`);
+    expect(lines).toContain(`clean restart ${cancelledSecret}`);
+
+    const finalStop = manager.stop();
+    runProc?.emitClose(0, 'SIGTERM');
+    await finalStop;
+  });
+
+  it('stop() resolves cleanly when in-flight detectPlayit() fails', async () => {
+    const versionProcs: MockChildProcess[] = [];
+    const spawnFn: PlayitSpawnFn = () => {
+      const proc = new MockChildProcess();
+      versionProcs.push(proc);
+      return proc;
+    };
+
+    const manager = new PlayitManager({ spawn: spawnFn });
+    const startPromise = manager.start({ secretKey: 'secret-during-fail' });
+    const stopPromise = manager.stop();
+
+    // Fail the only candidate ('playit' on PATH).
+    versionProcs[0]?.emit('error', createEnoentError('playit'));
+
+    await expect(startPromise).rejects.toMatchObject({ code: 'PLAYIT_NOT_FOUND' });
+    await expect(stopPromise).resolves.toBeUndefined();
+    expect(manager.isRunning()).toBe(false);
+    expect(manager.getStatus()).toBe('stopped');
   });
 
   it('stop() sends SIGTERM and falls back to SIGKILL after stopTimeoutMs when hung', async () => {

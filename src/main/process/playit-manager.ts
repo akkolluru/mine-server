@@ -324,6 +324,7 @@ export class PlayitManager {
   private activeSecretKey: string | null = null;
   private startInProgress = false;
   private stopRequested = false;
+  private activeStartPromise: Promise<PlayitDetectionResult> | null = null;
   private activeStopPromise: Promise<void> | null = null;
 
   constructor(options: PlayitManagerOptions = {}) {
@@ -370,61 +371,22 @@ export class PlayitManager {
   }
 
   async start(options: PlayitStartOptions = {}): Promise<PlayitDetectionResult> {
-    if (this.isRunning()) {
+    if (this.isRunning() || this.activeStopPromise !== null) {
       throw new WorldPassError(
         'INVALID_STATE_TRANSITION',
-        'playit tunnel manager is already starting or running.',
+        'playit tunnel manager is already starting, running, or stopping.',
       );
     }
 
-    const secretKey = normalizeSecretKey(options.secretKey);
-    this.startInProgress = true;
-    this.stopRequested = false;
-    this.tunnelAddress = null;
-    this.activeSecretKey = secretKey;
-    this.setStatus('starting');
-
-    let detection: PlayitDetectionResult;
+    const startPromise = this.runStart(options);
+    this.activeStartPromise = startPromise;
     try {
-      detection = await detectPlayit(options.playitPath, this.spawnFn);
-    } catch (error) {
-      this.startInProgress = false;
-      this.activeSecretKey = null;
-      this.setStatus(this.stopRequested ? 'stopped' : 'error');
-      throw this.redactWorldPassError(error, secretKey);
+      return await startPromise;
+    } finally {
+      if (this.activeStartPromise === startPromise) {
+        this.activeStartPromise = null;
+      }
     }
-
-    if (this.stopRequested) {
-      this.startInProgress = false;
-      this.activeSecretKey = null;
-      this.setStatus('stopped');
-      return detection;
-    }
-
-    const extraArgs = options.extraArgs !== undefined ? [...options.extraArgs] : [];
-    const args = secretKey !== null ? ['--secret', secretKey, ...extraArgs] : extraArgs;
-
-    let child: PlayitChildProcess;
-    try {
-      child = this.spawnFn(detection.binaryPath, args, {
-        shell: false,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-    } catch (error) {
-      this.startInProgress = false;
-      this.activeSecretKey = null;
-      this.setStatus('error');
-      throw new WorldPassError(
-        'PROCESS_START_FAILED',
-        redactSecret(`Failed to start playit process: ${toErrorMessage(error)}`, secretKey),
-        { cause: error },
-      );
-    }
-
-    this.process = child;
-    this.startInProgress = false;
-    this.attachProcessListeners(child);
-    return detection;
   }
 
   async stop(): Promise<void> {
@@ -434,21 +396,78 @@ export class PlayitManager {
 
     this.stopRequested = true;
 
-    const child = this.process;
-    if (child === null) {
-      if (!this.startInProgress) {
-        this.activeSecretKey = null;
-        this.tunnelAddress = null;
-        this.setStatus('stopped');
-      }
-      return;
-    }
-
-    this.activeStopPromise = this.stopChildProcess(child).finally(() => {
+    this.activeStopPromise = this.performStop().finally(() => {
       this.activeStopPromise = null;
     });
 
     return this.activeStopPromise;
+  }
+
+  private async runStart(options: PlayitStartOptions): Promise<PlayitDetectionResult> {
+    const secretKey = normalizeSecretKey(options.secretKey);
+    this.startInProgress = true;
+    this.stopRequested = false;
+    this.tunnelAddress = null;
+    this.activeSecretKey = secretKey;
+    this.setStatus('starting');
+
+    try {
+      let detection: PlayitDetectionResult;
+      try {
+        detection = await detectPlayit(options.playitPath, this.spawnFn);
+      } catch (error) {
+        this.activeSecretKey = null;
+        this.setStatus(this.stopRequested ? 'stopped' : 'error');
+        throw this.redactWorldPassError(error, secretKey);
+      }
+
+      if (this.stopRequested) {
+        this.activeSecretKey = null;
+        this.tunnelAddress = null;
+        this.setStatus('stopped');
+        return detection;
+      }
+
+      const extraArgs = options.extraArgs !== undefined ? [...options.extraArgs] : [];
+      const args = secretKey !== null ? ['--secret', secretKey, ...extraArgs] : extraArgs;
+
+      let child: PlayitChildProcess;
+      try {
+        child = this.spawnFn(detection.binaryPath, args, {
+          shell: false,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch (error) {
+        this.activeSecretKey = null;
+        this.setStatus('error');
+        throw new WorldPassError(
+          'PROCESS_START_FAILED',
+          redactSecret(`Failed to start playit process: ${toErrorMessage(error)}`, secretKey),
+        );
+      }
+
+      this.process = child;
+      this.attachProcessListeners(child);
+      return detection;
+    } finally {
+      this.startInProgress = false;
+    }
+  }
+
+  private async performStop(): Promise<void> {
+    if (this.activeStartPromise !== null) {
+      await this.activeStartPromise.catch(() => undefined);
+    }
+
+    const child = this.process;
+    if (child !== null) {
+      await this.stopChildProcess(child);
+      return;
+    }
+
+    this.activeSecretKey = null;
+    this.tunnelAddress = null;
+    this.setStatus('stopped');
   }
 
   private async stopChildProcess(child: PlayitChildProcess): Promise<void> {
@@ -676,10 +695,7 @@ export class PlayitManager {
     }
     if (error instanceof WorldPassError) {
       const redactedMessage = redactSecret(error.message, secretKey);
-      if (redactedMessage === error.message) {
-        return error;
-      }
-      return new WorldPassError(error.code, redactedMessage, { cause: error.cause });
+      return new WorldPassError(error.code, redactedMessage);
     }
     return error;
   }
