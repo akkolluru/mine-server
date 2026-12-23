@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -10,6 +10,7 @@ import {
   extractSnapshotArchive,
   parseLevelName,
   validateArchiveSafety,
+  validateEntryPath,
 } from '../../src/main/sync/archive';
 
 const tempDirs: string[] = [];
@@ -25,9 +26,12 @@ function writeOctal(header: Buffer, offset: number, length: number, value: numbe
   header.write(str, offset, length, 'ascii');
 }
 
+type SyntheticEntryType =
+  'File' | 'Directory' | 'SymbolicLink' | 'Link' | 'FIFO' | 'ContiguousFile';
+
 function buildTarHeader(entry: {
   path: string;
-  type: 'File' | 'Directory' | 'SymbolicLink' | 'Link';
+  type: SyntheticEntryType;
   size: number;
   linkpath?: string;
 }): Buffer {
@@ -47,7 +51,11 @@ function buildTarHeader(entry: {
         ? '2'
         : entry.type === 'Link'
           ? '1'
-          : '0';
+          : entry.type === 'FIFO'
+            ? '6'
+            : entry.type === 'ContiguousFile'
+              ? '7'
+              : '0';
   header.write(typeFlag, 156, 1, 'ascii');
 
   if (entry.linkpath !== undefined) {
@@ -76,7 +84,7 @@ async function writeSyntheticTarGz(
   outPath: string,
   entries: Array<{
     path: string;
-    type?: 'File' | 'Directory' | 'SymbolicLink' | 'Link';
+    type?: SyntheticEntryType;
     body?: string;
     linkpath?: string;
   }>,
@@ -263,6 +271,129 @@ describe('archive engine', () => {
         (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
       );
     }
+  });
+
+  it('uses last-wins semantics for duplicate level-name and rejects colons in collectSnapshotPaths', async () => {
+    const dir = await makeTempDir();
+
+    await writeFile(
+      path.join(dir, 'server.properties'),
+      'level-name=first_world\nlevel-name=second_world\n# level-name=commented_out\n',
+    );
+    expect(await parseLevelName(dir)).toBe('second_world');
+
+    await writeFile(
+      path.join(dir, 'server.properties'),
+      'level-name=first_world\nlevel-name=   \n',
+    );
+    expect(await parseLevelName(dir)).toBe('world');
+
+    await writeFile(path.join(dir, 'server.properties'), 'level-name=bad:world\n');
+    await expect(collectSnapshotPaths(dir)).rejects.toSatisfy(
+      (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+    );
+  });
+
+  it('rejects null bytes and Windows root-relative paths in validateEntryPath', () => {
+    for (const badPath of ['world/a\0b.dat', '\\Windows\\evil.dll', '\\\\server\\share\\x']) {
+      expect(() => validateEntryPath(badPath), badPath).toThrowError();
+      try {
+        validateEntryPath(badPath);
+      } catch (error) {
+        expect(isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY').toBe(true);
+      }
+    }
+  });
+
+  it('rejects Windows root-relative paths, non-allowlisted types, and prefix/file-vs-dir collisions', async () => {
+    const dir = await makeTempDir();
+
+    const cases: Array<{
+      name: string;
+      entries: Parameters<typeof writeSyntheticTarGz>[1];
+    }> = [
+      {
+        name: 'single-leading-backslash Windows root-relative path',
+        entries: [{ path: '\\Windows\\evil.dll', body: 'x' }],
+      },
+      {
+        name: 'FIFO non-allowlisted entry type',
+        entries: [{ path: 'world/pipe', type: 'FIFO' }],
+      },
+      {
+        name: 'ContiguousFile non-allowlisted entry type',
+        entries: [{ path: 'world/contig.dat', type: 'ContiguousFile' }],
+      },
+      {
+        name: 'directory-prefix case-insensitive collision without explicit directory entries',
+        entries: [
+          { path: 'World/a.dat', body: 'a' },
+          { path: 'world/b.dat', body: 'b' },
+        ],
+      },
+      {
+        name: 'file-vs-directory case collision',
+        entries: [
+          { path: 'world/sub', body: 'file-data' },
+          { path: 'World/sub/a.dat', body: 'nested-data' },
+        ],
+      },
+    ];
+
+    for (const [index, testCase] of cases.entries()) {
+      const archivePath = path.join(dir, `unsafe-extra-${index}.tar.gz`);
+      await writeSyntheticTarGz(archivePath, testCase.entries);
+      await expect(validateArchiveSafety(archivePath), testCase.name).rejects.toSatisfy(
+        (error: unknown) => isWorldPassError(error) && error.code === 'ARCHIVE_UNSAFE_ENTRY',
+      );
+    }
+  });
+
+  it('allows legitimate archives with explicit directory entries matching nested file casing', async () => {
+    const dir = await makeTempDir();
+    const archivePath = path.join(dir, 'legit.tar.gz');
+
+    await writeSyntheticTarGz(archivePath, [
+      { path: 'world/', type: 'Directory' },
+      { path: 'world/region/', type: 'Directory' },
+      { path: 'world/level.dat', body: 'level-bytes' },
+      { path: 'world/region/r.0.0.mca', body: 'chunk-bytes' },
+    ]);
+
+    await expect(validateArchiveSafety(archivePath)).resolves.toBeUndefined();
+  });
+
+  it('rolls back already-swapped entries from their backups on mid-swap failure', async () => {
+    const dir = await makeTempDir();
+    const targetDir = await makeTempDir();
+    const archivePath = path.join(dir, 'two-entries.tar.gz');
+
+    await writeSyntheticTarGz(archivePath, [
+      { path: 'ops.json', body: '[{"name":"new-op"}]' },
+      { path: 'whitelist.json', body: '[{"name":"new-wl"}]' },
+    ]);
+
+    await writeFile(path.join(targetDir, 'ops.json'), '[{"name":"old-op"}]');
+    await writeFile(path.join(targetDir, 'whitelist.json'), '[{"name":"old-wl"}]');
+
+    // Pre-create a non-empty directory at whitelist.json.bak-<timestamp> so that
+    // after ops.json is backed up and swapped, backing up whitelist.json fails with EISDIR.
+    const fixedNow = () => new Date('2026-12-23T05:00:00.000Z');
+    const stamp = '2026-12-23T05-00-00-000Z';
+    const blockingDir = path.join(targetDir, `whitelist.json.bak-${stamp}`);
+    await mkdir(blockingDir, { recursive: true });
+    await writeFile(path.join(blockingDir, 'blocker.txt'), 'block');
+
+    await expect(
+      extractSnapshotArchive(archivePath, targetDir, { now: fixedNow }),
+    ).rejects.toThrow();
+
+    // ops.json must be rolled back to its original pre-extract content and its backup removed.
+    expect(await readFile(path.join(targetDir, 'ops.json'), 'utf8')).toBe('[{"name":"old-op"}]');
+    expect(await readFile(path.join(targetDir, 'whitelist.json'), 'utf8')).toBe(
+      '[{"name":"old-wl"}]',
+    );
+    await expect(lstat(path.join(targetDir, `ops.json.bak-${stamp}`))).rejects.toThrow();
   });
 
   it('does not modify target directory when archive validation fails', async () => {
