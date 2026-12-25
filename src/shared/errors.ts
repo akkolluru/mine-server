@@ -29,7 +29,8 @@ export type WorldPassErrorCode =
   | 'INVALID_STATE_TRANSITION'
   | 'CONFLICT_REQUIRED'
   | 'UPLOAD_FAILED'
-  | 'WORLD_NOT_CONFIGURED';
+  | 'WORLD_NOT_CONFIGURED'
+  | 'UPDATE_CHECK_FAILED';
 
 export interface WorldPassErrorOptions {
   readonly cause?: unknown;

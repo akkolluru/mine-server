@@ -28,6 +28,7 @@ import {
   SnapshotsRestoreRequestSchema,
   SnapshotsSetPinnedRequestSchema,
   SnapshotsUpdateNoteRequestSchema,
+  UpdatesOpenDownloadRequestSchema,
   ValidationError,
   WorldPassError,
   WorldsExportInviteRequestSchema,
@@ -40,6 +41,7 @@ import {
   type IpcImportedWorldResult,
   type IpcRestoreSnapshotResult,
   type IpcResult,
+  type IpcUpdateInfo,
   type IpcUploadSnapshotResult,
   type LocalConfig,
   type LocalWorldEntry,
@@ -65,6 +67,7 @@ import {
   updateSnapshotNote,
   type UploadSnapshotResult,
 } from '../sync';
+import { isAllowedGitHubDownloadUrl } from '../updates';
 
 export interface IpcMainLike {
   handle(channel: string, listener: (event: unknown, ...args: unknown[]) => unknown): void;
@@ -111,6 +114,8 @@ export interface IpcHandlerDeps {
   readonly createStorageAdapter?: StorageAdapterFactory;
   readonly getMainWindow: () => MainWindowLike | null;
   readonly now?: () => Date;
+  readonly checkForUpdates?: () => Promise<IpcUpdateInfo>;
+  readonly openExternal?: (url: string) => Promise<void>;
 }
 
 export interface IpcHandlerRegistration {
@@ -881,6 +886,33 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
         return null;
       }
       return result.filePaths[0] ?? null;
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // App Updates
+  // -------------------------------------------------------------------------
+
+  registerNoArg<IpcUpdateInfo>(IPC_CHANNELS.updatesCheck, async () => {
+    if (deps.checkForUpdates === undefined) {
+      throw new WorldPassError('UPDATE_CHECK_FAILED', 'Update checker is not configured.');
+    }
+    return await deps.checkForUpdates();
+  });
+
+  registerValidated(
+    IPC_CHANNELS.updatesOpenDownload,
+    UpdatesOpenDownloadRequestSchema,
+    async (req): Promise<void> => {
+      if (!isAllowedGitHubDownloadUrl(req.url)) {
+        throw new ValidationError(
+          'Download URL must be an HTTPS URL hosted on github.com or objects.githubusercontent.com.',
+        );
+      }
+      if (deps.openExternal === undefined) {
+        throw new WorldPassError('UPDATE_CHECK_FAILED', 'External link opener is not configured.');
+      }
+      await deps.openExternal(req.url);
     },
   );
 

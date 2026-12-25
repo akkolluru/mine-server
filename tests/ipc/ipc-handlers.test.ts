@@ -12,6 +12,7 @@ import {
   serializeIpcError,
   type InvitePayload,
   type IpcResult,
+  type IpcUpdateInfo,
   type LocalConfig,
 } from '../../src/shared';
 import { ConfigStore, SecretStore, type SafeStorageAdapter } from '../../src/main/config';
@@ -1432,5 +1433,133 @@ describe('registerIpcHandlers', () => {
     expect(loadOrRecoverSpy).toHaveBeenCalledTimes(3);
 
     reg.dispose();
+  });
+
+  it('handles updates:check and updates:openDownload with URL validation, error serialization, and dispose cleanup', async () => {
+    const dir = await makeTempDir('worldpass-ipc-updates-');
+    const configStore = new ConfigStore(dir);
+    const secretStore = new SecretStore(dir, createFakeSafeStorage(true));
+    const ipcMain = new FakeIpcMain();
+    const mock = createMockHostController('idle');
+
+    const updateInfo: IpcUpdateInfo = {
+      currentVersion: '0.1.0',
+      latestVersion: '0.2.0',
+      updateAvailable: true,
+      releaseUrl: 'https://github.com/akkolluru/mine-server/releases/tag/v0.2.0',
+      downloadUrl:
+        'https://github.com/akkolluru/mine-server/releases/download/v0.2.0/WorldPass-0.2.0-arm64.dmg',
+      assetName: 'WorldPass-0.2.0-arm64.dmg',
+      releaseNotes: 'Bug fixes and improvements',
+      publishedAt: '2026-05-01T10:00:00Z',
+      checkedAt: '2026-05-01T12:00:00.000Z',
+    };
+
+    const checkForUpdates = vi
+      .fn<() => Promise<IpcUpdateInfo>>()
+      .mockResolvedValueOnce(updateInfo)
+      .mockRejectedValueOnce(new WorldPassError('UPDATE_CHECK_FAILED', 'GitHub rate limit'));
+    const openExternal = vi.fn<(url: string) => Promise<void>>().mockResolvedValue(undefined);
+
+    const reg = registerIpcHandlers({
+      ipcMain,
+      dialog: { showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })) },
+      hostController: mock.controller,
+      configStore,
+      secretStore,
+      getMainWindow: () => null,
+      checkForUpdates,
+      openExternal,
+    });
+
+    // updates:check success
+    const checkOk = await ipcMain.invoke<IpcUpdateInfo>(IPC_CHANNELS.updatesCheck);
+    expect(checkOk).toEqual({ ok: true, data: updateInfo });
+    expect(checkForUpdates).toHaveBeenCalledTimes(1);
+
+    // updates:check error serialization
+    const checkErr = await ipcMain.invoke<IpcUpdateInfo>(IPC_CHANNELS.updatesCheck);
+    expect(checkErr).toEqual({
+      ok: false,
+      error: {
+        code: 'UPDATE_CHECK_FAILED',
+        message: 'GitHub rate limit',
+      },
+    });
+
+    // updates:openDownload allows valid GitHub HTTPS URLs
+    const githubReleaseUrl =
+      'https://github.com/akkolluru/mine-server/releases/download/v0.2.0/WorldPass-0.2.0-arm64.dmg';
+    const openOk = await ipcMain.invoke<void>(IPC_CHANNELS.updatesOpenDownload, {
+      url: githubReleaseUrl,
+    });
+    expect(openOk).toEqual({ ok: true, data: undefined });
+    expect(openExternal).toHaveBeenCalledTimes(1);
+    expect(openExternal).toHaveBeenCalledWith(githubReleaseUrl);
+
+    const objectsGitHubUrl =
+      'https://objects.githubusercontent.com/github-production-release-asset/12345';
+    const openObjectsOk = await ipcMain.invoke<void>(IPC_CHANNELS.updatesOpenDownload, {
+      url: objectsGitHubUrl,
+    });
+    expect(openObjectsOk).toEqual({ ok: true, data: undefined });
+    expect(openExternal).toHaveBeenCalledWith(objectsGitHubUrl);
+
+    // updates:openDownload rejects non-GitHub URLs
+    const evilUrlRes = await ipcMain.invoke<void>(IPC_CHANNELS.updatesOpenDownload, {
+      url: 'https://evil.example.com/app.dmg',
+    });
+    expect(evilUrlRes.ok).toBe(false);
+    if (!evilUrlRes.ok) {
+      expect(evilUrlRes.error.code).toBe('VALIDATION_ERROR');
+    }
+
+    // updates:openDownload rejects invalid payloads
+    for (const badPayload of [
+      {},
+      { url: 'not-a-url' },
+      { url: githubReleaseUrl, extra: true },
+      null,
+    ]) {
+      const invalidPayloadRes = await ipcMain.invoke<void>(
+        IPC_CHANNELS.updatesOpenDownload,
+        badPayload,
+      );
+      expect(invalidPayloadRes.ok).toBe(false);
+      if (!invalidPayloadRes.ok) {
+        expect(invalidPayloadRes.error.code).toBe('VALIDATION_ERROR');
+      }
+    }
+    expect(openExternal).toHaveBeenCalledTimes(2);
+
+    // dispose() removes both update handlers
+    expect(ipcMain.handlers.has(IPC_CHANNELS.updatesCheck)).toBe(true);
+    expect(ipcMain.handlers.has(IPC_CHANNELS.updatesOpenDownload)).toBe(true);
+    reg.dispose();
+    expect(ipcMain.handlers.has(IPC_CHANNELS.updatesCheck)).toBe(false);
+    expect(ipcMain.handlers.has(IPC_CHANNELS.updatesOpenDownload)).toBe(false);
+
+    // Unconfigured optional dependencies fail safely with UPDATE_CHECK_FAILED
+    const regUnconfigured = registerIpcHandlers({
+      ipcMain,
+      dialog: { showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })) },
+      hostController: mock.controller,
+      configStore,
+      secretStore,
+      getMainWindow: () => null,
+    });
+    const unconfiguredCheck = await ipcMain.invoke<IpcUpdateInfo>(IPC_CHANNELS.updatesCheck);
+    expect(unconfiguredCheck.ok).toBe(false);
+    if (!unconfiguredCheck.ok) {
+      expect(unconfiguredCheck.error.code).toBe('UPDATE_CHECK_FAILED');
+    }
+    const unconfiguredOpen = await ipcMain.invoke<void>(IPC_CHANNELS.updatesOpenDownload, {
+      url: githubReleaseUrl,
+    });
+    expect(unconfiguredOpen.ok).toBe(false);
+    if (!unconfiguredOpen.ok) {
+      expect(unconfiguredOpen.error.code).toBe('UPDATE_CHECK_FAILED');
+    }
+    regUnconfigured.dispose();
   });
 });
