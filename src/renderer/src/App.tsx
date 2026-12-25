@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
-import type { IpcHostState, LocalConfig, LocalWorldEntry } from '../../shared';
+import type { IpcHostState, IpcUpdateInfo, LocalConfig, LocalWorldEntry } from '../../shared';
 import { AppShell } from './components/AppShell';
 import { Sidebar } from './components/Sidebar';
 import {
@@ -49,6 +49,9 @@ export function App(): ReactElement {
   const [busy, setBusy] = useState(false);
   const [restoringSnapshot, setRestoringSnapshot] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<IpcUpdateInfo | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [conflictDismissed, setConflictDismissed] = useState(false);
@@ -456,6 +459,52 @@ export function App(): ReactElement {
     [notify],
   );
 
+  const handleCheckForUpdates = useCallback(async () => {
+    setCheckingUpdates(true);
+    setUpdateError(null);
+    try {
+      const result = await window.worldpass.updates.check();
+      if (!result.ok) {
+        setUpdateError(result.error.message);
+        notify(result.error.message);
+        return;
+      }
+      setUpdateInfo(result.data);
+      setUpdateError(null);
+      notify(
+        result.data.updateAvailable
+          ? `Update v${result.data.latestVersion} is available.`
+          : `WorldPass is up to date (v${result.data.currentVersion}).`,
+      );
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      setUpdateError(message);
+      notify(message);
+    } finally {
+      setCheckingUpdates(false);
+    }
+  }, [notify]);
+
+  const handleDownloadUpdate = useCallback(
+    async (url: string) => {
+      try {
+        const result = await window.worldpass.updates.openDownload({ url });
+        if (!result.ok) {
+          setUpdateError(result.error.message);
+          notify(result.error.message);
+          return;
+        }
+        setUpdateError(null);
+        notify('Opened update download in your browser.');
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        setUpdateError(message);
+        notify(message);
+      }
+    },
+    [notify],
+  );
+
   const showConflictModal = snapshot.state === 'conflict' && !conflictDismissed;
   const showRetryModal = snapshot.state === 'upload_failed' && !retryDismissed;
   const showForceKillModal = snapshot.stopTimedOut && !forceKillDismissed;
@@ -496,6 +545,16 @@ export function App(): ReactElement {
             }}
             onSelectView={setActiveView}
             disabledWorldSwitch={sessionActive || busy || restoringSnapshot}
+            updateInfo={updateInfo}
+            checkingUpdates={checkingUpdates}
+            updateError={updateError}
+            sessionActive={sessionActive}
+            onCheckForUpdates={() => {
+              void handleCheckForUpdates();
+            }}
+            onDownloadUpdate={(url) => {
+              void handleDownloadUpdate(url);
+            }}
           />
         }
         banner={warningBanner}
