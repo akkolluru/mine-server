@@ -786,6 +786,11 @@ describe('MinecraftRunner', () => {
           save: '\u001b[36m[12:35:00 INFO]: Saved the game\u001b[0m\n',
         },
         {
+          name: 'PaperMC JLine prompt redraw with carriage returns',
+          ready: '> \r  \r[15:35:22 INFO]: Done (7.759s)! For help, type "help"\n',
+          save: '> \r  \r[15:35:25 INFO]: Saved the game\n',
+        },
+        {
           name: 'Vanilla/Fabric with ANSI codes',
           ready:
             '\u001b[1;34m[12:34:56] [Server thread/INFO]:\u001b[0m Done (0.987s)! For help, type "help"\n',

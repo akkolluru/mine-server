@@ -143,6 +143,33 @@ describe('detectPlayit', () => {
     });
   });
 
+  it('falls back to "playit version" when --version is rejected by playit v2.x', async () => {
+    const calls: Array<{ command: string; args: readonly string[] }> = [];
+    const spawnFn: PlayitSpawnFn = (command, args) => {
+      calls.push({ command, args });
+      if (args[0] === '--version') {
+        const proc = new MockChildProcess();
+        queueMicrotask(() => {
+          proc.stderr.write("error: unexpected argument '--version' found\n");
+          proc.emitClose(2, null);
+        });
+        return proc;
+      }
+      return createVersionSuccessProc('2.1.1\n');
+    };
+
+    const result = await detectPlayit('/usr/local/bin/playit', spawnFn);
+
+    expect(result).toEqual({
+      binaryPath: '/usr/local/bin/playit',
+      version: '2.1.1',
+    });
+    expect(calls).toEqual([
+      { command: '/usr/local/bin/playit', args: ['--version'] },
+      { command: '/usr/local/bin/playit', args: ['version'] },
+    ]);
+  });
+
   it('throws PLAYIT_NOT_FOUND with actionable remediation when binary is missing or fails', async () => {
     const spawnFn: PlayitSpawnFn = (command) => {
       if (command === '/custom/playit') {

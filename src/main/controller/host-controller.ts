@@ -509,7 +509,12 @@ export class HostController {
         );
       }
 
-      await this.detectPlayitFn(world.playitPath);
+      const hasPlayitSecret =
+        typeof secrets.playitSecretKey === 'string' && secrets.playitSecretKey.trim().length > 0;
+
+      if (hasPlayitSecret) {
+        await this.detectPlayitFn(world.playitPath);
+      }
 
       // Step 2: Create LockManager, subscribe to onLockLost, acquire lock, start heartbeat.
       const lockManager = new LockManager({
@@ -1277,12 +1282,20 @@ export class HostController {
       `Starting playit tunnel and Minecraft server for "${session.world.worldId}".`,
     );
 
-    await this.playit.start({
-      ...(session.world.playitPath !== undefined ? { playitPath: session.world.playitPath } : {}),
-      ...(session.secrets.playitSecretKey !== undefined
-        ? { secretKey: session.secrets.playitSecretKey }
-        : {}),
-    });
+    const hasPlayitSecret =
+      typeof session.secrets.playitSecretKey === 'string' &&
+      session.secrets.playitSecretKey.trim().length > 0;
+
+    if (hasPlayitSecret) {
+      await this.playit.start({
+        ...(session.world.playitPath !== undefined ? { playitPath: session.world.playitPath } : {}),
+        secretKey: session.secrets.playitSecretKey,
+      });
+    } else {
+      this.emitSystemLog(
+        `No playit.gg secret configured for "${session.world.worldId}"; running in LAN-only mode.`,
+      );
+    }
 
     this.assertNotFenced();
 

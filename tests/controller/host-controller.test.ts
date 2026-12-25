@@ -669,6 +669,36 @@ describe('HostController', () => {
       controller.dispose();
     });
 
+    it('skips playit detection and startup in LAN-only mode when playitSecretKey is omitted', async () => {
+      const storage = new InMemoryStorageAdapter();
+      const { configStore, secretStore, worldId } = await setupHarness({ storage });
+      await secretStore.setWorldSecrets(worldId, {
+        accessKeyId: 'r2-key',
+        secretAccessKey: 'r2-secret',
+      });
+      const playit = new FakePlayitManager();
+      const controller = new HostController({
+        configStore,
+        secretStore,
+        createStorageAdapter: () => storage,
+        runner: new FakeMinecraftRunner(),
+        playit,
+        detectJavaFn: async () => ({
+          executablePath: 'java',
+          versionRaw: '21',
+          majorVersion: 21,
+        }),
+        detectPlayitFn: async () => {
+          throw new WorldPassError('PLAYIT_NOT_FOUND', 'playit missing');
+        },
+      });
+
+      await controller.startHosting();
+      expect(controller.getSnapshot().state).toBe('hosting');
+      expect(playit.startCalls).toHaveLength(0);
+      controller.dispose();
+    });
+
     it('fails with LOCK_HELD_BY_OTHER and succeeds with force: true takeover', async () => {
       const now = () => new Date('2026-05-01T12:00:00.000Z');
       const storage = new InMemoryStorageAdapter({ now });

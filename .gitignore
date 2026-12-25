@@ -3,3 +3,7 @@ out/
 dist/
 .DS_Store
 *.log
+.env
+.env.*
+!.env.example
+cloudflare.md

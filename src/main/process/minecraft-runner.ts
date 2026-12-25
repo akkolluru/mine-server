@@ -35,6 +35,23 @@ const READY_LINE_PATTERN = new RegExp(
 );
 const SAVE_COMPLETE_LINE_PATTERN = new RegExp(`^(?:${SERVER_INFO_PREFIX})?Saved the game\\s*$`);
 
+function normalizeConsoleLine(line: string): string {
+  const withoutAnsi = line.replace(ANSI_ESCAPE_PATTERN, '');
+  if (!withoutAnsi.includes('\r')) {
+    return withoutAnsi;
+  }
+
+  const segments = withoutAnsi.split('\r');
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const candidate = segments[i];
+    if (candidate !== undefined && candidate.trim().length > 0) {
+      return candidate;
+    }
+  }
+
+  return withoutAnsi.replace(/\r/g, '');
+}
+
 export type SpawnFunction = (
   command: string,
   args: readonly string[],
@@ -906,7 +923,7 @@ export class MinecraftRunner {
       return;
     }
 
-    const cleanLine = line.replace(ANSI_ESCAPE_PATTERN, '');
+    const cleanLine = normalizeConsoleLine(line);
 
     if (!this.ready && READY_LINE_PATTERN.test(cleanLine)) {
       this.ready = true;

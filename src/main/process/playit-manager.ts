@@ -186,15 +186,31 @@ function toErrorMessage(error: unknown): string {
   return String(error);
 }
 
+function isPlayitV2Version(version: string): boolean {
+  return /^(?:playit\s+)?v?2\./i.test(version.trim());
+}
+
+function shouldRetryVersionSubcommand(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  const code = (error as { code?: unknown }).code;
+  if (code === 'ENOENT' || code === 'EACCES' || code === 'EPERM' || code === 'PROBE_TIMEOUT') {
+    return false;
+  }
+  return error.message.includes('exited with code');
+}
+
 async function probeBinary(
   binaryPath: string,
   spawnFn: PlayitSpawnFn,
   timeoutMs: number,
+  versionArg: '--version' | 'version' = '--version',
 ): Promise<PlayitDetectionResult> {
   return new Promise<PlayitDetectionResult>((resolve, reject) => {
     let child: PlayitChildProcess;
     try {
-      child = spawnFn(binaryPath, ['--version'], {
+      child = spawnFn(binaryPath, [versionArg], {
         shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -293,8 +309,8 @@ async function probeBinary(
       finishFailure(
         new Error(
           detail.length > 0
-            ? `${binaryPath} --version ${reason}: ${detail}`
-            : `${binaryPath} --version ${reason}`,
+            ? `${binaryPath} ${versionArg} ${reason}: ${detail}`
+            : `${binaryPath} ${versionArg} ${reason}`,
         ),
       );
     };
@@ -322,7 +338,11 @@ async function probeBinary(
       } catch {
         // Ignore kill failures for already-exited processes.
       }
-      finishFailure(new Error(`${binaryPath} --version timed out after ${timeoutMs}ms`));
+      const timeoutError = new Error(
+        `${binaryPath} ${versionArg} timed out after ${timeoutMs}ms`,
+      ) as Error & { code?: string };
+      timeoutError.code = 'PROBE_TIMEOUT';
+      finishFailure(timeoutError);
     }, timeoutMs);
 
     child.stdout?.on('data', onStdoutData);
@@ -357,9 +377,16 @@ export async function detectPlayit(
 
   for (const candidate of candidates) {
     try {
-      return await probeBinary(candidate, spawnFn, timeoutMs);
+      return await probeBinary(candidate, spawnFn, timeoutMs, '--version');
     } catch (error) {
       lastError = error;
+      if (shouldRetryVersionSubcommand(error)) {
+        try {
+          return await probeBinary(candidate, spawnFn, timeoutMs, 'version');
+        } catch (fallbackError) {
+          lastError = fallbackError;
+        }
+      }
     }
   }
 
@@ -509,7 +536,11 @@ export class PlayitManager {
       }
 
       const extraArgs = options.extraArgs !== undefined ? [...options.extraArgs] : [];
-      const args = secretKey !== null ? ['--secret', secretKey, ...extraArgs] : extraArgs;
+      const args = isPlayitV2Version(detection.version)
+        ? ['attach', '--stdout', ...extraArgs]
+        : secretKey !== null
+          ? ['--secret', secretKey, ...extraArgs]
+          : extraArgs;
 
       let child: PlayitChildProcess;
       try {
