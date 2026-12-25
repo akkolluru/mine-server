@@ -66,15 +66,19 @@ describe('packaging configuration in package.json', () => {
     expect(typeof pkg.devDependencies?.['electron-builder']).toBe('string');
   });
 
-  it('defines dist:win, dist:linux, and dist:dir scripts with --publish never', () => {
+  it('defines dist:mac, dist:win, dist:linux, dist:dir, and dist:all scripts with --publish never', () => {
     const pkg = readPackageJson();
     const scripts = pkg.scripts;
 
+    expect(scripts?.['dist:mac']).toBe('npm run build && electron-builder --mac --publish never');
     expect(scripts?.['dist:win']).toBe('npm run build && electron-builder --win --publish never');
     expect(scripts?.['dist:linux']).toBe(
       'npm run build && electron-builder --linux --publish never',
     );
     expect(scripts?.['dist:dir']).toBe('npm run build && electron-builder --dir --publish never');
+    expect(scripts?.['dist:all']).toBe(
+      'npm run build && electron-builder --mac --win --publish never',
+    );
   });
 });
 
@@ -91,7 +95,7 @@ describe('electron-builder.yml configuration', () => {
     expect(yaml).toMatch(/^publish:\s*null$/m);
   });
 
-  it('configures Windows NSIS and Linux AppImage/deb targets plus unsigned mac dir smoke target', () => {
+  it('configures Windows NSIS, Linux AppImage/deb, and macOS dmg targets', () => {
     const yaml = readFileSync(configPath, 'utf8');
 
     const winSection = getYamlSection(yaml, 'win');
@@ -116,7 +120,14 @@ describe('electron-builder.yml configuration', () => {
     const macSection = getYamlSection(yaml, 'mac');
     expect(macSection).toContain('identity: null');
     expect(macSection).toContain('icon: build/icon.png');
-    expect(macSection).toContain('- dir');
+    expect(macSection).toContain('category: public.app-category.utilities');
+    expect(macSection).toContain('target: dmg');
+    expect(macSection).toContain('- arm64');
+
+    const dmgSection = getYamlSection(yaml, 'dmg');
+    expect(dmgSection).toContain('title: WorldPass');
+    expect(dmgSection).toContain('type: link');
+    expect(dmgSection).toContain('path: /Applications');
   });
 
   it('includes runtime build outputs and explicitly excludes docs, tests, git, and dev configs', () => {
@@ -139,6 +150,9 @@ describe('electron-builder.yml configuration', () => {
       '!electron.vite.config.ts',
       '!electron-builder.yml',
       '!README.md',
+      '!.env*',
+      '!cloudflare.md',
+      '!.github/**',
     ];
 
     for (const exclusion of requiredExclusions) {
@@ -202,5 +216,25 @@ describe('application icon assets', () => {
     }
 
     expect(has256PngEntry).toBe(true);
+  });
+});
+
+describe('GitHub Actions release workflow', () => {
+  const workflowPath = resolve(ROOT_DIR, '.github/workflows/release.yml');
+
+  it('exists and defines macOS, Windows, and GitHub release jobs', () => {
+    expect(existsSync(workflowPath)).toBe(true);
+    const workflow = readFileSync(workflowPath, 'utf8');
+
+    expect(workflow).toContain('build-mac:');
+    expect(workflow).toContain('macos-latest');
+    expect(workflow).toContain('npm run dist:mac');
+
+    expect(workflow).toContain('build-win:');
+    expect(workflow).toContain('windows-latest');
+    expect(workflow).toContain('signAndEditExecutable=true');
+
+    expect(workflow).toContain('release:');
+    expect(workflow).toContain('softprops/action-gh-release@v2');
   });
 });
