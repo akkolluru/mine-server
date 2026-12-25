@@ -1,5 +1,5 @@
 import type { ReactElement } from 'react';
-import type { LocalWorldEntry } from '../../../shared';
+import type { IpcUpdateInfo, LocalWorldEntry } from '../../../shared';
 import type { NavView, StatusBadgeInfo } from '../types';
 
 export interface SidebarProps {
@@ -11,6 +11,12 @@ export interface SidebarProps {
   readonly onSelectWorld: (worldId: string) => void;
   readonly onSelectView: (view: NavView) => void;
   readonly disabledWorldSwitch?: boolean;
+  readonly updateInfo?: IpcUpdateInfo | null;
+  readonly checkingUpdates?: boolean;
+  readonly updateError?: string | null;
+  readonly sessionActive?: boolean;
+  readonly onCheckForUpdates?: () => void;
+  readonly onDownloadUpdate?: (url: string) => void;
 }
 
 const NAV_ITEMS: ReadonlyArray<{ readonly id: NavView; readonly label: string }> = [
@@ -29,6 +35,12 @@ export function Sidebar({
   onSelectWorld,
   onSelectView,
   disabledWorldSwitch = false,
+  updateInfo = null,
+  checkingUpdates = false,
+  updateError = null,
+  sessionActive = false,
+  onCheckForUpdates,
+  onDownloadUpdate,
 }: SidebarProps): ReactElement {
   const hasWorlds = worlds.length > 0;
   const hasMatchingWorld =
@@ -105,6 +117,48 @@ export function Sidebar({
           {status.label}
         </span>
       </div>
+
+      <section className="sidebar-updates" aria-label="App Updates">
+        <span className="side-section-label">App Updates</span>
+        <button
+          type="button"
+          className="btn sidebar-update-btn"
+          disabled={checkingUpdates}
+          onClick={() => onCheckForUpdates?.()}
+        >
+          {checkingUpdates ? 'Checking...' : 'Check for Updates'}
+        </button>
+
+        {updateInfo?.updateAvailable === true && (
+          <div className="sidebar-update-notice">
+            <span className="sidebar-update-badge">
+              {`Update available: v${updateInfo.latestVersion}`}
+            </span>
+            <button
+              type="button"
+              className="btn primary sidebar-update-btn"
+              onClick={() => onDownloadUpdate?.(updateInfo.downloadUrl ?? updateInfo.releaseUrl)}
+            >
+              Download Update
+            </button>
+            {sessionActive && (
+              <span className="sidebar-update-reminder">Stop &amp; Upload before installing.</span>
+            )}
+          </div>
+        )}
+
+        {updateInfo !== null && !updateInfo.updateAvailable && (
+          <span className="sidebar-update-status">
+            {`Up to date (v${updateInfo.currentVersion})`}
+          </span>
+        )}
+
+        {updateError !== null && updateError.length > 0 && (
+          <span className="sidebar-update-error" role="alert">
+            {updateError}
+          </span>
+        )}
+      </section>
 
       <div className="side-footer">
         <strong>Local Profile</strong>

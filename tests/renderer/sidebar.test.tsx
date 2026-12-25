@@ -3,7 +3,7 @@
 import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import type { IpcHostControllerSnapshot, LocalWorldEntry } from '../../src/shared';
+import type { IpcHostControllerSnapshot, IpcUpdateInfo, LocalWorldEntry } from '../../src/shared';
 import { AppShell } from '../../src/renderer/src/components/AppShell';
 import { Sidebar } from '../../src/renderer/src/components/Sidebar';
 import { useWorldPassState } from '../../src/renderer/src/hooks/useWorldPassState';
@@ -198,6 +198,159 @@ describe('Sidebar', () => {
     expect(pill).toHaveTextContent(badge.label);
     expect(pill).toHaveAttribute('data-status-variant', badge.variant);
     expect(screen.getByText('Kaushik')).toBeInTheDocument();
+  });
+
+  it('triggers onCheckForUpdates and shows Checking... disabled state when checkingUpdates is true', async () => {
+    const user = userEvent.setup();
+    const onCheckForUpdates = vi.fn();
+
+    const { rerender } = render(
+      <Sidebar
+        worlds={TWO_WORLDS}
+        activeWorldId="survival-smp"
+        activeView="dashboard"
+        status={{ label: 'Idle', variant: 'idle' }}
+        displayName="Kaushik"
+        onSelectWorld={vi.fn()}
+        onSelectView={vi.fn()}
+        onCheckForUpdates={onCheckForUpdates}
+      />,
+    );
+
+    const checkBtn = screen.getByRole('button', { name: 'Check for Updates' });
+    expect(checkBtn).toBeEnabled();
+    await user.click(checkBtn);
+    expect(onCheckForUpdates).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <Sidebar
+        worlds={TWO_WORLDS}
+        activeWorldId="survival-smp"
+        activeView="dashboard"
+        status={{ label: 'Idle', variant: 'idle' }}
+        displayName="Kaushik"
+        onSelectWorld={vi.fn()}
+        onSelectView={vi.fn()}
+        checkingUpdates
+        onCheckForUpdates={onCheckForUpdates}
+      />,
+    );
+
+    const checkingBtn = screen.getByRole('button', { name: 'Checking...' });
+    expect(checkingBtn).toBeDisabled();
+  });
+
+  it('renders up-to-date message when updateAvailable is false', () => {
+    const upToDateInfo: IpcUpdateInfo = {
+      currentVersion: '0.1.0',
+      latestVersion: '0.1.0',
+      updateAvailable: false,
+      releaseUrl: 'https://github.com/kaushik/worldpass/releases/tag/v0.1.0',
+      downloadUrl: null,
+      assetName: null,
+      releaseNotes: null,
+      publishedAt: null,
+      checkedAt: '2026-12-25T12:00:00.000Z',
+    };
+
+    render(
+      <Sidebar
+        worlds={TWO_WORLDS}
+        activeWorldId="survival-smp"
+        activeView="dashboard"
+        status={{ label: 'Idle', variant: 'idle' }}
+        displayName="Kaushik"
+        onSelectWorld={vi.fn()}
+        onSelectView={vi.fn()}
+        updateInfo={upToDateInfo}
+      />,
+    );
+
+    expect(screen.getByText('Up to date (v0.1.0)')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Download Update' })).not.toBeInTheDocument();
+  });
+
+  it('renders available update, invokes onDownloadUpdate with downloadUrl or releaseUrl fallback, and warns when sessionActive', async () => {
+    const user = userEvent.setup();
+    const onDownloadUpdate = vi.fn();
+
+    const updateWithAsset: IpcUpdateInfo = {
+      currentVersion: '0.1.0',
+      latestVersion: '0.2.0',
+      updateAvailable: true,
+      releaseUrl: 'https://github.com/kaushik/worldpass/releases/tag/v0.2.0',
+      downloadUrl: 'https://github.com/kaushik/worldpass/releases/download/v0.2.0/WorldPass.dmg',
+      assetName: 'WorldPass.dmg',
+      releaseNotes: null,
+      publishedAt: '2026-12-25T10:00:00.000Z',
+      checkedAt: '2026-12-25T12:00:00.000Z',
+    };
+
+    const { rerender } = render(
+      <Sidebar
+        worlds={TWO_WORLDS}
+        activeWorldId="survival-smp"
+        activeView="dashboard"
+        status={{ label: 'Hosting', variant: 'hosting' }}
+        displayName="Kaushik"
+        onSelectWorld={vi.fn()}
+        onSelectView={vi.fn()}
+        updateInfo={updateWithAsset}
+        sessionActive
+        onDownloadUpdate={onDownloadUpdate}
+      />,
+    );
+
+    expect(screen.getByText('Update available: v0.2.0')).toBeInTheDocument();
+    expect(screen.getByText('Stop & Upload before installing.')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Download Update' }));
+    expect(onDownloadUpdate).toHaveBeenCalledWith(
+      'https://github.com/kaushik/worldpass/releases/download/v0.2.0/WorldPass.dmg',
+    );
+
+    const updateFallbackOnly: IpcUpdateInfo = {
+      ...updateWithAsset,
+      downloadUrl: null,
+    };
+
+    rerender(
+      <Sidebar
+        worlds={TWO_WORLDS}
+        activeWorldId="survival-smp"
+        activeView="dashboard"
+        status={{ label: 'Idle', variant: 'idle' }}
+        displayName="Kaushik"
+        onSelectWorld={vi.fn()}
+        onSelectView={vi.fn()}
+        updateInfo={updateFallbackOnly}
+        sessionActive={false}
+        onDownloadUpdate={onDownloadUpdate}
+      />,
+    );
+
+    expect(screen.queryByText('Stop & Upload before installing.')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Download Update' }));
+    expect(onDownloadUpdate).toHaveBeenLastCalledWith(
+      'https://github.com/kaushik/worldpass/releases/tag/v0.2.0',
+    );
+  });
+
+  it('renders inline alert when updateError is set', () => {
+    render(
+      <Sidebar
+        worlds={TWO_WORLDS}
+        activeWorldId="survival-smp"
+        activeView="dashboard"
+        status={{ label: 'Idle', variant: 'idle' }}
+        displayName="Kaushik"
+        onSelectWorld={vi.fn()}
+        onSelectView={vi.fn()}
+        updateError="GitHub API rate limit exceeded"
+      />,
+    );
+
+    expect(screen.getByRole('alert')).toHaveTextContent('GitHub API rate limit exceeded');
   });
 });
 
