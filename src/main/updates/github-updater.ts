@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { WorldPassError, type WorldPassErrorCode } from '../../shared/errors';
+import { WorldPassError } from '../../shared/errors';
 
 export const DEFAULT_GITHUB_OWNER = 'akkolluru';
 export const DEFAULT_GITHUB_REPO = 'mine-server';
@@ -10,9 +10,6 @@ const ALLOWED_GITHUB_HOSTS: ReadonlySet<string> = new Set([
   'github.com',
   'objects.githubusercontent.com',
 ]);
-
-// `UPDATE_CHECK_FAILED` is added to `WorldPassErrorCode` in the shared contract ticket (UPD-1).
-const UPDATE_CHECK_FAILED_CODE = 'UPDATE_CHECK_FAILED' as unknown as WorldPassErrorCode;
 
 const SEMVER_REGEX = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 const NUMERIC_IDENTIFIER_REGEX = /^\d+$/;
@@ -319,7 +316,7 @@ export async function checkForGitHubUpdate(
   } catch (error: unknown) {
     const detail = error instanceof Error ? error.message : String(error);
     throw new WorldPassError(
-      UPDATE_CHECK_FAILED_CODE,
+      'UPDATE_CHECK_FAILED',
       `Failed to contact GitHub Releases API: ${detail}`,
       { cause: error },
     );
@@ -342,7 +339,7 @@ export async function checkForGitHubUpdate(
   if (!response.ok) {
     const statusLabel = `${response.status} ${response.statusText}`.trim();
     throw new WorldPassError(
-      UPDATE_CHECK_FAILED_CODE,
+      'UPDATE_CHECK_FAILED',
       `GitHub Releases API request failed with HTTP ${statusLabel}`,
     );
   }
@@ -352,7 +349,7 @@ export async function checkForGitHubUpdate(
     rawJson = await response.json();
   } catch (error: unknown) {
     throw new WorldPassError(
-      UPDATE_CHECK_FAILED_CODE,
+      'UPDATE_CHECK_FAILED',
       'Failed to parse GitHub Releases API response as JSON',
       { cause: error },
     );
@@ -361,7 +358,7 @@ export async function checkForGitHubUpdate(
   const parsed = githubReleaseResponseSchema.safeParse(rawJson);
   if (!parsed.success) {
     throw new WorldPassError(
-      UPDATE_CHECK_FAILED_CODE,
+      'UPDATE_CHECK_FAILED',
       `Invalid GitHub Releases API response payload: ${parsed.error.message}`,
       { cause: parsed.error },
     );

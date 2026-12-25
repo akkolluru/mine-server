@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Tray } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell, Tray } from 'electron';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ConfigStore, createElectronSafeStorageAdapter, SecretStore } from './config';
@@ -12,6 +12,7 @@ import {
   promptCloseGuardDialog,
   type TrayController,
 } from './tray';
+import { checkForGitHubUpdate } from './updates';
 
 let mainWindow: BrowserWindow | null = null;
 let hostController: HostController | null = null;
@@ -224,6 +225,8 @@ if (!gotSingleInstanceLock) {
       configStore,
       secretStore,
       getMainWindow: () => mainWindow,
+      checkForUpdates: () => checkForGitHubUpdate({ currentVersion: app.getVersion() }),
+      openExternal: (url) => shell.openExternal(url),
     });
 
     trayController = createTrayController({
