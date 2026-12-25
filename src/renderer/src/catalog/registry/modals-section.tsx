@@ -112,235 +112,248 @@ const RETRY_UPLOAD_ERROR: IpcErrorShape = {
   message: 'Upload timed out after 30s while streaming snapshot archive to Cloudflare R2.',
 };
 
-function ModalFramePreview({ presetId, notify }: CatalogRenderContext): ReactElement {
-  const variant = presetId === 'warn' || presetId === 'danger' ? presetId : 'default';
+const LOCK_SESSION_LABELS: Readonly<Record<string, string>> = {
+  close_guard_hosting: 'CloseGuardModal (Hosting)',
+  close_guard_uploading: 'CloseGuardModal (Uploading)',
+  force_takeover_lock: 'ForceTakeoverModal (With Lock)',
+  force_takeover_no_lock: 'ForceTakeoverModal (No Lock)',
+  force_kill: 'ForceKillModal',
+};
 
-  const variantMeta: Readonly<
-    Record<
-      'default' | 'warn' | 'danger',
-      {
-        readonly title: string;
-        readonly description: string;
-        readonly calloutClass: string;
-        readonly calloutText: string;
-        readonly primaryBtnClass: string;
-        readonly primaryLabel: string;
-      }
-    >
-  > = {
-    default: {
-      title: 'Standard Confirmation Dialog',
-      description:
-        'Default ModalFrame variant used for neutral confirmations and onboarding steps.',
-      calloutClass: 'wp-modal-callout wp-modal-callout--info',
-      calloutText:
-        'Includes accessible aria-labelledby/aria-describedby wiring, Escape handling, and backdrop click dismiss.',
-      primaryBtnClass: 'wp-modal-btn wp-modal-btn--primary',
-      primaryLabel: 'Confirm Action',
-    },
-    warn: {
-      title: 'Warning Confirmation Dialog',
-      description:
-        'Warn ModalFrame variant highlighting amber border emphasis for reversible caution prompts.',
-      calloutClass: 'wp-modal-callout wp-modal-callout--warn',
-      calloutText:
-        'Use the warn variant when proceeding may skip a backup or ignore version drift.',
-      primaryBtnClass: 'wp-modal-btn wp-modal-btn--amber',
-      primaryLabel: 'Proceed Carefully',
-    },
-    danger: {
-      title: 'Destructive Action Dialog',
-      description:
-        'Danger ModalFrame variant highlighting rose border emphasis for irreversible actions.',
-      calloutClass: 'wp-modal-callout wp-modal-callout--danger',
-      calloutText:
-        'Use the danger variant when force-killing processes or fencing out another host.',
-      primaryBtnClass: 'wp-modal-btn wp-modal-btn--danger',
-      primaryLabel: 'Confirm Destructive',
-    },
-  };
-
-  const meta = variantMeta[variant];
+function LockSessionModalsPreview({ presetId, notify }: CatalogRenderContext): ReactElement {
+  const modalLabel = LOCK_SESSION_LABELS[presetId] ?? 'CloseGuardModal';
 
   return (
-    <ModalPreviewStage modalLabel={`ModalFrame (${variant})`} notify={notify}>
-      {({ onDismiss }) => (
-        <ModalFrame
-          open
-          title={meta.title}
-          description={meta.description}
-          variant={variant}
-          dismissible
-          onClose={() => onDismiss()}
-          testId={`catalog-modal-frame-${variant}`}
-          actions={
-            <>
-              <button type="button" className="wp-modal-btn" onClick={() => onDismiss()}>
-                Cancel
-              </button>
-              <button
-                type="button"
-                className={meta.primaryBtnClass}
-                onClick={() => {
-                  notify(`Triggered "${meta.primaryLabel}" on ModalFrame (${variant}).`);
-                }}
-              >
-                {meta.primaryLabel}
-              </button>
-            </>
-          }
-        >
-          <div className={meta.calloutClass}>{meta.calloutText}</div>
-        </ModalFrame>
-      )}
+    <ModalPreviewStage key={presetId} modalLabel={modalLabel} notify={notify}>
+      {({ onDismiss }) => {
+        switch (presetId) {
+          case 'close_guard_uploading':
+            return (
+              <CloseGuardModal
+                open
+                hostState="uploading"
+                onHideToTray={() => notify('Clicked "Hide to Tray" in CloseGuardModal.')}
+                onStopAndUpload={() => notify('Clicked "Stop & Upload" in CloseGuardModal.')}
+                onCancel={() => onDismiss('Cancelled close guard dialog.')}
+              />
+            );
+          case 'force_takeover_lock':
+            return (
+              <ForceTakeoverModal
+                open
+                lock={CATALOG_LOCK_FRIEND}
+                onConfirmTakeover={() => notify('Clicked "Force Takeover" in ForceTakeoverModal.')}
+                onCancel={() => onDismiss('Cancelled force takeover dialog.')}
+              />
+            );
+          case 'force_takeover_no_lock':
+            return (
+              <ForceTakeoverModal
+                open
+                lock={null}
+                onConfirmTakeover={() => notify('Clicked "Force Takeover" in ForceTakeoverModal.')}
+                onCancel={() => onDismiss('Cancelled force takeover dialog.')}
+              />
+            );
+          case 'force_kill':
+            return (
+              <ForceKillModal
+                open
+                onForceKill={() => notify('Clicked "Force Kill Server" in ForceKillModal.')}
+                onKeepWaiting={() => onDismiss('Clicked "Keep Waiting" in ForceKillModal.')}
+              />
+            );
+          case 'close_guard_hosting':
+          default:
+            return (
+              <CloseGuardModal
+                open
+                hostState="hosting"
+                onHideToTray={() => notify('Clicked "Hide to Tray" in CloseGuardModal.')}
+                onStopAndUpload={() => notify('Clicked "Stop & Upload" in CloseGuardModal.')}
+                onCancel={() => onDismiss('Cancelled close guard dialog.')}
+              />
+            );
+        }
+      }}
     </ModalPreviewStage>
   );
 }
 
-function CloseGuardModalPreview({ presetId, notify }: CatalogRenderContext): ReactElement {
-  const hostState = presetId === 'uploading' ? 'uploading' : 'hosting';
-  const busy = presetId === 'busy';
+const SYNC_SAFETY_LABELS: Readonly<Record<string, string>> = {
+  conflict: 'ConflictModal',
+  drift_jar_and_mods: 'DriftWarningModal (Jar & Mods)',
+  drift_mods_only: 'DriftWarningModal (Mods Only)',
+  retry_upload_error: 'RetryUploadModal (With Error)',
+  retry_upload_no_error: 'RetryUploadModal (Without Error)',
+};
+
+function SyncSafetyModalsPreview({ presetId, notify }: CatalogRenderContext): ReactElement {
+  const modalLabel = SYNC_SAFETY_LABELS[presetId] ?? 'ConflictModal';
 
   return (
-    <ModalPreviewStage modalLabel="CloseGuardModal" notify={notify}>
-      {({ onDismiss }) => (
-        <CloseGuardModal
-          open
-          hostState={hostState}
-          busy={busy}
-          onHideToTray={() => {
-            notify('Clicked "Hide to Tray" in CloseGuardModal.');
-          }}
-          onStopAndUpload={() => {
-            notify('Clicked "Stop & Upload" in CloseGuardModal.');
-          }}
-          onCancel={() => onDismiss('Cancelled close guard dialog.')}
-        />
-      )}
+    <ModalPreviewStage key={presetId} modalLabel={modalLabel} notify={notify}>
+      {({ onDismiss }) => {
+        switch (presetId) {
+          case 'drift_jar_and_mods':
+            return (
+              <DriftWarningModal
+                open
+                drift={CATALOG_DRIFT_MISMATCH}
+                onContinueAnyway={() => notify('Clicked "Continue Anyway" in DriftWarningModal.')}
+                onCancel={() => onDismiss('Cancelled drift warning dialog.')}
+              />
+            );
+          case 'drift_mods_only':
+            return (
+              <DriftWarningModal
+                open
+                drift={DRIFT_MODS_ONLY}
+                onContinueAnyway={() => notify('Clicked "Continue Anyway" in DriftWarningModal.')}
+                onCancel={() => onDismiss('Cancelled drift warning dialog.')}
+              />
+            );
+          case 'retry_upload_error':
+            return (
+              <RetryUploadModal
+                open
+                error={RETRY_UPLOAD_ERROR}
+                onRetryUpload={() => notify('Clicked "Retry Upload" in RetryUploadModal.')}
+                onDismiss={() => onDismiss('Dismissed RetryUploadModal.')}
+              />
+            );
+          case 'retry_upload_no_error':
+            return (
+              <RetryUploadModal
+                open
+                error={null}
+                onRetryUpload={() => notify('Clicked "Retry Upload" in RetryUploadModal.')}
+                onDismiss={() => onDismiss('Dismissed RetryUploadModal.')}
+              />
+            );
+          case 'conflict':
+          default:
+            return (
+              <ConflictModal
+                open
+                conflict={CATALOG_CONFLICT_INFO}
+                onUseCloud={() => notify('Clicked "Use Cloud" in ConflictModal.')}
+                onKeepLocal={() => notify('Clicked "Keep Local" in ConflictModal.')}
+                onCancel={() => onDismiss('Cancelled conflict resolution dialog.')}
+              />
+            );
+        }
+      }}
     </ModalPreviewStage>
   );
 }
 
-function ConflictModalPreview({ presetId, notify }: CatalogRenderContext): ReactElement {
-  const busy = presetId === 'busy';
+const FRAME_VARIANT_META: Readonly<
+  Record<
+    'default' | 'warn' | 'danger',
+    {
+      readonly title: string;
+      readonly description: string;
+      readonly calloutClass: string;
+      readonly calloutText: string;
+      readonly primaryBtnClass: string;
+      readonly primaryLabel: string;
+    }
+  >
+> = {
+  default: {
+    title: 'Standard Confirmation Dialog',
+    description: 'Default ModalFrame variant used for neutral confirmations and onboarding steps.',
+    calloutClass: 'wp-modal-callout wp-modal-callout--info',
+    calloutText:
+      'Includes accessible aria-labelledby/aria-describedby wiring, Escape handling, and backdrop click dismiss.',
+    primaryBtnClass: 'wp-modal-btn wp-modal-btn--primary',
+    primaryLabel: 'Confirm Action',
+  },
+  warn: {
+    title: 'Warning Confirmation Dialog',
+    description:
+      'Warn ModalFrame variant highlighting amber border emphasis for reversible caution prompts.',
+    calloutClass: 'wp-modal-callout wp-modal-callout--warn',
+    calloutText: 'Use the warn variant when proceeding may skip a backup or ignore version drift.',
+    primaryBtnClass: 'wp-modal-btn wp-modal-btn--amber',
+    primaryLabel: 'Proceed Carefully',
+  },
+  danger: {
+    title: 'Destructive Action Dialog',
+    description:
+      'Danger ModalFrame variant highlighting rose border emphasis for irreversible actions.',
+    calloutClass: 'wp-modal-callout wp-modal-callout--danger',
+    calloutText: 'Use the danger variant when force-killing processes or fencing out another host.',
+    primaryBtnClass: 'wp-modal-btn wp-modal-btn--danger',
+    primaryLabel: 'Confirm Destructive',
+  },
+};
+
+const EULA_FRAME_LABELS: Readonly<Record<string, string>> = {
+  eula_default: 'EulaModal',
+  eula_busy: 'EulaModal (Busy)',
+  frame_default: 'ModalFrame (default)',
+  frame_warn: 'ModalFrame (warn)',
+  frame_danger: 'ModalFrame (danger)',
+};
+
+function EulaFrameModalsPreview({ presetId, notify }: CatalogRenderContext): ReactElement {
+  const modalLabel = EULA_FRAME_LABELS[presetId] ?? 'EulaModal';
 
   return (
-    <ModalPreviewStage modalLabel="ConflictModal" notify={notify}>
-      {({ onDismiss }) => (
-        <ConflictModal
-          open
-          conflict={CATALOG_CONFLICT_INFO}
-          busy={busy}
-          onUseCloud={() => {
-            notify('Clicked "Use Cloud" in ConflictModal.');
-          }}
-          onKeepLocal={() => {
-            notify('Clicked "Keep Local" in ConflictModal.');
-          }}
-          onCancel={() => onDismiss('Cancelled conflict resolution dialog.')}
-        />
-      )}
-    </ModalPreviewStage>
-  );
-}
+    <ModalPreviewStage key={presetId} modalLabel={modalLabel} notify={notify}>
+      {({ onDismiss }) => {
+        if (
+          presetId === 'frame_default' ||
+          presetId === 'frame_warn' ||
+          presetId === 'frame_danger'
+        ) {
+          const variant =
+            presetId === 'frame_warn' ? 'warn' : presetId === 'frame_danger' ? 'danger' : 'default';
+          const meta = FRAME_VARIANT_META[variant];
 
-function DriftWarningModalPreview({ presetId, notify }: CatalogRenderContext): ReactElement {
-  const drift = presetId === 'mods_only' ? DRIFT_MODS_ONLY : CATALOG_DRIFT_MISMATCH;
-  const busy = presetId === 'busy';
+          return (
+            <ModalFrame
+              open
+              title={meta.title}
+              description={meta.description}
+              variant={variant}
+              dismissible
+              onClose={() => onDismiss()}
+              testId={`catalog-modal-frame-${variant}`}
+              actions={
+                <>
+                  <button type="button" className="wp-modal-btn" onClick={() => onDismiss()}>
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className={meta.primaryBtnClass}
+                    onClick={() => {
+                      notify(`Triggered "${meta.primaryLabel}" on ModalFrame (${variant}).`);
+                    }}
+                  >
+                    {meta.primaryLabel}
+                  </button>
+                </>
+              }
+            >
+              <div className={meta.calloutClass}>{meta.calloutText}</div>
+            </ModalFrame>
+          );
+        }
 
-  return (
-    <ModalPreviewStage modalLabel="DriftWarningModal" notify={notify}>
-      {({ onDismiss }) => (
-        <DriftWarningModal
-          open
-          drift={drift}
-          busy={busy}
-          onContinueAnyway={() => {
-            notify('Clicked "Continue Anyway" in DriftWarningModal.');
-          }}
-          onCancel={() => onDismiss('Cancelled drift warning dialog.')}
-        />
-      )}
-    </ModalPreviewStage>
-  );
-}
-
-function EulaModalPreview({ presetId, notify }: CatalogRenderContext): ReactElement {
-  const busy = presetId === 'busy';
-
-  return (
-    <ModalPreviewStage modalLabel="EulaModal" notify={notify}>
-      {({ onDismiss }) => (
-        <EulaModal
-          open
-          busy={busy}
-          onAcceptEula={() => {
-            notify('Clicked "Accept EULA" in EulaModal.');
-          }}
-          onCancel={() => onDismiss('Cancelled EULA acceptance dialog.')}
-        />
-      )}
-    </ModalPreviewStage>
-  );
-}
-
-function ForceKillModalPreview({ presetId, notify }: CatalogRenderContext): ReactElement {
-  const busy = presetId === 'busy';
-
-  return (
-    <ModalPreviewStage modalLabel="ForceKillModal" notify={notify}>
-      {({ onDismiss }) => (
-        <ForceKillModal
-          open
-          busy={busy}
-          onForceKill={() => {
-            notify('Clicked "Force Kill Server" in ForceKillModal.');
-          }}
-          onKeepWaiting={() => onDismiss('Clicked "Keep Waiting" in ForceKillModal.')}
-        />
-      )}
-    </ModalPreviewStage>
-  );
-}
-
-function ForceTakeoverModalPreview({ presetId, notify }: CatalogRenderContext): ReactElement {
-  const lock = presetId === 'no_lock' ? null : CATALOG_LOCK_FRIEND;
-  const busy = presetId === 'busy';
-
-  return (
-    <ModalPreviewStage modalLabel="ForceTakeoverModal" notify={notify}>
-      {({ onDismiss }) => (
-        <ForceTakeoverModal
-          open
-          lock={lock}
-          busy={busy}
-          onConfirmTakeover={() => {
-            notify('Clicked "Force Takeover" in ForceTakeoverModal.');
-          }}
-          onCancel={() => onDismiss('Cancelled force takeover dialog.')}
-        />
-      )}
-    </ModalPreviewStage>
-  );
-}
-
-function RetryUploadModalPreview({ presetId, notify }: CatalogRenderContext): ReactElement {
-  const error = presetId === 'without_error' ? null : RETRY_UPLOAD_ERROR;
-  const busy = presetId === 'busy';
-
-  return (
-    <ModalPreviewStage modalLabel="RetryUploadModal" notify={notify}>
-      {({ onDismiss }) => (
-        <RetryUploadModal
-          open
-          error={error}
-          busy={busy}
-          onRetryUpload={() => {
-            notify('Clicked "Retry Upload" in RetryUploadModal.');
-          }}
-          onDismiss={() => onDismiss('Dismissed RetryUploadModal.')}
-        />
-      )}
+        const busy = presetId === 'eula_busy';
+        return (
+          <EulaModal
+            open
+            busy={busy}
+            onAcceptEula={() => notify('Clicked "Accept EULA" in EulaModal.')}
+            onCancel={() => onDismiss('Cancelled EULA acceptance dialog.')}
+          />
+        );
+      }}
     </ModalPreviewStage>
   );
 }
@@ -349,121 +362,58 @@ export const modalsCatalogGroup: CatalogGroup = {
   id: 'modals',
   title: 'Modals & Safety Dialogs',
   description:
-    'ModalFrame base primitive and all seven WorldPass safety dialogs with inline staging and full-viewport overlay testing.',
+    'ModalFrame base primitive and all seven WorldPass safety dialogs grouped into lock/session, sync/safety, and EULA/frame previews with inline staging and full-viewport overlay testing.',
   items: [
     {
-      id: 'modal-frame',
-      title: 'ModalFrame',
+      id: 'modals-lock-session',
+      title: 'Lock & Session Modals',
       kind: 'modal',
       description:
-        'Base accessible dialog frame supporting default, warn, and danger visual variants.',
-      sourceFile: 'src/renderer/src/components/modals/ModalFrame.tsx',
-      defaultPresetId: 'default',
-      presets: [
-        { id: 'default', label: 'Default' },
-        { id: 'warn', label: 'Warn' },
-        { id: 'danger', label: 'Danger' },
-      ],
-      render: (ctx) => <ModalFramePreview {...ctx} />,
-    },
-    {
-      id: 'modal-close-guard',
-      title: 'CloseGuardModal',
-      kind: 'modal',
-      description:
-        'Window-close safety guard offering Hide to Tray or Stop & Upload when hosting or uploading.',
+        'Session close guard, fencing-epoch force takeover, and 60s graceful stop timeout force-kill dialogs.',
       sourceFile: 'src/renderer/src/components/modals/CloseGuardModal.tsx',
-      defaultPresetId: 'hosting',
+      defaultPresetId: 'close_guard_hosting',
       presets: [
-        { id: 'hosting', label: 'Hosting' },
-        { id: 'uploading', label: 'Uploading' },
-        { id: 'busy', label: 'Busy' },
+        { id: 'close_guard_hosting', label: 'Close Guard (Hosting)' },
+        { id: 'close_guard_uploading', label: 'Close Guard (Uploading)' },
+        { id: 'force_takeover_lock', label: 'Force Takeover (With Lock)' },
+        { id: 'force_takeover_no_lock', label: 'Force Takeover (No Lock)' },
+        { id: 'force_kill', label: 'Force Kill (60s Timeout)' },
       ],
-      render: (ctx) => <CloseGuardModalPreview {...ctx} />,
+      render: (ctx) => <LockSessionModalsPreview key={ctx.presetId} {...ctx} />,
     },
     {
-      id: 'modal-conflict',
-      title: 'ConflictModal',
+      id: 'modals-sync-safety',
+      title: 'Sync & Safety Modals',
       kind: 'modal',
-      description: 'Side-by-side local vs. Cloudflare R2 snapshot conflict resolution dialog.',
+      description:
+        'Local vs. Cloudflare R2 conflict resolution, server.jar/mods drift warning, and upload failure recovery dialogs.',
       sourceFile: 'src/renderer/src/components/modals/ConflictModal.tsx',
-      defaultPresetId: 'default',
+      defaultPresetId: 'conflict',
       presets: [
-        { id: 'default', label: 'Default' },
-        { id: 'busy', label: 'Busy' },
+        { id: 'conflict', label: 'Conflict' },
+        { id: 'drift_jar_and_mods', label: 'Drift (Jar & Mods)' },
+        { id: 'drift_mods_only', label: 'Drift (Mods Only)' },
+        { id: 'retry_upload_error', label: 'Retry Upload (Error)' },
+        { id: 'retry_upload_no_error', label: 'Retry Upload (No Error)' },
       ],
-      render: (ctx) => <ConflictModalPreview {...ctx} />,
+      render: (ctx) => <SyncSafetyModalsPreview key={ctx.presetId} {...ctx} />,
     },
     {
-      id: 'modal-drift-warning',
-      title: 'DriftWarningModal',
+      id: 'modals-eula-frame',
+      title: 'EULA & Base Modal Frame',
       kind: 'modal',
       description:
-        'Lists server.jar hash mismatch and added, removed, or modified mods/*.jar entries.',
-      sourceFile: 'src/renderer/src/components/modals/DriftWarningModal.tsx',
-      defaultPresetId: 'jar_and_mods',
-      presets: [
-        { id: 'jar_and_mods', label: 'Jar & Mods Drift' },
-        { id: 'mods_only', label: 'Mods Only Drift' },
-        { id: 'busy', label: 'Busy' },
-      ],
-      render: (ctx) => <DriftWarningModalPreview {...ctx} />,
-    },
-    {
-      id: 'modal-eula',
-      title: 'EulaModal',
-      kind: 'modal',
-      description: 'Minecraft EULA acceptance prompt writing eula=true to eula.txt.',
+        'Minecraft EULA acceptance dialog and ModalFrame base primitive across default, warn, and danger variants.',
       sourceFile: 'src/renderer/src/components/modals/EulaModal.tsx',
-      defaultPresetId: 'default',
+      defaultPresetId: 'eula_default',
       presets: [
-        { id: 'default', label: 'Default' },
-        { id: 'busy', label: 'Busy' },
+        { id: 'eula_default', label: 'EULA (Default)' },
+        { id: 'eula_busy', label: 'EULA (Busy)' },
+        { id: 'frame_default', label: 'ModalFrame (Default)' },
+        { id: 'frame_warn', label: 'ModalFrame (Warn)' },
+        { id: 'frame_danger', label: 'ModalFrame (Danger)' },
       ],
-      render: (ctx) => <EulaModalPreview {...ctx} />,
-    },
-    {
-      id: 'modal-force-kill',
-      title: 'ForceKillModal',
-      kind: 'modal',
-      description:
-        '60-second graceful stop timeout warning with Keep Waiting and Force Kill actions.',
-      sourceFile: 'src/renderer/src/components/modals/ForceKillModal.tsx',
-      defaultPresetId: 'default',
-      presets: [
-        { id: 'default', label: 'Default' },
-        { id: 'busy', label: 'Busy' },
-      ],
-      render: (ctx) => <ForceKillModalPreview {...ctx} />,
-    },
-    {
-      id: 'modal-force-takeover',
-      title: 'ForceTakeoverModal',
-      kind: 'modal',
-      description: 'Fencing-epoch takeover dialog with explicit confirmation checkbox.',
-      sourceFile: 'src/renderer/src/components/modals/ForceTakeoverModal.tsx',
-      defaultPresetId: 'with_lock',
-      presets: [
-        { id: 'with_lock', label: 'With Active Lock' },
-        { id: 'no_lock', label: 'No Active Lock' },
-        { id: 'busy', label: 'Busy' },
-      ],
-      render: (ctx) => <ForceTakeoverModalPreview {...ctx} />,
-    },
-    {
-      id: 'modal-retry-upload',
-      title: 'RetryUploadModal',
-      kind: 'modal',
-      description:
-        'Upload failure recovery modal showing held lock status and optional error callout.',
-      sourceFile: 'src/renderer/src/components/modals/RetryUploadModal.tsx',
-      defaultPresetId: 'with_error',
-      presets: [
-        { id: 'with_error', label: 'With Error' },
-        { id: 'without_error', label: 'Without Error' },
-        { id: 'busy', label: 'Busy' },
-      ],
-      render: (ctx) => <RetryUploadModalPreview {...ctx} />,
+      render: (ctx) => <EulaFrameModalsPreview key={ctx.presetId} {...ctx} />,
     },
   ],
 };

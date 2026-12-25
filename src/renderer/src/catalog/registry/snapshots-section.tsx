@@ -100,25 +100,130 @@ function SnapshotsFullPreview({ presetId, notify }: SnapshotsFullPreviewProps): 
   );
 }
 
-interface SnapshotsAlertPreviewProps {
+interface SnapshotsTableNotesPreviewProps {
+  readonly presetId: string;
   readonly notify: (message: string) => void;
 }
 
-function SnapshotsAlertPreview({ notify }: SnapshotsAlertPreviewProps): ReactElement {
-  const [dismissed, setDismissed] = useState(false);
+function SnapshotsTableNotesPreview({
+  presetId,
+  notify,
+}: SnapshotsTableNotesPreviewProps): ReactElement {
+  const [snapshots, setSnapshots] = useState<SnapshotEntry[]>(() =>
+    presetId === 'retention_full'
+      ? RETENTION_FULL_SNAPSHOTS.map((entry) => ({ ...entry }))
+      : CATALOG_SNAPSHOTS.map((entry) => ({ ...entry })),
+  );
+  const [showError, setShowError] = useState<boolean>(presetId === 'with_error');
+  const [editingSnapshotId, setEditingSnapshotId] = useState<string | null>(
+    () => snapshots[0]?.snapshotId ?? null,
+  );
+  const [noteDraft, setNoteDraft] = useState<string>(() => snapshots[0]?.note ?? '');
+
+  const tableHeadingId = useId();
+  const noteInputId = useId();
+
+  let pinnedCount = 0;
+  for (const entry of snapshots) {
+    if (entry.pinned) {
+      pinnedCount += 1;
+    }
+  }
+  const unpinnedCount = snapshots.length - pinnedCount;
+  const isRetentionFull = unpinnedCount >= MAX_UNPINNED_SNAPSHOTS;
+
+  const handleTogglePin = (target: SnapshotEntry): void => {
+    setSnapshots((prev) =>
+      prev.map((entry) =>
+        entry.snapshotId === target.snapshotId ? { ...entry, pinned: !entry.pinned } : entry,
+      ),
+    );
+    notify(`${target.pinned ? 'Unpinned' : 'Pinned'} ${target.snapshotId}.`);
+  };
+
+  const handleStartEditNote = (entry: SnapshotEntry): void => {
+    setEditingSnapshotId(entry.snapshotId);
+    setNoteDraft(entry.note ?? '');
+    notify(`Editing note for ${entry.snapshotId}.`);
+  };
+
+  const handleCancelEditNote = (): void => {
+    setEditingSnapshotId(null);
+    setNoteDraft('');
+    notify('Cancelled note edit.');
+  };
+
+  const handleSaveNote = (event: FormEvent<HTMLFormElement>, target: SnapshotEntry): void => {
+    event.preventDefault();
+    const trimmed = noteDraft.trim();
+
+    setSnapshots((prev) =>
+      prev.map((entry) => {
+        if (entry.snapshotId !== target.snapshotId) {
+          return entry;
+        }
+        return {
+          ...entry,
+          note: trimmed.length > 0 ? trimmed : undefined,
+        };
+      }),
+    );
+    setEditingSnapshotId(null);
+    setNoteDraft('');
+    notify(
+      trimmed.length > 0
+        ? `Saved note for ${target.snapshotId} (${trimmed.length}/${NOTE_MAX_LENGTH} chars).`
+        : `Cleared note for ${target.snapshotId}.`,
+    );
+  };
+
+  const handleNoteKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
+    if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) {
+      event.preventDefault();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      handleCancelEditNote();
+    }
+  };
 
   return (
     <div className="snapshots-view">
-      {dismissed ? (
-        <div className="snapshots-card">
-          <div className="snapshots-state">
-            Alert dismissed.{' '}
-            <button type="button" className="snapshots-btn" onClick={() => setDismissed(false)}>
-              Show Alert Again
-            </button>
-          </div>
+      <header className="snapshots-header">
+        <div>
+          <h1 className="snapshots-title" id={tableHeadingId}>
+            Snapshots &amp; Rollback
+          </h1>
+          <p className="snapshots-subtitle">
+            Auto-prune keeps the latest {MAX_UNPINNED_SNAPSHOTS} unpinned snapshots. Pinned
+            snapshots are never deleted.
+          </p>
         </div>
-      ) : (
+
+        <div className="snapshots-header-controls">
+          <div
+            className={`snapshots-retention${isRetentionFull ? ' snapshots-retention--full' : ''}`}
+            aria-label="Snapshot retention count"
+          >
+            <span>
+              {unpinnedCount} / {MAX_UNPINNED_SNAPSHOTS} unpinned
+            </span>
+            <span className="snapshots-retention-sep" aria-hidden="true">
+              &middot;
+            </span>
+            <span>{pinnedCount} pinned</span>
+          </div>
+
+          <button
+            type="button"
+            className="snapshots-btn"
+            onClick={() => notify('Refreshed snapshot manifest.')}
+          >
+            Refresh
+          </button>
+        </div>
+      </header>
+
+      {showError ? (
         <div className="snapshots-alert" role="alert">
           <span className="snapshots-alert-message">
             Failed to load manifest from Cloudflare R2: Request timed out after 30s.
@@ -127,84 +232,159 @@ function SnapshotsAlertPreview({ notify }: SnapshotsAlertPreviewProps): ReactEle
             type="button"
             className="snapshots-btn"
             onClick={() => {
-              setDismissed(true);
+              setShowError(false);
               notify('Dismissed snapshot error alert.');
             }}
           >
             Dismiss
           </button>
         </div>
-      )}
-    </div>
-  );
-}
+      ) : null}
 
-interface SnapshotsNoteEditorPreviewProps {
-  readonly notify: (message: string) => void;
-}
-
-function SnapshotsNoteEditorPreview({ notify }: SnapshotsNoteEditorPreviewProps): ReactElement {
-  const [draft, setDraft] = useState<string>(
-    CATALOG_SNAPSHOTS[0]?.note ?? 'Finished Nether hub ice highway and guardian farm perimeter',
-  );
-  const inputId = useId();
-
-  const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
-    event.preventDefault();
-    const trimmed = draft.trim();
-    notify(
-      trimmed.length > 0
-        ? `Saved snapshot note (${trimmed.length}/${NOTE_MAX_LENGTH} chars).`
-        : 'Cleared snapshot note.',
-    );
-  };
-
-  const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
-    if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) {
-      event.preventDefault();
-    }
-  };
-
-  return (
-    <div className="snapshots-view">
       <div className="snapshots-card">
-        <div style={{ maxWidth: '340px' }}>
-          <form className="snapshots-note-form" onSubmit={handleSubmit}>
-            <label htmlFor={inputId} className="snapshots-sr-only">
-              Note for {CATALOG_SNAPSHOTS[0]?.snapshotId ?? 'snapshot'}
-            </label>
-            <input
-              id={inputId}
-              name="snapshotNote"
-              type="text"
-              className="snapshots-note-input"
-              maxLength={NOTE_MAX_LENGTH}
-              value={draft}
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={handleKeyDown}
-              placeholder="Add a note (leave blank to clear)"
-            />
-            <div className="snapshots-note-form-footer">
-              <span className="snapshots-note-count">
-                {draft.length}/{NOTE_MAX_LENGTH}
-              </span>
-              <div className="snapshots-note-actions">
-                <button type="submit" className="snapshots-btn snapshots-btn--primary">
-                  Save
-                </button>
-                <button
-                  type="button"
-                  className="snapshots-btn"
-                  onClick={() => {
-                    setDraft(CATALOG_SNAPSHOTS[0]?.note ?? '');
-                    notify('Cancelled note edit.');
-                  }}
-                >
-                  Cancel
-                </button>
-              </div>
-            </div>
-          </form>
+        <div
+          className="snapshots-table-wrapper"
+          tabIndex={0}
+          role="region"
+          aria-labelledby={tableHeadingId}
+        >
+          <table className="snapshots-table">
+            <thead>
+              <tr>
+                <th scope="col">Snapshot</th>
+                <th scope="col">Author</th>
+                <th scope="col">Size</th>
+                <th scope="col">Epoch</th>
+                <th scope="col">Drift</th>
+                <th scope="col">Protection</th>
+                <th scope="col">Note</th>
+                <th scope="col">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {snapshots.map((entry) => {
+                const isEditing = editingSnapshotId === entry.snapshotId;
+                const labelId = `catalog-snap-${entry.snapshotId}`;
+
+                return (
+                  <tr key={entry.snapshotId}>
+                    <th scope="row" className="snapshots-id-cell">
+                      <code className="snapshots-id" id={labelId}>
+                        {entry.snapshotId}
+                      </code>
+                      <time className="snapshots-timestamp" dateTime={entry.createdAt}>
+                        {formatTimestamp(entry.createdAt)}
+                      </time>
+                    </th>
+                    <td data-label="Author">{entry.createdBy}</td>
+                    <td data-label="Size" className="snapshots-mono">
+                      {formatBytes(entry.sizeBytes)}
+                    </td>
+                    <td data-label="Epoch">
+                      <span className="snapshots-badge snapshots-badge--epoch">#{entry.epoch}</span>
+                    </td>
+                    <td data-label="Drift">
+                      <span
+                        className={`snapshots-badge ${
+                          entry.driftFingerprint !== null
+                            ? 'snapshots-badge--drift'
+                            : 'snapshots-badge--drift-empty'
+                        }`}
+                      >
+                        {formatDriftSummary(entry.driftFingerprint)}
+                      </span>
+                    </td>
+                    <td data-label="Protection">
+                      <span
+                        className={`snapshots-badge ${
+                          entry.pinned ? 'snapshots-badge--pinned' : 'snapshots-badge--rolling'
+                        }`}
+                      >
+                        {entry.pinned ? 'Pinned' : 'Rolling'}
+                      </span>
+                    </td>
+                    <td data-label="Note" className="snapshots-note-cell">
+                      {isEditing ? (
+                        <form
+                          className="snapshots-note-form"
+                          onSubmit={(event) => handleSaveNote(event, entry)}
+                        >
+                          <label htmlFor={noteInputId} className="snapshots-sr-only">
+                            Note for {entry.snapshotId}
+                          </label>
+                          <input
+                            id={noteInputId}
+                            name="snapshotNote"
+                            type="text"
+                            className="snapshots-note-input"
+                            maxLength={NOTE_MAX_LENGTH}
+                            value={noteDraft}
+                            onChange={(event) => setNoteDraft(event.target.value)}
+                            onKeyDown={handleNoteKeyDown}
+                            placeholder="Add a note (leave blank to clear)"
+                          />
+                          <div className="snapshots-note-form-footer">
+                            <span className="snapshots-note-count">
+                              {noteDraft.length}/{NOTE_MAX_LENGTH}
+                            </span>
+                            <div className="snapshots-note-actions">
+                              <button
+                                type="submit"
+                                className="snapshots-btn snapshots-btn--primary"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                className="snapshots-btn"
+                                onClick={handleCancelEditNote}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        </form>
+                      ) : entry.note ? (
+                        <p className="snapshots-note-text">{entry.note}</p>
+                      ) : (
+                        <span className="snapshots-note-empty">No note</span>
+                      )}
+                    </td>
+                    <td data-label="Actions">
+                      <div className="snapshots-actions">
+                        <button
+                          type="button"
+                          className={`snapshots-btn${
+                            entry.pinned ? ' snapshots-btn--active-pin' : ''
+                          }`}
+                          aria-describedby={labelId}
+                          onClick={() => handleTogglePin(entry)}
+                        >
+                          {entry.pinned ? 'Unpin' : 'Pin'}
+                        </button>
+                        <button
+                          type="button"
+                          className="snapshots-btn"
+                          aria-describedby={labelId}
+                          onClick={() => handleStartEditNote(entry)}
+                        >
+                          Edit Note
+                        </button>
+                        <button
+                          type="button"
+                          className="snapshots-btn snapshots-btn--danger"
+                          aria-describedby={labelId}
+                          onClick={() => notify(`Requested restore for ${entry.snapshotId}.`)}
+                        >
+                          Restore
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         </div>
       </div>
     </div>
@@ -279,11 +459,11 @@ export const snapshotsCatalogGroup: CatalogGroup = {
   id: 'snapshots',
   title: 'Page: Snapshots & Rollback',
   description:
-    'Snapshots & Rollback page view and isolated header, alert, data table, inline note editor, and restore dialog sections.',
+    'Full Snapshots page, combined header/alert/table/inline note editor section, and inline restore confirmation dialog.',
   items: [
     {
       id: 'snapshots-full',
-      title: 'SnapshotsView (Full Page)',
+      title: 'Full Snapshots Page',
       kind: 'page',
       description:
         'Complete snapshots management page supporting pin/unpin, note editing, rollback confirmation, and retention states.',
@@ -321,230 +501,40 @@ export const snapshotsCatalogGroup: CatalogGroup = {
       ),
     },
     {
-      id: 'snapshots-header',
-      title: 'Snapshots Header & Retention Pill',
+      id: 'snapshots-table-notes',
+      title: 'Snapshots Table & Inline Note Editor',
       kind: 'section',
       description:
-        'Header row with title, auto-prune subtitle, retention status pill (.snapshots-retention / --full), and Refresh button.',
+        'Snapshots header and retention pill, optional role="alert" error banner, and responsive table with an active inline .snapshots-note-form in the first row.',
       sourceFile: 'src/renderer/src/views/SnapshotsView.tsx',
-      defaultPresetId: 'normal',
+      defaultPresetId: 'with_note_editor',
       presets: [
         {
-          id: 'normal',
-          label: 'Normal Capacity',
-          description: '2 / 10 unpinned · 2 pinned (emerald retention pill).',
+          id: 'with_note_editor',
+          label: 'With Inline Note Editor',
+          description:
+            'Normal capacity with active inline .snapshots-note-form rendered in the first row Note cell.',
         },
         {
           id: 'retention_full',
-          label: 'Retention Full',
-          description: '10 / 10 unpinned · 2 pinned (.snapshots-retention--full amber pill).',
-        },
-      ],
-      render: (ctx) => {
-        const isFull = ctx.presetId === 'retention_full';
-        const unpinnedCount = isFull ? MAX_UNPINNED_SNAPSHOTS : 2;
-        const pinnedCount = 2;
-
-        return (
-          <div className="snapshots-view">
-            <header className="snapshots-header">
-              <div>
-                <h1 className="snapshots-title">Snapshots &amp; Rollback</h1>
-                <p className="snapshots-subtitle">
-                  Auto-prune keeps the latest {MAX_UNPINNED_SNAPSHOTS} unpinned snapshots. Pinned
-                  snapshots are never deleted.
-                </p>
-              </div>
-
-              <div className="snapshots-header-controls">
-                <div
-                  className={`snapshots-retention${isFull ? ' snapshots-retention--full' : ''}`}
-                  aria-label="Snapshot retention count"
-                >
-                  <span>
-                    {unpinnedCount} / {MAX_UNPINNED_SNAPSHOTS} unpinned
-                  </span>
-                  <span className="snapshots-retention-sep" aria-hidden="true">
-                    &middot;
-                  </span>
-                  <span>{pinnedCount} pinned</span>
-                </div>
-
-                <button
-                  type="button"
-                  className="snapshots-btn"
-                  onClick={() => ctx.notify('Refreshed snapshot manifest.')}
-                >
-                  Refresh
-                </button>
-              </div>
-            </header>
-          </div>
-        );
-      },
-    },
-    {
-      id: 'snapshots-alert',
-      title: 'Snapshot Error Alert Banner',
-      kind: 'section',
-      description: 'Dismissible inline error alert banner (.snapshots-alert) with role="alert".',
-      sourceFile: 'src/renderer/src/views/SnapshotsView.tsx',
-      render: (ctx) => <SnapshotsAlertPreview notify={ctx.notify} />,
-    },
-    {
-      id: 'snapshots-table',
-      title: 'Snapshots Data Table & Badges',
-      kind: 'section',
-      description:
-        'Responsive snapshot table card displaying Snapshot ID, Author, Size, Epoch, Drift, Protection badges, Note, and row actions.',
-      sourceFile: 'src/renderer/src/views/SnapshotsView.tsx',
-      defaultPresetId: 'populated',
-      presets: [
-        {
-          id: 'populated',
-          label: 'Idle (Restore Enabled)',
-          description: 'Row actions active with Epoch, Drift, Pinned, and Rolling badges.',
+          label: 'Retention Full (10/10)',
+          description:
+            'Amber .snapshots-retention--full pill at 10/10 unpinned capacity with active inline note editor.',
         },
         {
-          id: 'hosting_locked',
-          label: 'Hosting (Restore Disabled)',
-          description: 'Danger Restore buttons disabled while server is hosting.',
+          id: 'with_error',
+          label: 'With Error Alert',
+          description:
+            'Displays dismissible .snapshots-alert banner above the snapshots table and inline note editor.',
         },
       ],
-      render: (ctx) => {
-        const isHosting = ctx.presetId === 'hosting_locked';
-
-        return (
-          <div className="snapshots-view">
-            <div className="snapshots-card">
-              <div
-                className="snapshots-table-wrapper"
-                tabIndex={0}
-                role="region"
-                aria-label="Snapshots"
-              >
-                <table className="snapshots-table">
-                  <thead>
-                    <tr>
-                      <th scope="col">Snapshot</th>
-                      <th scope="col">Author</th>
-                      <th scope="col">Size</th>
-                      <th scope="col">Epoch</th>
-                      <th scope="col">Drift</th>
-                      <th scope="col">Protection</th>
-                      <th scope="col">Note</th>
-                      <th scope="col">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {CATALOG_SNAPSHOTS.map((entry) => {
-                      const labelId = `catalog-snap-${entry.snapshotId}`;
-                      return (
-                        <tr key={entry.snapshotId}>
-                          <th scope="row" className="snapshots-id-cell">
-                            <code className="snapshots-id" id={labelId}>
-                              {entry.snapshotId}
-                            </code>
-                            <time className="snapshots-timestamp" dateTime={entry.createdAt}>
-                              {formatTimestamp(entry.createdAt)}
-                            </time>
-                          </th>
-                          <td data-label="Author">{entry.createdBy}</td>
-                          <td data-label="Size" className="snapshots-mono">
-                            {formatBytes(entry.sizeBytes)}
-                          </td>
-                          <td data-label="Epoch">
-                            <span className="snapshots-badge snapshots-badge--epoch">
-                              #{entry.epoch}
-                            </span>
-                          </td>
-                          <td data-label="Drift">
-                            <span
-                              className={`snapshots-badge ${
-                                entry.driftFingerprint !== null
-                                  ? 'snapshots-badge--drift'
-                                  : 'snapshots-badge--drift-empty'
-                              }`}
-                            >
-                              {formatDriftSummary(entry.driftFingerprint)}
-                            </span>
-                          </td>
-                          <td data-label="Protection">
-                            <span
-                              className={`snapshots-badge ${
-                                entry.pinned
-                                  ? 'snapshots-badge--pinned'
-                                  : 'snapshots-badge--rolling'
-                              }`}
-                            >
-                              {entry.pinned ? 'Pinned' : 'Rolling'}
-                            </span>
-                          </td>
-                          <td data-label="Note" className="snapshots-note-cell">
-                            {entry.note ? (
-                              <p className="snapshots-note-text">{entry.note}</p>
-                            ) : (
-                              <span className="snapshots-note-empty">No note</span>
-                            )}
-                          </td>
-                          <td data-label="Actions">
-                            <div className="snapshots-actions">
-                              <button
-                                type="button"
-                                className={`snapshots-btn${
-                                  entry.pinned ? ' snapshots-btn--active-pin' : ''
-                                }`}
-                                aria-describedby={labelId}
-                                onClick={() =>
-                                  ctx.notify(
-                                    `${entry.pinned ? 'Unpinned' : 'Pinned'} ${entry.snapshotId}.`,
-                                  )
-                                }
-                              >
-                                {entry.pinned ? 'Unpin' : 'Pin'}
-                              </button>
-                              <button
-                                type="button"
-                                className="snapshots-btn"
-                                aria-describedby={labelId}
-                                onClick={() =>
-                                  ctx.notify(`Opened note editor for ${entry.snapshotId}.`)
-                                }
-                              >
-                                Edit Note
-                              </button>
-                              <button
-                                type="button"
-                                className="snapshots-btn snapshots-btn--danger"
-                                aria-describedby={labelId}
-                                disabled={isHosting}
-                                onClick={() =>
-                                  ctx.notify(`Requested restore for ${entry.snapshotId}.`)
-                                }
-                              >
-                                Restore
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-        );
-      },
-    },
-    {
-      id: 'snapshots-note-editor',
-      title: 'Inline Note Editor Form',
-      kind: 'section',
-      description:
-        'Inline table cell note editor (.snapshots-note-form) with live N/280 counter and Save/Cancel buttons.',
-      sourceFile: 'src/renderer/src/views/SnapshotsView.tsx',
-      render: (ctx) => <SnapshotsNoteEditorPreview notify={ctx.notify} />,
+      render: (ctx) => (
+        <SnapshotsTableNotesPreview
+          key={ctx.presetId}
+          presetId={ctx.presetId}
+          notify={ctx.notify}
+        />
+      ),
     },
     {
       id: 'snapshots-restore-dialog',

@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
-import { useId, useState, type ReactElement } from 'react';
+import { useId, useState, type ReactElement, type ReactNode } from 'react';
 import '../../styles/tokens.css';
-import type { CatalogGroup } from '../catalog-types';
+import type { CatalogGroup, CatalogRenderContext } from '../catalog-types';
 
 interface ColorTokenDef {
   readonly token: string;
@@ -46,6 +46,46 @@ const STATUS_PILL_DEFS: ReadonlyArray<{
   { variant: 'fenced', label: 'Fenced', meaning: 'Lock epoch superseded by another host' },
   { variant: 'error', label: 'Error', meaning: 'Fatal host or configuration failure' },
 ];
+
+function SheetSection({
+  title,
+  subtitle,
+  children,
+}: {
+  readonly title: string;
+  readonly subtitle: string;
+  readonly children: ReactNode;
+}): ReactElement {
+  return (
+    <section style={{ display: 'grid', gap: '12px' }}>
+      <div
+        style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'baseline',
+          justifyContent: 'space-between',
+          gap: '8px',
+          borderBottom: '1px solid var(--border)',
+          paddingBottom: '8px',
+        }}
+      >
+        <h2
+          style={{
+            margin: 0,
+            fontSize: '15px',
+            fontWeight: 700,
+            letterSpacing: '-0.01em',
+            color: 'var(--text)',
+          }}
+        >
+          {title}
+        </h2>
+        <span style={{ fontSize: '12px', color: 'var(--muted)' }}>{subtitle}</span>
+      </div>
+      {children}
+    </section>
+  );
+}
 
 function SwatchGrid({
   heading,
@@ -192,44 +232,35 @@ function InputsPreview(): ReactElement {
   );
 }
 
-export const tokensCatalogGroup: CatalogGroup = {
-  id: 'tokens',
-  title: 'Design System & Tokens',
-  description:
-    'Core CSS custom properties, typography, buttons, status pills, surface cards, and form inputs defined in tokens.css.',
-  items: [
-    {
-      id: 'tokens-colors',
-      title: 'Color Palette & Surfaces',
-      kind: 'tokens',
-      description:
-        'Live swatches bound directly to CSS custom properties for backgrounds, surfaces, text, and semantic accents.',
-      sourceFile: 'src/renderer/src/styles/tokens.css',
-      render: () => (
-        <div style={{ display: 'grid', gap: '20px' }}>
+function TokensSheet({ ctx }: { readonly ctx: CatalogRenderContext }): ReactElement {
+  return (
+    <div style={{ display: 'grid', gap: '28px' }}>
+      <SheetSection
+        title="1. Color Palette & Surfaces"
+        subtitle="CSS custom properties for surfaces, ink, and semantic accents"
+      >
+        <div style={{ display: 'grid', gap: '18px' }}>
           <SwatchGrid heading="Backgrounds, Surfaces & Borders" tokens={SURFACE_TOKENS} />
           <SwatchGrid heading="Typography & Semantic Accents" tokens={INK_AND_ACCENT_TOKENS} />
         </div>
-      ),
-    },
-    {
-      id: 'tokens-typography',
-      title: 'Typography & Page Head',
-      kind: 'tokens',
-      description:
-        'Standard .page-head layout alongside sans-serif (--font) and monospace (--mono) type scale samples.',
-      sourceFile: 'src/renderer/src/styles/tokens.css',
-      render: () => (
-        <div style={{ display: 'grid', gap: '18px' }}>
+      </SheetSection>
+
+      <SheetSection
+        title="2. Typography & Page Head"
+        subtitle=".page-head layout alongside --font and --mono type scales"
+      >
+        <div style={{ display: 'grid', gap: '14px' }}>
           <div className="card">
-            <div className="page-head">
+            <div className="page-head" style={{ marginBottom: 0 }}>
               <div>
                 <h1>Page Head Title (.page-head h1)</h1>
                 <p>
                   Supporting page subtitle (.page-head p) describing the current workspace section.
                 </p>
               </div>
-              <span className="status-pill hosting">Hosting</span>
+              <span className="status-pill hosting" role="status">
+                Hosting
+              </span>
             </div>
           </div>
 
@@ -283,15 +314,12 @@ export const tokensCatalogGroup: CatalogGroup = {
             </div>
           </div>
         </div>
-      ),
-    },
-    {
-      id: 'tokens-buttons',
-      title: 'Button Variants',
-      kind: 'tokens',
-      description: 'Interactive and disabled states for .btn, .primary, .danger, and .amber.',
-      sourceFile: 'src/renderer/src/styles/tokens.css',
-      render: (ctx) => (
+      </SheetSection>
+
+      <SheetSection
+        title="3. Button Variants"
+        subtitle="Interactive and disabled states for .btn, .primary, .danger, and .amber"
+      >
         <div className="card" style={{ display: 'grid', gap: '16px' }}>
           <div style={{ display: 'grid', gap: '8px' }}>
             <span
@@ -363,15 +391,12 @@ export const tokensCatalogGroup: CatalogGroup = {
             </div>
           </div>
         </div>
-      ),
-    },
-    {
-      id: 'tokens-status-pills',
-      title: 'Status Pills (All 8 Variants)',
-      kind: 'tokens',
-      description: 'Every .status-pill semantic state mapped from the host controller.',
-      sourceFile: 'src/renderer/src/styles/tokens.css',
-      render: () => (
+      </SheetSection>
+
+      <SheetSection
+        title="4. Status Pills (All 8 Variants)"
+        subtitle="Every .status-pill semantic state mapped from the host controller"
+      >
         <div
           style={{
             display: 'grid',
@@ -407,20 +432,15 @@ export const tokensCatalogGroup: CatalogGroup = {
             </div>
           ))}
         </div>
-      ),
-    },
-    {
-      id: 'tokens-cards-alerts',
-      title: 'Cards, Banners & Toast',
-      kind: 'tokens',
-      description: 'Surface containers (.card, .card.warn, .card.danger) and inline .toast.',
-      sourceFile: 'src/renderer/src/styles/tokens.css',
-      render: (ctx) => (
+      </SheetSection>
+
+      <SheetSection
+        title="5. Cards, Banners & Inline Toast"
+        subtitle="Surface containers (.card, .card.warn, .card.danger) and .toast"
+      >
         <div style={{ display: 'grid', gap: '14px' }}>
           <div className="card">
-            <strong style={{ display: 'block', marginBottom: '4px' }}>
-              Standard Card (.card)
-            </strong>
+            <strong style={{ display: 'block', marginBottom: '4px' }}>Standard Card (.card)</strong>
             <span style={{ fontSize: '13px', color: 'var(--muted)' }}>
               Default content container with var(--card) background and var(--border) stroke.
             </span>
@@ -476,15 +496,32 @@ export const tokensCatalogGroup: CatalogGroup = {
             </span>
           </div>
         </div>
-      ),
-    },
+      </SheetSection>
+
+      <SheetSection
+        title="6. Form Inputs"
+        subtitle="Monospace .input field in default, populated, and disabled states"
+      >
+        <InputsPreview />
+      </SheetSection>
+    </div>
+  );
+}
+
+export const tokensCatalogGroup: CatalogGroup = {
+  id: 'tokens',
+  title: 'Design System & Tokens',
+  description:
+    'Core CSS custom properties, typography, buttons, status pills, surface cards, and form inputs defined in tokens.css.',
+  items: [
     {
-      id: 'tokens-inputs',
-      title: 'Form Inputs',
+      id: 'tokens-sheet',
+      title: 'All Tokens & Primitives Sheet',
       kind: 'tokens',
-      description: 'Monospace .input field in default, populated, and disabled states.',
+      description:
+        'Single reference sheet combining color swatches, typography & .page-head, button variants, all 8 status pills, cards/banners/toast, and form inputs.',
       sourceFile: 'src/renderer/src/styles/tokens.css',
-      render: () => <InputsPreview />,
+      render: (ctx) => <TokensSheet ctx={ctx} />,
     },
   ],
 };

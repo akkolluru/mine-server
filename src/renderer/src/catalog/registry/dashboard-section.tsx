@@ -2,7 +2,11 @@
 import { useState, type ReactElement } from 'react';
 import '../../styles/tokens.css';
 import '../../views/DashboardView.css';
-import type { IpcDriftComparison, IpcHostControllerSnapshot, IpcPlayitStatus } from '../../../../shared';
+import type {
+  IpcDriftComparison,
+  IpcHostControllerSnapshot,
+  IpcPlayitStatus,
+} from '../../../../shared';
 import {
   formatLeaseCountdown,
   getHostStatusBadge,
@@ -72,6 +76,14 @@ function formatDriftSummary(drift: IpcDriftComparison): string {
     : 'Local server files differ from the last cloud snapshot.';
 }
 
+function formatUpdatedAt(isoTimestamp: string): string {
+  const parsed = Date.parse(isoTimestamp);
+  if (Number.isNaN(parsed)) {
+    return isoTimestamp;
+  }
+  return new Date(parsed).toLocaleString();
+}
+
 function FullDashboardPreview({ ctx }: { readonly ctx: CatalogRenderContext }): ReactElement {
   const [snapshotAtMs] = useState<number>(() => Date.now());
   const presetKey: CatalogHostPresetKey = isCatalogHostPresetKey(ctx.presetId)
@@ -103,16 +115,16 @@ function FullDashboardPreview({ ctx }: { readonly ctx: CatalogRenderContext }): 
   );
 }
 
-function HeroCardPreview({ ctx }: { readonly ctx: CatalogRenderContext }): ReactElement {
+function DashboardTopPreview({ ctx }: { readonly ctx: CatalogRenderContext }): ReactElement {
   const presetKey: CatalogHostPresetKey = isCatalogHostPresetKey(ctx.presetId)
     ? ctx.presetId
     : 'idle';
   const snapshot: IpcHostControllerSnapshot = CATALOG_HOST_SNAPSHOTS[presetKey];
+  const badge = getHostStatusBadge(snapshot, CATALOG_CLIENT_ID);
   const friendHosting = isFriendHosting(snapshot, CATALOG_CLIENT_ID);
   const worldDisplayName = CATALOG_DEFAULT_WORLD.displayName ?? CATALOG_DEFAULT_WORLD.worldId;
 
-  const leaseRemainingMs =
-    snapshot.lock !== null ? getLeaseRemainingMs(snapshot.lock, 0) : null;
+  const leaseRemainingMs = snapshot.lock !== null ? getLeaseRemainingMs(snapshot.lock, 0) : null;
   const leaseCountdown =
     leaseRemainingMs !== null ? formatLeaseCountdown(leaseRemainingMs) : 'No active lease';
 
@@ -156,9 +168,12 @@ function HeroCardPreview({ ctx }: { readonly ctx: CatalogRenderContext }): React
     heroTitle = 'Lock lost — session fenced';
     heroDescription =
       'Another host acquired a newer epoch lock while this session was running. Local hosting stopped to prevent split-brain writes.';
+  } else if (snapshot.state === 'error') {
+    heroTitle = 'Hosting error';
+    heroDescription = 'Review the error details above before starting again.';
   }
 
-  const renderActions = (): ReactElement => {
+  const renderPrimaryActions = (): ReactElement => {
     if (friendHosting && snapshot.lock !== null) {
       return (
         <>
@@ -168,7 +183,7 @@ function HeroCardPreview({ ctx }: { readonly ctx: CatalogRenderContext }): React
           <button
             type="button"
             className="dashboard-btn dashboard-btn--amber"
-            onClick={() => ctx.notify('Action: Force Takeover')}
+            onClick={() => ctx.notify('Opened modal: Force Takeover')}
           >
             Force Takeover
           </button>
@@ -202,7 +217,7 @@ function HeroCardPreview({ ctx }: { readonly ctx: CatalogRenderContext }): React
         <button
           type="button"
           className="dashboard-btn dashboard-btn--amber"
-          onClick={() => ctx.notify('Action: Resolve Conflict')}
+          onClick={() => ctx.notify('Opened modal: Resolve Conflict')}
         >
           Resolve Conflict
         </button>
@@ -231,7 +246,48 @@ function HeroCardPreview({ ctx }: { readonly ctx: CatalogRenderContext }): React
   };
 
   return (
-    <div className="dashboard-view">
+    <section className="dashboard-view" aria-label="Dashboard top section">
+      <header className="dashboard-header">
+        <div>
+          <h1 className="dashboard-title">{worldDisplayName}</h1>
+          <p className="dashboard-subtitle">
+            Zero-overlap hosting via Cloudflare R2 atomic lease locks &amp; shared playit.gg tunnel.
+          </p>
+        </div>
+        <div className="dashboard-header-actions">
+          {(snapshot.state === 'idle' || snapshot.state === 'error') && (
+            <button
+              type="button"
+              className="dashboard-btn dashboard-btn--compact"
+              onClick={() => ctx.notify('Action: Refresh Status')}
+            >
+              Refresh Status
+            </button>
+          )}
+          <span className={`dashboard-pill dashboard-pill--${badge.variant}`}>{badge.label}</span>
+        </div>
+      </header>
+
+      {snapshot.lastError !== null && (
+        <div className="dashboard-banner dashboard-banner--error" role="alert">
+          <div className="dashboard-banner-head">
+            <span className="dashboard-banner-code">{snapshot.lastError.code}</span>
+            <span>Action required</span>
+          </div>
+          <div>{snapshot.lastError.message}</div>
+        </div>
+      )}
+
+      {snapshot.state === 'upload_failed' && (
+        <div className="dashboard-banner dashboard-banner--warn" role="status">
+          <div className="dashboard-banner-head">Lock Safely Held</div>
+          <div>
+            Your local world changes are preserved and WorldPass is still holding the lock so no one
+            else boots a stale snapshot. Click Retry Upload when ready.
+          </div>
+        </div>
+      )}
+
       <div className={heroCardClass} aria-label="Host and lock status">
         <div className="dashboard-hero-top">
           <div className="dashboard-hero-copy">
@@ -243,7 +299,7 @@ function HeroCardPreview({ ctx }: { readonly ctx: CatalogRenderContext }): React
             </div>
             <p className="dashboard-hero-desc">{heroDescription}</p>
           </div>
-          <div className="dashboard-hero-actions">{renderActions()}</div>
+          <div className="dashboard-hero-actions">{renderPrimaryActions()}</div>
         </div>
 
         <div className="dashboard-lock-metrics">
@@ -267,56 +323,127 @@ function HeroCardPreview({ ctx }: { readonly ctx: CatalogRenderContext }): React
           </div>
         </div>
       </div>
-    </div>
+    </section>
   );
 }
 
-function TunnelCardPreview({ ctx }: { readonly ctx: CatalogRenderContext }): ReactElement {
+function DashboardBottomPreview({ ctx }: { readonly ctx: CatalogRenderContext }): ReactElement {
   const [copied, setCopied] = useState<boolean>(false);
-  const tunnelStatus: IpcPlayitStatus =
-    ctx.presetId === 'connected' ||
-    ctx.presetId === 'starting' ||
-    ctx.presetId === 'stopped' ||
-    ctx.presetId === 'error'
-      ? ctx.presetId
-      : 'connected';
-  const tunnelAddress =
-    tunnelStatus === 'connected' ? 'smp-season4.gl.joinmc.link:25565' : null;
+  const isOffline = ctx.presetId === 'empty_offline';
+  const isDriftDetected = ctx.presetId === 'drift_detected';
+
+  const latestMetadata = isOffline ? null : CATALOG_METADATA;
+  const tunnelStatus: IpcPlayitStatus = isOffline ? 'stopped' : 'connected';
+  const tunnelAddress = isOffline ? null : 'smp-season4.gl.joinmc.link:25565';
+  const drift: IpcDriftComparison | null = isOffline
+    ? null
+    : isDriftDetected
+      ? CATALOG_DRIFT_MISMATCH
+      : CATALOG_DRIFT_MATCH;
 
   return (
-    <div className="dashboard-view" style={{ maxWidth: '420px' }}>
-      <article className="dashboard-summary-card" aria-label="Server Address and Tunnel Status">
-        <div className="dashboard-summary-head">
-          <h3 className="dashboard-summary-title">Server Address &amp; Tunnel</h3>
-          <span className={`dashboard-tunnel-badge dashboard-tunnel-badge--${tunnelStatus}`}>
-            {TUNNEL_STATUS_LABELS[tunnelStatus]}
-          </span>
-        </div>
-        <div className="dashboard-address-row">
-          <span
-            className={`dashboard-summary-main${tunnelAddress !== null ? ' dashboard-summary-main--address' : ''}`}
-          >
-            {tunnelAddress ?? 'Not connected'}
-          </span>
-          <button
-            type="button"
-            className="dashboard-btn dashboard-btn--compact"
-            disabled={tunnelAddress === null}
-            onClick={() => {
-              if (tunnelAddress !== null) {
-                setCopied(true);
-                ctx.notify(`Copied server address: ${tunnelAddress}`);
-              }
-            }}
-          >
-            {copied ? 'Copied' : 'Copy Address'}
-          </button>
-        </div>
-        <p className="dashboard-summary-meta">
-          Shared playit.gg endpoint for friends to join the active host.
-        </p>
-      </article>
-    </div>
+    <section className="dashboard-view" aria-label="Dashboard summary grid">
+      <div className="dashboard-summary-grid">
+        <article className="dashboard-summary-card" aria-label="Latest Snapshot">
+          <div className="dashboard-summary-head">
+            <h3 className="dashboard-summary-title">Latest Snapshot</h3>
+            {latestMetadata !== null && latestMetadata.latestEpoch > 0 && (
+              <span className="dashboard-epoch-badge">Epoch #{latestMetadata.latestEpoch}</span>
+            )}
+          </div>
+          {latestMetadata !== null && latestMetadata.latestSnapshotId !== null ? (
+            <>
+              <div className="dashboard-summary-main">{latestMetadata.latestSnapshotId}</div>
+              <p className="dashboard-summary-meta">
+                Updated {formatUpdatedAt(latestMetadata.updatedAt)}
+              </p>
+            </>
+          ) : (
+            <>
+              <div className="dashboard-summary-main">No snapshots yet</div>
+              <p className="dashboard-summary-meta">
+                A snapshot will be uploaded to R2 after your first hosting session.
+              </p>
+            </>
+          )}
+        </article>
+
+        <article className="dashboard-summary-card" aria-label="Server Address and Tunnel Status">
+          <div className="dashboard-summary-head">
+            <h3 className="dashboard-summary-title">Server Address &amp; Tunnel</h3>
+            <span className={`dashboard-tunnel-badge dashboard-tunnel-badge--${tunnelStatus}`}>
+              {TUNNEL_STATUS_LABELS[tunnelStatus]}
+            </span>
+          </div>
+          <div className="dashboard-address-row">
+            <span
+              className={`dashboard-summary-main${tunnelAddress !== null ? ' dashboard-summary-main--address' : ''}`}
+            >
+              {tunnelAddress ?? 'Not connected'}
+            </span>
+            <button
+              type="button"
+              className="dashboard-btn dashboard-btn--compact"
+              disabled={tunnelAddress === null}
+              onClick={() => {
+                if (tunnelAddress !== null) {
+                  setCopied(true);
+                  ctx.notify(`Copied server address: ${tunnelAddress}`);
+                }
+              }}
+            >
+              {copied ? 'Copied' : 'Copy Address'}
+            </button>
+          </div>
+          <p className="dashboard-summary-meta">
+            Shared playit.gg endpoint for friends to join the active host.
+          </p>
+        </article>
+
+        <article
+          className={`dashboard-summary-card${drift !== null && !drift.matches ? ' dashboard-summary-card--warn' : ''}`}
+          aria-label="Drift Status"
+        >
+          <div className="dashboard-summary-head">
+            <h3 className="dashboard-summary-title">Drift Status</h3>
+            {drift === null ? (
+              <span className="dashboard-drift-badge dashboard-drift-badge--unchecked">
+                Not Checked
+              </span>
+            ) : drift.matches ? (
+              <span className="dashboard-drift-badge dashboard-drift-badge--matched">Matched</span>
+            ) : (
+              <span className="dashboard-drift-badge dashboard-drift-badge--drift">
+                Drift Detected
+              </span>
+            )}
+          </div>
+
+          {drift === null ? (
+            <p className="dashboard-summary-meta">
+              Server JAR and mod hashes will be compared with R2 metadata on start.
+            </p>
+          ) : drift.matches ? (
+            <p className="dashboard-summary-meta">
+              Local server.jar and mods match the latest cloud snapshot.
+            </p>
+          ) : (
+            <>
+              <p className="dashboard-summary-meta">{formatDriftSummary(drift)}</p>
+              <div>
+                <button
+                  type="button"
+                  className="dashboard-btn dashboard-btn--amber dashboard-btn--compact"
+                  onClick={() => ctx.notify('Opened modal: Inspect Drift')}
+                >
+                  Inspect Drift
+                </button>
+              </div>
+            </>
+          )}
+        </article>
+      </div>
+    </section>
   );
 }
 
@@ -324,11 +451,11 @@ export const dashboardCatalogGroup: CatalogGroup = {
   id: 'dashboard',
   title: 'Page: Dashboard',
   description:
-    'Complete DashboardView across all 14 host controller states plus isolated sub-sections.',
+    'Complete DashboardView across all 14 host controller states plus consolidated top and bottom visual sections.',
   items: [
     {
       id: 'dashboard-full',
-      title: 'Full DashboardView',
+      title: 'Full Dashboard Page',
       kind: 'page',
       description:
         'Live DashboardView covering every state in CATALOG_HOST_SNAPSHOTS with interactive action callbacks.',
@@ -338,97 +465,11 @@ export const dashboardCatalogGroup: CatalogGroup = {
       render: (ctx) => <FullDashboardPreview key={ctx.presetId} ctx={ctx} />,
     },
     {
-      id: 'dashboard-header',
-      title: 'Dashboard: Header',
-      kind: 'section',
-      description: 'World title, subtitle, Refresh Status action, and status badge pill.',
-      sourceFile: 'src/renderer/src/views/DashboardView.tsx',
-      defaultPresetId: 'idle',
-      presets: [
-        { id: 'idle', label: 'Idle' },
-        { id: 'hosting', label: 'Hosting' },
-        { id: 'no_world', label: 'No World Selected' },
-      ],
-      render: (ctx) => {
-        const isNoWorld = ctx.presetId === 'no_world';
-        const isHosting = ctx.presetId === 'hosting';
-        const snapshot = isNoWorld
-          ? CATALOG_HOST_SNAPSHOTS.idle_no_world
-          : isHosting
-            ? CATALOG_HOST_SNAPSHOTS.hosting
-            : CATALOG_HOST_SNAPSHOTS.idle;
-        const badge = getHostStatusBadge(snapshot, CATALOG_CLIENT_ID);
-        const worldDisplayName = isNoWorld
-          ? 'No World Selected'
-          : (CATALOG_DEFAULT_WORLD.displayName ?? CATALOG_DEFAULT_WORLD.worldId);
-
-        return (
-          <div className="dashboard-view">
-            <header className="dashboard-header">
-              <div>
-                <h1 className="dashboard-title">{worldDisplayName}</h1>
-                <p className="dashboard-subtitle">
-                  {!isNoWorld
-                    ? 'Zero-overlap hosting via Cloudflare R2 atomic lease locks & shared playit.gg tunnel.'
-                    : 'No world selected. Open Settings to configure a world or import a .worldpass invite.'}
-                </p>
-              </div>
-              <div className="dashboard-header-actions">
-                {!isNoWorld && !isHosting && (
-                  <button
-                    type="button"
-                    className="dashboard-btn dashboard-btn--compact"
-                    onClick={() => ctx.notify('Action: Refresh Status')}
-                  >
-                    Refresh Status
-                  </button>
-                )}
-                <span className={`dashboard-pill dashboard-pill--${badge.variant}`}>
-                  {badge.label}
-                </span>
-              </div>
-            </header>
-          </div>
-        );
-      },
-    },
-    {
-      id: 'dashboard-banners',
-      title: 'Dashboard: Error & Lock-Held Banners',
-      kind: 'section',
-      description: 'Error (.dashboard-banner--error) and lock-held (.dashboard-banner--warn) alerts.',
-      sourceFile: 'src/renderer/src/views/DashboardView.tsx',
-      render: () => {
-        const uploadError = CATALOG_HOST_SNAPSHOTS.upload_failed.lastError;
-        return (
-          <div className="dashboard-view">
-            {uploadError !== null && (
-              <div className="dashboard-banner dashboard-banner--error" role="alert">
-                <div className="dashboard-banner-head">
-                  <span className="dashboard-banner-code">{uploadError.code}</span>
-                  <span>Action required</span>
-                </div>
-                <div>{uploadError.message}</div>
-              </div>
-            )}
-
-            <div className="dashboard-banner dashboard-banner--warn" role="status">
-              <div className="dashboard-banner-head">Lock Safely Held</div>
-              <div>
-                Your local world changes are preserved and WorldPass is still holding the lock so no
-                one else boots a stale snapshot. Click Retry Upload when ready.
-              </div>
-            </div>
-          </div>
-        );
-      },
-    },
-    {
-      id: 'dashboard-hero-card',
-      title: 'Dashboard: Hero Host & Lock Status Card',
+      id: 'dashboard-top',
+      title: 'Top Section: Header, Alerts & Hero Lock Card',
       kind: 'section',
       description:
-        'Primary .dashboard-card with fencing epoch badge, primary action buttons, and 3 lock metrics.',
+        'Dashboard header, conditional error/lock-held banners, and hero host & lock card rendered together inside .dashboard-view.',
       sourceFile: 'src/renderer/src/views/DashboardView.tsx',
       defaultPresetId: 'idle',
       presets: [
@@ -438,139 +479,24 @@ export const dashboardCatalogGroup: CatalogGroup = {
         { id: 'upload_failed', label: 'Upload Failed' },
         { id: 'conflict', label: 'Conflict' },
         { id: 'fenced', label: 'Fenced' },
-      ],
-      render: (ctx) => <HeroCardPreview ctx={ctx} />,
-    },
-    {
-      id: 'dashboard-latest-snapshot',
-      title: 'Dashboard: Latest Snapshot Card',
-      kind: 'section',
-      description: 'Summary card displaying the latest R2 snapshot ID, epoch badge, and timestamp.',
-      sourceFile: 'src/renderer/src/views/DashboardView.tsx',
-      defaultPresetId: 'populated',
-      presets: [
-        { id: 'populated', label: 'Populated' },
-        { id: 'empty', label: 'Empty (No Snapshots)' },
-      ],
-      render: (ctx) => {
-        const populated = ctx.presetId !== 'empty';
-        return (
-          <div className="dashboard-view" style={{ maxWidth: '420px' }}>
-            <article className="dashboard-summary-card" aria-label="Latest Snapshot">
-              <div className="dashboard-summary-head">
-                <h3 className="dashboard-summary-title">Latest Snapshot</h3>
-                {populated && (
-                  <span className="dashboard-epoch-badge">
-                    Epoch #{CATALOG_METADATA.latestEpoch}
-                  </span>
-                )}
-              </div>
-              {populated ? (
-                <>
-                  <div className="dashboard-summary-main">
-                    {CATALOG_METADATA.latestSnapshotId}
-                  </div>
-                  <p className="dashboard-summary-meta">
-                    Updated {new Date(CATALOG_METADATA.updatedAt).toLocaleString()}
-                  </p>
-                </>
-              ) : (
-                <>
-                  <div className="dashboard-summary-main">No snapshots yet</div>
-                  <p className="dashboard-summary-meta">
-                    A snapshot will be uploaded to R2 after your first hosting session.
-                  </p>
-                </>
-              )}
-            </article>
-          </div>
-        );
-      },
-    },
-    {
-      id: 'dashboard-tunnel-card',
-      title: 'Dashboard: Server Address & Tunnel Card',
-      kind: 'section',
-      description: 'Summary card for the playit.gg tunnel status badge, endpoint address, and copy action.',
-      sourceFile: 'src/renderer/src/views/DashboardView.tsx',
-      defaultPresetId: 'connected',
-      presets: [
-        { id: 'connected', label: 'Connected' },
-        { id: 'starting', label: 'Starting' },
-        { id: 'stopped', label: 'Stopped' },
         { id: 'error', label: 'Error' },
       ],
-      render: (ctx) => <TunnelCardPreview key={ctx.presetId} ctx={ctx} />,
+      render: (ctx) => <DashboardTopPreview ctx={ctx} />,
     },
     {
-      id: 'dashboard-drift-card',
-      title: 'Dashboard: Drift Status Card',
+      id: 'dashboard-bottom',
+      title: 'Bottom Section: 3-Card Summary Grid',
       kind: 'section',
-      description: 'Summary card comparing local server.jar & mods against R2 snapshot metadata.',
+      description:
+        'Latest Snapshot, Server Address & Tunnel, and Drift Status cards rendered side-by-side inside .dashboard-view > .dashboard-summary-grid.',
       sourceFile: 'src/renderer/src/views/DashboardView.tsx',
-      defaultPresetId: 'unchecked',
+      defaultPresetId: 'connected_healthy',
       presets: [
-        { id: 'unchecked', label: 'Not Checked' },
-        { id: 'matched', label: 'Matched' },
+        { id: 'connected_healthy', label: 'Connected & Healthy' },
         { id: 'drift_detected', label: 'Drift Detected' },
+        { id: 'empty_offline', label: 'Empty / Offline' },
       ],
-      render: (ctx) => {
-        const drift =
-          ctx.presetId === 'matched'
-            ? CATALOG_DRIFT_MATCH
-            : ctx.presetId === 'drift_detected'
-              ? CATALOG_DRIFT_MISMATCH
-              : null;
-
-        return (
-          <div className="dashboard-view" style={{ maxWidth: '420px' }}>
-            <article
-              className={`dashboard-summary-card${drift !== null && !drift.matches ? ' dashboard-summary-card--warn' : ''}`}
-              aria-label="Drift Status"
-            >
-              <div className="dashboard-summary-head">
-                <h3 className="dashboard-summary-title">Drift Status</h3>
-                {drift === null ? (
-                  <span className="dashboard-drift-badge dashboard-drift-badge--unchecked">
-                    Not Checked
-                  </span>
-                ) : drift.matches ? (
-                  <span className="dashboard-drift-badge dashboard-drift-badge--matched">
-                    Matched
-                  </span>
-                ) : (
-                  <span className="dashboard-drift-badge dashboard-drift-badge--drift">
-                    Drift Detected
-                  </span>
-                )}
-              </div>
-
-              {drift === null ? (
-                <p className="dashboard-summary-meta">
-                  Server JAR and mod hashes will be compared with R2 metadata on start.
-                </p>
-              ) : drift.matches ? (
-                <p className="dashboard-summary-meta">
-                  Local server.jar and mods match the latest cloud snapshot.
-                </p>
-              ) : (
-                <>
-                  <p className="dashboard-summary-meta">{formatDriftSummary(drift)}</p>
-                  <div>
-                    <button
-                      type="button"
-                      className="dashboard-btn dashboard-btn--amber dashboard-btn--compact"
-                      onClick={() => ctx.notify('Action: Inspect Drift')}
-                    >
-                      Inspect Drift
-                    </button>
-                  </div>
-                </>
-              )}
-            </article>
-          </div>
-        );
-      },
+      render: (ctx) => <DashboardBottomPreview key={ctx.presetId} ctx={ctx} />,
     },
   ],
 };
