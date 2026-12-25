@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { WorldPassError } from '../../shared/errors';
+import { ValidationError, WorldPassError } from '../../shared/errors';
 import { DriftFingerprintSchema, type DriftFingerprint } from '../../shared/schemas';
 
 export interface DriftComparison {
@@ -26,13 +26,18 @@ function comparePosix(a: string, b: string): number {
   return 0;
 }
 
-function isEnoent(error: unknown): boolean {
+function isErrnoCode(error: unknown, ...codes: string[]): boolean {
   return (
     typeof error === 'object' &&
     error !== null &&
     'code' in error &&
-    (error as { code?: unknown }).code === 'ENOENT'
+    typeof (error as { code?: unknown }).code === 'string' &&
+    codes.includes((error as { code: string }).code)
   );
+}
+
+function isEnoent(error: unknown): boolean {
+  return isErrnoCode(error, 'ENOENT');
 }
 
 export async function sha256File(filePath: string): Promise<string> {
@@ -71,10 +76,26 @@ export async function computeDriftFingerprint(serverDir: string): Promise<DriftF
         { cause: error },
       );
     }
+    if (isErrnoCode(error, 'ELOOP', 'ENOTDIR')) {
+      throw new ValidationError(
+        `Invalid server.jar path (symlink loop or non-directory component): ${serverJarPath}`,
+        { cause: error },
+      );
+    }
     throw error;
   }
 
-  const serverJarSha256 = await sha256File(serverJarPath);
+  let serverJarSha256: string;
+  try {
+    serverJarSha256 = await sha256File(serverJarPath);
+  } catch (error) {
+    if (isErrnoCode(error, 'ELOOP', 'ENOTDIR')) {
+      throw new ValidationError(`Invalid server.jar path while hashing: ${serverJarPath}`, {
+        cause: error,
+      });
+    }
+    throw error;
+  }
 
   const modsDir = path.join(serverDir, 'mods');
   const mods: Array<{ filename: string; sha256: string }> = [];
@@ -85,6 +106,11 @@ export async function computeDriftFingerprint(serverDir: string): Promise<DriftF
   } catch (error) {
     if (isEnoent(error)) {
       modEntries = [];
+    } else if (isErrnoCode(error, 'ELOOP', 'ENOTDIR')) {
+      throw new ValidationError(
+        `Invalid mods directory (symlink loop or not a directory): ${modsDir}`,
+        { cause: error },
+      );
     } else {
       throw error;
     }
@@ -102,9 +128,8 @@ export async function computeDriftFingerprint(serverDir: string): Promise<DriftF
       // Broken symlinks fail with a clear WorldPassError rather than being silently ignored.
       modStat = await stat(modPath);
     } catch (error) {
-      if (isEnoent(error)) {
-        throw new WorldPassError(
-          'VALIDATION_ERROR',
+      if (isEnoent(error) || isErrnoCode(error, 'ELOOP', 'ENOTDIR')) {
+        throw new ValidationError(
           `Broken symlink or unreadable mod file in mods directory: ${modPath}`,
           { cause: error },
         );
@@ -116,7 +141,17 @@ export async function computeDriftFingerprint(serverDir: string): Promise<DriftF
       continue;
     }
 
-    const sha256 = await sha256File(modPath);
+    let sha256: string;
+    try {
+      sha256 = await sha256File(modPath);
+    } catch (error) {
+      if (isErrnoCode(error, 'ELOOP', 'ENOTDIR')) {
+        throw new ValidationError(`Invalid mod file path while hashing: ${modPath}`, {
+          cause: error,
+        });
+      }
+      throw error;
+    }
     mods.push({ filename: name, sha256 });
   }
 

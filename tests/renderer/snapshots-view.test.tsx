@@ -238,17 +238,106 @@ describe('SnapshotsView', () => {
     expect(await screen.findByText('No note')).toBeInTheDocument();
   });
 
-  it.each<IpcHostState>(['hosting', 'starting', 'stopping', 'uploading'])(
-    'disables Restore button when hostState is "%s"',
-    (activeState) => {
+  it.each<IpcHostState>([
+    'checking',
+    'conflict',
+    'downloading',
+    'starting',
+    'hosting',
+    'stopping',
+    'uploading',
+    'upload_failed',
+    'fenced',
+  ])('disables Restore button when hostState is "%s"', (activeState) => {
+    createMockWorldPass();
+    const entry = makeSnapshot({ snapshotId: 'snap-040', epoch: 40 });
+
+    render(<SnapshotsView worldId="survival-smp" hostState={activeState} snapshots={[entry]} />);
+
+    expect(screen.getByRole('button', { name: 'Restore' })).toBeDisabled();
+  });
+
+  it.each<IpcHostState>(['idle', 'error'])(
+    'enables Restore button when hostState is "%s"',
+    (allowedState) => {
       createMockWorldPass();
       const entry = makeSnapshot({ snapshotId: 'snap-040', epoch: 40 });
 
-      render(<SnapshotsView worldId="survival-smp" hostState={activeState} snapshots={[entry]} />);
+      render(<SnapshotsView worldId="survival-smp" hostState={allowedState} snapshots={[entry]} />);
 
-      expect(screen.getByRole('button', { name: 'Restore' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Restore' })).toBeEnabled();
     },
   );
+
+  it('disables Pin, Edit Note, and Restore across all rows while any snapshot action is in-flight', async () => {
+    const user = userEvent.setup();
+    const { mocks } = createMockWorldPass();
+
+    const snap1 = makeSnapshot({
+      snapshotId: 'snap-101',
+      epoch: 101,
+      createdAt: '2026-12-23T11:00:00.000Z',
+    });
+    const snap2 = makeSnapshot({
+      snapshotId: 'snap-102',
+      epoch: 102,
+      createdAt: '2026-12-23T10:00:00.000Z',
+    });
+
+    let resolvePin!: (value: unknown) => void;
+    const pinPromise = new Promise((resolve) => {
+      resolvePin = resolve;
+    });
+    mocks.snapshotsSetPinned.mockImplementationOnce(() => pinPromise);
+
+    render(<SnapshotsView worldId="survival-smp" hostState="idle" snapshots={[snap1, snap2]} />);
+
+    const rows = screen.getAllByRole('row').slice(1);
+    const row1 = rows[0]!;
+    const row2 = rows[1]!;
+
+    await user.click(within(row1).getByRole('button', { name: 'Pin' }));
+
+    // Row 2 buttons must all be disabled while Row 1 is busy
+    expect(within(row2).getByRole('button', { name: 'Pin' })).toBeDisabled();
+    expect(within(row2).getByRole('button', { name: 'Edit Note' })).toBeDisabled();
+    expect(within(row2).getByRole('button', { name: 'Restore' })).toBeDisabled();
+
+    resolvePin({ ok: true, data: makeManifest([{ ...snap1, pinned: true }, snap2]) });
+
+    await waitFor(() => {
+      expect(within(row2).getByRole('button', { name: 'Pin' })).toBeEnabled();
+    });
+  });
+
+  it('notifies onRestoringChange(true/false) around snapshot restore', async () => {
+    const user = userEvent.setup();
+    const { mocks } = createMockWorldPass();
+    const onRestoringChange = vi.fn();
+    const entry = makeSnapshot({ snapshotId: 'snap-099', epoch: 99 });
+
+    mocks.snapshotsRestore.mockResolvedValueOnce({
+      ok: true,
+      data: { entry, backups: ['/mc/survival-smp/world.bak'] },
+    });
+
+    render(
+      <SnapshotsView
+        worldId="survival-smp"
+        hostState="idle"
+        snapshots={[entry]}
+        onRestoringChange={onRestoringChange}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Restore' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm Restore' }));
+
+    await waitFor(() => {
+      expect(onRestoringChange).toHaveBeenNthCalledWith(1, true);
+      expect(onRestoringChange).toHaveBeenNthCalledWith(2, false);
+    });
+  });
 
   it('requires confirmation before restoring and does not restore when cancelled', async () => {
     const user = userEvent.setup();
@@ -320,5 +409,110 @@ describe('SnapshotsView', () => {
 
     await user.click(within(alert).getByRole('button', { name: 'Dismiss' }));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('invokes onSnapshotRestored when snapshot restore succeeds', async () => {
+    const user = userEvent.setup();
+    const { mocks } = createMockWorldPass();
+    const onSnapshotRestored = vi.fn();
+    const entry = makeSnapshot({ snapshotId: 'snap-077', epoch: 77 });
+
+    mocks.snapshotsRestore.mockResolvedValueOnce({
+      ok: true,
+      data: { entry, backups: [] },
+    });
+
+    render(
+      <SnapshotsView
+        worldId="survival-smp"
+        hostState="idle"
+        snapshots={[entry]}
+        onSnapshotRestored={onSnapshotRestored}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Restore' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm Restore' }));
+
+    await waitFor(() => {
+      expect(onSnapshotRestored).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('does not stick in Refreshing... or Loading snapshots... when switching worlds during an in-flight refresh', async () => {
+    const user = userEvent.setup();
+    const { mocks } = createMockWorldPass();
+
+    const snapA = makeSnapshot({ snapshotId: 'snap-world-a', epoch: 1 });
+    const snapB = makeSnapshot({ snapshotId: 'snap-world-b', epoch: 2 });
+
+    let resolveWorldARefresh!: (value: unknown) => void;
+    const worldARefreshPromise = new Promise((resolve) => {
+      resolveWorldARefresh = resolve;
+    });
+
+    mocks.snapshotsList
+      .mockResolvedValueOnce({ ok: true, data: [snapA] })
+      .mockImplementationOnce(() => worldARefreshPromise)
+      .mockResolvedValueOnce({ ok: true, data: [snapB] });
+
+    const { rerender } = render(<SnapshotsView worldId="world-a" hostState="idle" />);
+    expect(await screen.findByText('snap-world-a')).toBeInTheDocument();
+
+    // Start Refresh on World A (remains in-flight)
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(screen.getByRole('button', { name: 'Refreshing...' })).toBeDisabled();
+
+    // Switch to World B before World A's refresh settles
+    rerender(<SnapshotsView worldId="world-b" hostState="idle" />);
+
+    expect(await screen.findByText('snap-world-b')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled();
+    expect(screen.queryByText('Loading snapshots...')).not.toBeInTheDocument();
+
+    // Late resolution from World A must not overwrite World B
+    resolveWorldARefresh({ ok: true, data: [snapA] });
+    await waitFor(() => {
+      expect(screen.getByText('snap-world-b')).toBeInTheDocument();
+      expect(screen.queryByText('snap-world-a')).not.toBeInTheDocument();
+    });
+  });
+
+  it('resets busy state and ignores out-of-order pin and note responses after switching worlds', async () => {
+    const user = userEvent.setup();
+    const { mocks } = createMockWorldPass();
+
+    const snapA = makeSnapshot({ snapshotId: 'snap-a-1', epoch: 1, pinned: false });
+    const snapB = makeSnapshot({ snapshotId: 'snap-b-1', epoch: 2, pinned: false });
+
+    let resolveWorldAPin!: (value: unknown) => void;
+    const worldAPinPromise = new Promise((resolve) => {
+      resolveWorldAPin = resolve;
+    });
+
+    mocks.snapshotsList
+      .mockResolvedValueOnce({ ok: true, data: [snapA] })
+      .mockResolvedValueOnce({ ok: true, data: [snapB] });
+    mocks.snapshotsSetPinned.mockImplementationOnce(() => worldAPinPromise);
+
+    const { rerender } = render(<SnapshotsView worldId="world-a" hostState="idle" />);
+    expect(await screen.findByText('snap-a-1')).toBeInTheDocument();
+
+    // Start Pin mutation on World A
+    await user.click(screen.getByRole('button', { name: 'Pin' }));
+    expect(screen.getByRole('button', { name: 'Pin' })).toBeDisabled();
+
+    // Switch to World B before World A's pin resolves
+    rerender(<SnapshotsView worldId="world-b" hostState="idle" />);
+    expect(await screen.findByText('snap-b-1')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Pin' })).toBeEnabled();
+
+    // Resolve World A's pin late -> must NOT overwrite World B's table
+    resolveWorldAPin({ ok: true, data: makeManifest([{ ...snapA, pinned: true }]) });
+
+    await waitFor(() => {
+      expect(screen.getByText('snap-b-1')).toBeInTheDocument();
+      expect(screen.queryByText('snap-a-1')).not.toBeInTheDocument();
+    });
   });
 });

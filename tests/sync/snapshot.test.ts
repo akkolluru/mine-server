@@ -3,7 +3,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { isWorldPassError, ValidationError, WorldPassError } from '../../src/shared/errors';
-import { getSnapshotArchiveKey, getSnapshotManifestKey } from '../../src/shared/keys';
+import {
+  getMetadataKey,
+  getSnapshotArchiveKey,
+  getSnapshotManifestKey,
+} from '../../src/shared/keys';
 import type {
   DeleteObjectResult,
   PutObjectOptions,
@@ -487,5 +491,246 @@ describe('snapshot sync engine', () => {
     expect(await readFile(path.join(downloadDir, 'world', 'level.dat'), 'utf8')).toBe(
       'original-v1',
     );
+  });
+
+  it('uses ifNoneMatch: "*" for archive upload and cleans up orphan archive if manifest commit fails', async () => {
+    const base = new InMemoryStorageAdapter();
+    const serverDir = await makeTempDir();
+    await seedServerDir(serverDir, 'v1');
+
+    const archiveKey = getSnapshotArchiveKey('orphan-world', 'snap-orphan');
+    const manifestKey = getSnapshotManifestKey('orphan-world');
+    let archivePutOptions: PutObjectOptions | undefined;
+
+    const adapter = Object.create(base) as InMemoryStorageAdapter;
+    const origPut = base.putObject.bind(base);
+    adapter.putObject = async (
+      key: string,
+      body: Uint8Array,
+      options?: PutObjectOptions,
+    ): Promise<PutObjectResult> => {
+      if (key === archiveKey) {
+        archivePutOptions = options;
+      }
+      if (key === manifestKey) {
+        throw new WorldPassError('STORAGE_ERROR', 'Simulated manifest write failure');
+      }
+      return origPut(key, body, options);
+    };
+
+    await expect(
+      uploadSnapshot({
+        adapter,
+        worldId: 'orphan-world',
+        snapshotId: 'snap-orphan',
+        serverDir,
+        createdBy: 'Alice',
+        lockGuard: createLockGuard(1),
+      }),
+    ).rejects.toMatchObject({ code: 'STORAGE_ERROR' });
+
+    expect(archivePutOptions?.ifNoneMatch).toBe('*');
+    // Best-effort cleanup must have removed the orphaned archive.
+    await expect(base.headObject(archiveKey)).rejects.toMatchObject({
+      code: 'STORAGE_NOT_FOUND',
+    });
+  });
+
+  it('does NOT delete committed archive when manifest commit throws ambiguous error after server persisted it', async () => {
+    const base = new InMemoryStorageAdapter();
+    const serverDir = await makeTempDir();
+    await seedServerDir(serverDir, 'v1');
+
+    const archiveKey = getSnapshotArchiveKey('ambig-world', 'snap-committed');
+    const manifestKey = getSnapshotManifestKey('ambig-world');
+
+    const adapter = Object.create(base) as InMemoryStorageAdapter;
+    const origPut = base.putObject.bind(base);
+    adapter.putObject = async (
+      key: string,
+      body: Uint8Array,
+      options?: PutObjectOptions,
+    ): Promise<PutObjectResult> => {
+      if (key === manifestKey) {
+        // Persist manifest on server, then simulate ambiguous response timeout.
+        await origPut(key, body, options);
+        throw new WorldPassError('STORAGE_TIMEOUT', 'Response timed out after commit');
+      }
+      return origPut(key, body, options);
+    };
+
+    await expect(
+      uploadSnapshot({
+        adapter,
+        worldId: 'ambig-world',
+        snapshotId: 'snap-committed',
+        serverDir,
+        createdBy: 'Alice',
+        lockGuard: createLockGuard(1),
+      }),
+    ).rejects.toMatchObject({ code: 'STORAGE_TIMEOUT' });
+
+    // Archive MUST still exist because manifest.json contains snap-committed.
+    await expect(base.headObject(archiveKey)).resolves.toBeDefined();
+  });
+
+  it('does NOT delete archive when manifest commit throws ambiguous error and re-reading manifest also fails', async () => {
+    const base = new InMemoryStorageAdapter();
+    const serverDir = await makeTempDir();
+    await seedServerDir(serverDir, 'v1');
+
+    const archiveKey = getSnapshotArchiveKey('ambig-fail-world', 'snap-uncertain');
+    const manifestKey = getSnapshotManifestKey('ambig-fail-world');
+
+    let manifestCommitAttempted = false;
+    const adapter = Object.create(base) as InMemoryStorageAdapter;
+    const origPut = base.putObject.bind(base);
+    const origGet = base.getObject.bind(base);
+    adapter.putObject = async (
+      key: string,
+      body: Uint8Array,
+      options?: PutObjectOptions,
+    ): Promise<PutObjectResult> => {
+      if (key === manifestKey) {
+        manifestCommitAttempted = true;
+        throw new WorldPassError('STORAGE_TIMEOUT', 'Network severed during manifest PUT');
+      }
+      return origPut(key, body, options);
+    };
+    adapter.getObject = async (key: string) => {
+      if (manifestCommitAttempted && key === manifestKey) {
+        throw new WorldPassError('STORAGE_TIMEOUT', 'Network still down during re-read');
+      }
+      return origGet(key);
+    };
+
+    await expect(
+      uploadSnapshot({
+        adapter,
+        worldId: 'ambig-fail-world',
+        snapshotId: 'snap-uncertain',
+        serverDir,
+        createdBy: 'Alice',
+        lockGuard: createLockGuard(1),
+      }),
+    ).rejects.toMatchObject({ code: 'STORAGE_TIMEOUT' });
+
+    // Archive MUST NOT be deleted when manifest state is unconfirmable.
+    await expect(base.headObject(archiveKey)).resolves.toBeDefined();
+  });
+
+  it('rejects downloaded archive whose byteLength does not match manifest sizeBytes before writing to disk', async () => {
+    const adapter = new InMemoryStorageAdapter();
+    const sourceDir = await makeTempDir();
+    const targetDir = await makeTempDir();
+    await seedServerDir(sourceDir, 'cloud-save');
+
+    const uploaded = await uploadSnapshot({
+      adapter,
+      worldId: 'size-world',
+      snapshotId: 'snap-size',
+      serverDir: sourceDir,
+      createdBy: 'Alice',
+      lockGuard: createLockGuard(1),
+    });
+
+    // Tamper manifest sizeBytes to mismatch the actual archive size while keeping sha256 identical.
+    const manifestKey = getSnapshotManifestKey('size-world');
+    const tamperedManifest = {
+      ...uploaded.manifest,
+      snapshots: uploaded.manifest.snapshots.map((entry) => ({
+        ...entry,
+        sizeBytes: entry.sizeBytes + 100,
+      })),
+    };
+    await adapter.putObject(manifestKey, Buffer.from(JSON.stringify(tamperedManifest), 'utf8'), {
+      contentType: 'application/json',
+    });
+
+    await expect(
+      downloadSnapshot({
+        adapter,
+        worldId: 'size-world',
+        snapshotId: 'snap-size',
+        targetServerDir: targetDir,
+      }),
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        isWorldPassError(error) &&
+        error.code === 'SNAPSHOT_CHECKSUM_MISMATCH' &&
+        error.message.includes('size mismatch'),
+    );
+  });
+
+  it('wraps malformed JSON, schema mismatch, and worldId mismatch in ValidationError for manifest and metadata', async () => {
+    const adapter = new InMemoryStorageAdapter();
+    const serverDir = await makeTempDir();
+    await seedServerDir(serverDir, 'v1');
+
+    // Malformed manifest JSON
+    await adapter.putObject(
+      getSnapshotManifestKey('bad-world'),
+      Buffer.from('{invalid-json', 'utf8'),
+      { contentType: 'application/json' },
+    );
+    await expect(
+      downloadSnapshot({
+        adapter,
+        worldId: 'bad-world',
+        snapshotId: 'snap-1',
+        targetServerDir: serverDir,
+      }),
+    ).rejects.toBeInstanceOf(ValidationError);
+
+    // WorldId mismatch in manifest
+    await adapter.putObject(
+      getSnapshotManifestKey('bad-world'),
+      Buffer.from(
+        JSON.stringify({
+          schemaVersion: 1,
+          worldId: 'other-world',
+          snapshots: [],
+          updatedAt: '2026-12-23T00:00:00.000Z',
+        }),
+        'utf8',
+      ),
+      { contentType: 'application/json' },
+    );
+    await expect(
+      downloadSnapshot({
+        adapter,
+        worldId: 'bad-world',
+        snapshotId: 'snap-1',
+        targetServerDir: serverDir,
+      }),
+    ).rejects.toBeInstanceOf(ValidationError);
+
+    // WorldId mismatch in metadata during upload
+    await adapter.putObject(
+      getMetadataKey('meta-world'),
+      Buffer.from(
+        JSON.stringify({
+          schemaVersion: 1,
+          worldId: 'wrong-world',
+          displayName: 'Wrong',
+          latestSnapshotId: null,
+          latestEpoch: 0,
+          driftFingerprint: null,
+          updatedAt: '2026-12-23T00:00:00.000Z',
+        }),
+        'utf8',
+      ),
+      { contentType: 'application/json' },
+    );
+    await expect(
+      uploadSnapshot({
+        adapter,
+        worldId: 'meta-world',
+        snapshotId: 'snap-1',
+        serverDir,
+        createdBy: 'Alice',
+        lockGuard: createLockGuard(1),
+      }),
+    ).rejects.toBeInstanceOf(ValidationError);
   });
 });

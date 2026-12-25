@@ -127,14 +127,9 @@ interface LoadedManifest {
 
 async function readManifest(adapter: StorageAdapter, worldId: string): Promise<LoadedManifest> {
   const key = getSnapshotManifestKey(worldId);
+  let result: { body: Uint8Array; etag: string; serverDate: Date };
   try {
-    const result = await adapter.getObject(key);
-    const parsed = SnapshotManifestSchema.parse(decodeJson(result.body));
-    return {
-      manifest: parsed,
-      etag: result.etag,
-      serverDate: result.serverDate,
-    };
+    result = await adapter.getObject(key);
   } catch (error) {
     if (isWorldPassError(error) && error.code === 'STORAGE_NOT_FOUND') {
       const serverDate = await adapter.getServerTime();
@@ -142,6 +137,35 @@ async function readManifest(adapter: StorageAdapter, worldId: string): Promise<L
     }
     throw error;
   }
+
+  let raw: unknown;
+  try {
+    raw = decodeJson(result.body);
+  } catch (error) {
+    throw new ValidationError(`Invalid JSON in snapshot manifest for world "${worldId}"`, {
+      cause: error,
+    });
+  }
+
+  const parsed = SnapshotManifestSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new ValidationError(
+      `Invalid snapshot manifest schema for world "${worldId}": ${parsed.error.message}`,
+      { cause: parsed.error },
+    );
+  }
+
+  if (parsed.data.worldId !== worldId) {
+    throw new ValidationError(
+      `Snapshot manifest worldId mismatch: expected "${worldId}", got "${parsed.data.worldId}"`,
+    );
+  }
+
+  return {
+    manifest: parsed.data,
+    etag: result.etag,
+    serverDate: result.serverDate,
+  };
 }
 
 interface LoadedMetadata {
@@ -152,14 +176,9 @@ interface LoadedMetadata {
 
 async function readMetadata(adapter: StorageAdapter, worldId: string): Promise<LoadedMetadata> {
   const key = getMetadataKey(worldId);
+  let result: { body: Uint8Array; etag: string; serverDate: Date };
   try {
-    const result = await adapter.getObject(key);
-    const parsed = WorldMetadataSchema.parse(decodeJson(result.body));
-    return {
-      metadata: parsed,
-      etag: result.etag,
-      serverDate: result.serverDate,
-    };
+    result = await adapter.getObject(key);
   } catch (error) {
     if (isWorldPassError(error) && error.code === 'STORAGE_NOT_FOUND') {
       const serverDate = await adapter.getServerTime();
@@ -167,6 +186,35 @@ async function readMetadata(adapter: StorageAdapter, worldId: string): Promise<L
     }
     throw error;
   }
+
+  let raw: unknown;
+  try {
+    raw = decodeJson(result.body);
+  } catch (error) {
+    throw new ValidationError(`Invalid JSON in world metadata for world "${worldId}"`, {
+      cause: error,
+    });
+  }
+
+  const parsed = WorldMetadataSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new ValidationError(
+      `Invalid world metadata schema for world "${worldId}": ${parsed.error.message}`,
+      { cause: parsed.error },
+    );
+  }
+
+  if (parsed.data.worldId !== worldId) {
+    throw new ValidationError(
+      `World metadata worldId mismatch: expected "${worldId}", got "${parsed.data.worldId}"`,
+    );
+  }
+
+  return {
+    metadata: parsed.data,
+    etag: result.etag,
+    serverDate: result.serverDate,
+  };
 }
 
 async function commitManifestWithEntry(
@@ -393,28 +441,62 @@ export async function uploadSnapshot(params: UploadSnapshotParams): Promise<Uplo
     if (existingManifest.manifest?.snapshots.some((item) => item.snapshotId === snapshotId)) {
       throw new ValidationError(`Snapshot "${snapshotId}" already exists in manifest`);
     }
-    await params.adapter.putObject(getSnapshotArchiveKey(worldId, snapshotId), archiveBytes, {
+    const archiveKey = getSnapshotArchiveKey(worldId, snapshotId);
+    await params.adapter.putObject(archiveKey, archiveBytes, {
       contentType: 'application/gzip',
+      ifNoneMatch: '*',
     });
 
-    await params.lockGuard.assertHeld();
-    const manifestCommit = await commitManifestWithEntry(
-      params.adapter,
-      worldId,
-      (serverDate) => ({
-        snapshotId,
-        epoch: params.lockGuard.epoch,
-        createdAt: serverDate.toISOString(),
-        createdBy: params.createdBy,
-        sizeBytes: archiveInfo.sizeBytes,
-        sha256: archiveInfo.sha256,
-        pinned: params.pinned ?? false,
-        driftFingerprint: resolvedDrift,
-        ...(params.note !== undefined ? { note: params.note } : {}),
-      }),
-      params.lockGuard,
-      maxCasRetries,
-    );
+    let manifestCommit: { manifest: SnapshotManifest; entry: SnapshotEntry; etag: string };
+    try {
+      await params.lockGuard.assertHeld();
+      manifestCommit = await commitManifestWithEntry(
+        params.adapter,
+        worldId,
+        (serverDate) => ({
+          snapshotId,
+          epoch: params.lockGuard.epoch,
+          createdAt: serverDate.toISOString(),
+          createdBy: params.createdBy,
+          sizeBytes: archiveInfo.sizeBytes,
+          sha256: archiveInfo.sha256,
+          pinned: params.pinned ?? false,
+          driftFingerprint: resolvedDrift,
+          ...(params.note !== undefined ? { note: params.note } : {}),
+        }),
+        params.lockGuard,
+        maxCasRetries,
+      );
+    } catch (commitError) {
+      const isGuaranteedPreCommit =
+        isWorldPassError(commitError) &&
+        (commitError.code === 'LOCK_LOST' ||
+          commitError.code === 'VALIDATION_ERROR' ||
+          commitError.code === 'STORAGE_PRECONDITION_FAILED');
+
+      let shouldDeleteOrphan = isGuaranteedPreCommit;
+      if (!shouldDeleteOrphan) {
+        try {
+          const currentManifest = await readManifest(params.adapter, worldId);
+          const isCommitted =
+            currentManifest.manifest?.snapshots.some((item) => item.snapshotId === snapshotId) ??
+            false;
+          shouldDeleteOrphan = !isCommitted;
+        } catch {
+          // Ambiguous manifest state: do not delete archive if we cannot confirm absence.
+          shouldDeleteOrphan = false;
+        }
+      }
+
+      if (shouldDeleteOrphan) {
+        try {
+          await params.adapter.deleteObject(archiveKey);
+        } catch {
+          // Best-effort orphan archive cleanup; preserve original commit error.
+        }
+      }
+      throw commitError;
+    }
 
     const metadata = await commitMetadata(
       params.adapter,
@@ -607,6 +689,13 @@ export async function downloadSnapshot(
 
   try {
     const object = await params.adapter.getObject(getSnapshotArchiveKey(worldId, snapshotId));
+    if (object.body.byteLength !== entry.sizeBytes) {
+      throw new WorldPassError(
+        'SNAPSHOT_CHECKSUM_MISMATCH',
+        `Snapshot "${snapshotId}" size mismatch: expected ${entry.sizeBytes} bytes, got ${object.body.byteLength} bytes`,
+      );
+    }
+
     await writeFile(tempArchivePath, object.body);
 
     const actualSha256 = await sha256File(tempArchivePath);

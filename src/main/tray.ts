@@ -9,10 +9,15 @@ import type { BrowserWindow, Dialog, MenuItemConstructorOptions } from 'electron
 import type { HostControllerSnapshot, HostState } from './controller';
 
 export const CLOSE_GUARD_STATES: readonly HostState[] = [
+  'checking',
+  'conflict',
+  'downloading',
+  'starting',
   'hosting',
   'stopping',
   'uploading',
   'upload_failed',
+  'fenced',
 ] as const;
 
 const CLOSE_GUARD_STATE_SET: ReadonlySet<HostState> = new Set(CLOSE_GUARD_STATES);
@@ -72,6 +77,7 @@ export interface TrayControllerDeps {
   readonly hostController: TrayHostControllerLike;
   readonly showWindow: () => void;
   readonly onStopAndUpload: () => void | Promise<unknown>;
+  readonly onStopError?: (error: unknown) => void;
   readonly onQuit: () => void;
 }
 
@@ -114,7 +120,13 @@ export function createTrayController(deps: TrayControllerDeps): TrayController {
         label: 'Stop & Upload',
         enabled: canStopAndUpload,
         click: () => {
-          void Promise.resolve(deps.onStopAndUpload()).catch(() => undefined);
+          try {
+            void Promise.resolve(deps.onStopAndUpload()).catch((error: unknown) => {
+              deps.onStopError?.(error);
+            });
+          } catch (error: unknown) {
+            deps.onStopError?.(error);
+          }
         },
       },
       { type: 'separator' },
@@ -228,6 +240,10 @@ export function createCloseGuardStopAction(
 ): () => Promise<void> {
   return async (): Promise<void> => {
     const initial = controller.getSnapshot();
+    if (initial.state === 'idle') {
+      return;
+    }
+
     if (initial.state === 'hosting') {
       await controller.stopAndUpload();
       return;
@@ -239,7 +255,10 @@ export function createCloseGuardStopAction(
     }
 
     if (initial.state !== 'stopping' && initial.state !== 'uploading') {
-      return;
+      throw new Error(
+        initial.lastError?.message ??
+          `Cannot Stop & Upload while in state "${initial.state}". Please resolve the current state before closing.`,
+      );
     }
 
     const isFailureSnapshot = (
@@ -295,6 +314,13 @@ export function createCloseGuardStopAction(
   };
 }
 
+const CLOSE_GUARD_STOPPABLE_STATES: ReadonlySet<HostState> = new Set<HostState>([
+  'hosting',
+  'stopping',
+  'uploading',
+  'upload_failed',
+]);
+
 /**
  * Default Electron message-box prompt for the Close Guard.
  */
@@ -304,23 +330,44 @@ export async function promptCloseGuardDialog(
   state: HostState,
 ): Promise<CloseGuardAction> {
   const statusLabel = getTrayStatusLabel(state);
+  const canStopAndUpload = CLOSE_GUARD_STOPPABLE_STATES.has(state);
+
+  if (canStopAndUpload) {
+    const result = await dialog.showMessageBox(window, {
+      type: 'warning',
+      title: 'WorldPass is Active',
+      message: `WorldPass is currently "${statusLabel}".`,
+      detail:
+        'Closing the app now could interrupt your Minecraft server or lose unsaved world progress. Choose how you want to proceed:',
+      buttons: ['Hide to Tray', 'Stop & Upload', 'Cancel'],
+      defaultId: 0,
+      cancelId: 2,
+      noLink: true,
+    });
+
+    if (result.response === 0) {
+      return 'hide';
+    }
+    if (result.response === 1) {
+      return 'stop_and_upload';
+    }
+    return 'cancel';
+  }
+
   const result = await dialog.showMessageBox(window, {
     type: 'warning',
     title: 'WorldPass is Active',
     message: `WorldPass is currently "${statusLabel}".`,
     detail:
-      'Closing the app now could interrupt your Minecraft server or lose unsaved world progress. Choose how you want to proceed:',
-    buttons: ['Hide to Tray', 'Stop & Upload', 'Cancel'],
+      'Closing the app now could interrupt an active operation. Choose how you want to proceed:',
+    buttons: ['Hide to Tray', 'Cancel'],
     defaultId: 0,
-    cancelId: 2,
+    cancelId: 1,
     noLink: true,
   });
 
   if (result.response === 0) {
     return 'hide';
-  }
-  if (result.response === 1) {
-    return 'stop_and_upload';
   }
   return 'cancel';
 }

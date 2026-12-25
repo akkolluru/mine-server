@@ -1,4 +1,4 @@
-import type { MenuItemConstructorOptions } from 'electron';
+import type { BrowserWindow, Dialog, MenuItemConstructorOptions } from 'electron';
 import { describe, expect, it, vi } from 'vitest';
 import type { HostControllerSnapshot, HostState } from '../../src/main/controller';
 import {
@@ -8,6 +8,7 @@ import {
   getTrayStatusLabel,
   handleCloseGuard,
   isCloseGuardActive,
+  promptCloseGuardDialog,
   type CloseGuardAction,
   type CloseGuardControllerLike,
   type TrayHostControllerLike,
@@ -32,18 +33,30 @@ function makeSnapshot(state: HostState): HostControllerSnapshot {
 
 describe('tray status labels and close guard state classification', () => {
   it('classifies CLOSE_GUARD_STATES accurately', () => {
-    expect(CLOSE_GUARD_STATES).toEqual(['hosting', 'stopping', 'uploading', 'upload_failed']);
-
-    const activeStates: HostState[] = ['hosting', 'stopping', 'uploading', 'upload_failed'];
-    const inactiveStates: HostState[] = [
-      'idle',
+    expect(CLOSE_GUARD_STATES).toEqual([
       'checking',
       'conflict',
       'downloading',
       'starting',
+      'hosting',
+      'stopping',
+      'uploading',
+      'upload_failed',
       'fenced',
-      'error',
+    ]);
+
+    const activeStates: HostState[] = [
+      'checking',
+      'conflict',
+      'downloading',
+      'starting',
+      'hosting',
+      'stopping',
+      'uploading',
+      'upload_failed',
+      'fenced',
     ];
+    const inactiveStates: HostState[] = ['idle', 'error'];
 
     for (const state of activeStates) {
       expect(isCloseGuardActive(state)).toBe(true);
@@ -163,6 +176,43 @@ describe('createTrayController', () => {
     controller.dispose();
     expect(listeners.size).toBe(0);
     expect(destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports errors from tray Stop & Upload via onStopError instead of swallowing them', async () => {
+    const onStopError = vi.fn();
+    const tray: TrayLike = {
+      setToolTip: vi.fn(),
+      setContextMenu: vi.fn(),
+      destroy: vi.fn(),
+    };
+
+    const controller = createTrayController({
+      createTray: () => tray,
+      buildMenu: (template) => template,
+      hostController: {
+        getSnapshot: () => ({ state: 'hosting' }),
+        onStateChange: () => () => undefined,
+      },
+      showWindow: vi.fn(),
+      onStopAndUpload: async () => {
+        throw new Error('R2 upload failed');
+      },
+      onStopError,
+      onQuit: vi.fn(),
+    });
+
+    const stopItem = controller
+      .getCurrentMenuTemplate()
+      .find((item) => item.label === 'Stop & Upload');
+    expect(stopItem?.enabled).toBe(true);
+    (stopItem?.click as () => void)();
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(onStopError).toHaveBeenCalledTimes(1);
+    expect((onStopError.mock.calls[0]?.[0] as Error).message).toBe('R2 upload failed');
+
+    controller.dispose();
   });
 });
 
@@ -449,5 +499,88 @@ describe('createCloseGuardStopAction (state-aware Close Guard stop/upload)', () 
     expect(closeWindow).not.toHaveBeenCalled();
     expect(onStopError).toHaveBeenCalledTimes(1);
     expect(mock.listenerCount()).toBe(0);
+  });
+
+  it('returns cleanly for idle and throws explicit errors for non-stoppable active states (no TOCTOU silent quit)', async () => {
+    const idleMock = createMockCloseGuardController(makeSnapshot('idle'));
+    await expect(createCloseGuardStopAction(idleMock.controller)()).resolves.toBeUndefined();
+
+    const nonStoppableStates: HostState[] = [
+      'fenced',
+      'error',
+      'conflict',
+      'checking',
+      'downloading',
+      'starting',
+    ];
+
+    for (const state of nonStoppableStates) {
+      const mock = createMockCloseGuardController(makeSnapshot(state));
+      await expect(createCloseGuardStopAction(mock.controller)()).rejects.toThrow(
+        new RegExp(`state "${state}"`),
+      );
+    }
+  });
+});
+
+describe('promptCloseGuardDialog', () => {
+  const fakeWindow = {} as BrowserWindow;
+
+  it('offers Hide to Tray, Stop & Upload, Cancel for stoppable states', async () => {
+    const stoppableStates: HostState[] = ['hosting', 'stopping', 'uploading', 'upload_failed'];
+
+    for (const state of stoppableStates) {
+      const showMessageBox = vi
+        .fn()
+        .mockResolvedValueOnce({ response: 0, checkboxChecked: false })
+        .mockResolvedValueOnce({ response: 1, checkboxChecked: false })
+        .mockResolvedValueOnce({ response: 2, checkboxChecked: false });
+      const fakeDialog = {
+        showMessageBox: showMessageBox as unknown as Dialog['showMessageBox'],
+      };
+
+      expect(await promptCloseGuardDialog(fakeDialog, fakeWindow, state)).toBe('hide');
+      expect(await promptCloseGuardDialog(fakeDialog, fakeWindow, state)).toBe('stop_and_upload');
+      expect(await promptCloseGuardDialog(fakeDialog, fakeWindow, state)).toBe('cancel');
+
+      expect(showMessageBox).toHaveBeenCalledWith(
+        fakeWindow,
+        expect.objectContaining({
+          buttons: ['Hide to Tray', 'Stop & Upload', 'Cancel'],
+          cancelId: 2,
+        }),
+      );
+    }
+  });
+
+  it('offers only Hide to Tray and Cancel for non-stoppable guarded states', async () => {
+    const nonStoppableGuardedStates: HostState[] = [
+      'checking',
+      'conflict',
+      'downloading',
+      'starting',
+      'fenced',
+    ];
+
+    for (const state of nonStoppableGuardedStates) {
+      const showMessageBox = vi
+        .fn()
+        .mockResolvedValueOnce({ response: 0, checkboxChecked: false })
+        .mockResolvedValueOnce({ response: 1, checkboxChecked: false });
+      const fakeDialog = {
+        showMessageBox: showMessageBox as unknown as Dialog['showMessageBox'],
+      };
+
+      expect(await promptCloseGuardDialog(fakeDialog, fakeWindow, state)).toBe('hide');
+      expect(await promptCloseGuardDialog(fakeDialog, fakeWindow, state)).toBe('cancel');
+
+      expect(showMessageBox).toHaveBeenCalledWith(
+        fakeWindow,
+        expect.objectContaining({
+          buttons: ['Hide to Tray', 'Cancel'],
+          cancelId: 1,
+        }),
+      );
+    }
   });
 });

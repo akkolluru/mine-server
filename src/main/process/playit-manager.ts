@@ -9,13 +9,29 @@ import { StringDecoder } from 'node:string_decoder';
 import { ValidationError, WorldPassError } from '../../shared/errors';
 
 const DEFAULT_STOP_TIMEOUT_MS = 10_000;
+const DEFAULT_FORCE_KILL_TIMEOUT_MS = 5_000;
 const DEFAULT_DETECT_TIMEOUT_MS = 5_000;
 const MAX_VERSION_OUTPUT_BYTES = 64 * 1024;
+const MAX_LINE_BUFFER_CHARS = 65_536;
+const TRUNCATED_LINE_SUFFIX = ' [TRUNCATED]';
 const REDACTED_TOKEN = '[REDACTED]';
+
+const PLAYIT_INFRA_SUBDOMAINS = new Set([
+  'api',
+  'control',
+  'agent',
+  'www',
+  'claim',
+  'docs',
+  'status',
+  'auth',
+  'ping',
+  'relay',
+]);
 
 const ANSI_ESCAPE_PATTERN = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;?]*[A-Za-z]`, 'g');
 const TUNNEL_ADDRESS_PATTERN =
-  /(?:^|[\s(=>"'[`])((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+(?:gl\.joinmc\.link|playit\.gg)(?::\d{1,5})?)(?=$|[\s,.)=>"'[\]`])/;
+  /(?:^|[\s(=>"'[`])((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+(?:gl\.joinmc\.link|gl\.at\.ply\.gg|playit\.gg)(?::\d{1,5})?)(?=$|[\s,.)=>"'[\]`])/g;
 const CONNECTED_MARKER_PATTERN = /\btunnels?\s+(?:running|ready|connected|established)\b/i;
 
 export type PlayitStatus = 'stopped' | 'starting' | 'connected' | 'error';
@@ -63,6 +79,7 @@ export interface DetectPlayitOptions {
 export interface PlayitManagerOptions {
   readonly spawn?: PlayitSpawnFn | undefined;
   readonly stopTimeoutMs?: number | undefined;
+  readonly forceKillTimeoutMs?: number | undefined;
 }
 
 export interface PlayitStartOptions {
@@ -79,25 +96,57 @@ export interface PlayitUnexpectedExitEvent {
 
 export type PlayitLineListener = (line: string, stream: PlayitLogStream) => void;
 export type PlayitStatusListener = (status: PlayitStatus) => void;
+export type PlayitTunnelAddressListener = (address: string | null) => void;
 export type PlayitUnexpectedExitListener = (event: PlayitUnexpectedExitEvent) => void;
 
-/**
- * Replaces every literal occurrence of `secretKey` with `[REDACTED]`.
- */
-export function redactSecret(text: string, secretKey?: string | null): string {
-  if (secretKey === undefined || secretKey === null || secretKey.length === 0) {
-    return text;
-  }
-  return text.split(secretKey).join(REDACTED_TOKEN);
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
- * Extracts a playit.gg tunnel domain (e.g. `*.gl.joinmc.link` or `*.playit.gg`) from a log line.
+ * Replaces every occurrence of `secretKey` (case-insensitively and URL-encoded) with `[REDACTED]`.
+ */
+export function redactSecret(text: string, secretKey?: string | null): string {
+  if (secretKey === undefined || secretKey === null) {
+    return text;
+  }
+  const trimmed = secretKey.trim();
+  if (trimmed.length === 0) {
+    return text;
+  }
+
+  let redacted = text;
+  const encoded = encodeURIComponent(trimmed);
+  if (encoded.toLowerCase() !== trimmed.toLowerCase()) {
+    redacted = redacted.replace(new RegExp(escapeRegExp(encoded), 'gi'), REDACTED_TOKEN);
+  }
+  return redacted.replace(new RegExp(escapeRegExp(trimmed), 'gi'), REDACTED_TOKEN);
+}
+
+/**
+ * Extracts a playit.gg tunnel domain (e.g. `*.gl.joinmc.link`, `*.gl.at.ply.gg`, or
+ * non-infrastructure `*.playit.gg`) from a log line.
  */
 function extractTunnelAddress(line: string): string | null {
   const cleaned = line.replace(ANSI_ESCAPE_PATTERN, '');
-  const match = TUNNEL_ADDRESS_PATTERN.exec(cleaned);
-  return match?.[1] ?? null;
+  for (const match of cleaned.matchAll(TUNNEL_ADDRESS_PATTERN)) {
+    const candidate = match[1];
+    if (candidate === undefined) {
+      continue;
+    }
+
+    const host = candidate.split(':')[0]?.toLowerCase() ?? '';
+    if (host.endsWith('.playit.gg')) {
+      const subdomainPart = host.slice(0, -'.playit.gg'.length);
+      const labels = subdomainPart.split('.');
+      if (labels.some((label) => PLAYIT_INFRA_SUBDOMAINS.has(label))) {
+        continue;
+      }
+    }
+
+    return candidate;
+  }
+  return null;
 }
 
 function buildCandidates(playitPath?: string): string[] {
@@ -109,10 +158,25 @@ function buildCandidates(playitPath?: string): string[] {
 }
 
 function normalizeSecretKey(secretKey?: string | null): string | null {
-  if (secretKey === undefined || secretKey === null || secretKey.trim().length === 0) {
+  if (secretKey === undefined || secretKey === null) {
     return null;
   }
-  return secretKey;
+  const trimmed = secretKey.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (trimmed.startsWith('-')) {
+    throw new ValidationError('playit secret key must not start with "-".');
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) {
+      throw new ValidationError(
+        'playit secret key must not contain whitespace or control characters.',
+      );
+    }
+  }
+  return trimmed;
 }
 
 function toErrorMessage(error: unknown): string {
@@ -313,9 +377,11 @@ export async function detectPlayit(
 export class PlayitManager {
   private readonly spawnFn: PlayitSpawnFn;
   private readonly stopTimeoutMs: number;
+  private readonly forceKillTimeoutMs: number;
 
   private readonly lineListeners = new Set<PlayitLineListener>();
   private readonly statusListeners = new Set<PlayitStatusListener>();
+  private readonly tunnelAddressListeners = new Set<PlayitTunnelAddressListener>();
   private readonly unexpectedExitListeners = new Set<PlayitUnexpectedExitListener>();
 
   private process: PlayitChildProcess | null = null;
@@ -333,8 +399,14 @@ export class PlayitManager {
       throw new ValidationError('stopTimeoutMs must be a positive finite number.');
     }
 
+    const forceKillTimeoutMs = options.forceKillTimeoutMs ?? DEFAULT_FORCE_KILL_TIMEOUT_MS;
+    if (!Number.isFinite(forceKillTimeoutMs) || forceKillTimeoutMs <= 0) {
+      throw new ValidationError('forceKillTimeoutMs must be a positive finite number.');
+    }
+
     this.spawnFn = options.spawn ?? (spawn as unknown as PlayitSpawnFn);
     this.stopTimeoutMs = stopTimeoutMs;
+    this.forceKillTimeoutMs = forceKillTimeoutMs;
   }
 
   isRunning(): boolean {
@@ -360,6 +432,13 @@ export class PlayitManager {
     this.statusListeners.add(callback);
     return () => {
       this.statusListeners.delete(callback);
+    };
+  }
+
+  onTunnelAddressChange(callback: PlayitTunnelAddressListener): () => void {
+    this.tunnelAddressListeners.add(callback);
+    return () => {
+      this.tunnelAddressListeners.delete(callback);
     };
   }
 
@@ -407,23 +486,24 @@ export class PlayitManager {
     const secretKey = normalizeSecretKey(options.secretKey);
     this.startInProgress = true;
     this.stopRequested = false;
-    this.tunnelAddress = null;
+    this.setTunnelAddress(null);
     this.activeSecretKey = secretKey;
-    this.setStatus('starting');
 
     try {
+      this.setStatus('starting');
+
       let detection: PlayitDetectionResult;
       try {
         detection = await detectPlayit(options.playitPath, this.spawnFn);
       } catch (error) {
         this.activeSecretKey = null;
         this.setStatus(this.stopRequested ? 'stopped' : 'error');
-        throw this.redactWorldPassError(error, secretKey);
+        throw this.redactError(error, secretKey);
       }
 
       if (this.stopRequested) {
         this.activeSecretKey = null;
-        this.tunnelAddress = null;
+        this.setTunnelAddress(null);
         this.setStatus('stopped');
         return detection;
       }
@@ -440,15 +520,24 @@ export class PlayitManager {
       } catch (error) {
         this.activeSecretKey = null;
         this.setStatus('error');
-        throw new WorldPassError(
+        const startError = new WorldPassError(
           'PROCESS_START_FAILED',
           redactSecret(`Failed to start playit process: ${toErrorMessage(error)}`, secretKey),
         );
+        if (startError.stack !== undefined) {
+          startError.stack = redactSecret(startError.stack, secretKey);
+        }
+        throw startError;
       }
 
       this.process = child;
       this.attachProcessListeners(child);
       return detection;
+    } catch (error) {
+      if (this.process === null) {
+        this.activeSecretKey = null;
+      }
+      throw this.redactError(error, secretKey);
     } finally {
       this.startInProgress = false;
     }
@@ -466,7 +555,7 @@ export class PlayitManager {
     }
 
     this.activeSecretKey = null;
-    this.tunnelAddress = null;
+    this.setTunnelAddress(null);
     this.setStatus('stopped');
   }
 
@@ -475,6 +564,7 @@ export class PlayitManager {
       let finished = false;
       let stdoutEnded = child.stdout === null;
       let stderrEnded = child.stderr === null;
+      let forceKillFallbackTimer: ReturnType<typeof setTimeout> | undefined;
 
       const onStdoutEnd = (): void => {
         stdoutEnded = true;
@@ -489,6 +579,9 @@ export class PlayitManager {
         }
         finished = true;
         clearTimeout(killTimer);
+        if (forceKillFallbackTimer !== undefined) {
+          clearTimeout(forceKillFallbackTimer);
+        }
         child.removeListener('close', onCloseOrError);
         child.removeListener('exit', onExit);
         child.removeListener('error', onCloseOrError);
@@ -499,7 +592,7 @@ export class PlayitManager {
           this.process = null;
         }
         this.activeSecretKey = null;
-        this.tunnelAddress = null;
+        this.setTunnelAddress(null);
         this.setStatus('stopped');
         resolve();
       };
@@ -528,7 +621,11 @@ export class PlayitManager {
         } catch {
           // Process may have exited between timer scheduling and execution.
           finish();
+          return;
         }
+        forceKillFallbackTimer = setTimeout(() => {
+          finish();
+        }, this.forceKillTimeoutMs);
       }, this.stopTimeoutMs);
 
       try {
@@ -553,7 +650,7 @@ export class PlayitManager {
 
       const detectedAddress = extractTunnelAddress(redactedLine);
       if (detectedAddress !== null) {
-        this.tunnelAddress = detectedAddress;
+        this.setTunnelAddress(detectedAddress);
         this.setStatus('connected');
       } else if (this.status === 'starting' && CONNECTED_MARKER_PATTERN.test(redactedLine)) {
         this.setStatus('connected');
@@ -571,15 +668,44 @@ export class PlayitManager {
 
       const decoder = new StringDecoder('utf8');
       let buffer = '';
+      let lastEndedWithCR = false;
+
+      const emitBounded = (rawLine: string): void => {
+        if (rawLine.length > MAX_LINE_BUFFER_CHARS) {
+          handleLine(`${rawLine.slice(0, MAX_LINE_BUFFER_CHARS)}${TRUNCATED_LINE_SUFFIX}`, kind);
+          return;
+        }
+        handleLine(rawLine, kind);
+      };
 
       const drainLines = (): void => {
-        let newlineIndex = buffer.indexOf('\n');
-        while (newlineIndex !== -1) {
-          const line = buffer.slice(0, newlineIndex).replace(/\r$/, '');
-          buffer = buffer.slice(newlineIndex + 1);
-          handleLine(line, kind);
-          newlineIndex = buffer.indexOf('\n');
+        if (lastEndedWithCR && buffer.startsWith('\n')) {
+          buffer = buffer.slice(1);
         }
+        lastEndedWithCR = false;
+
+        if (buffer.length === 0) {
+          return;
+        }
+
+        const endsWithCR = buffer.endsWith('\r');
+        const parts = buffer.split(/\r\n|\n|\r/);
+        let remainder = parts.pop() ?? '';
+
+        for (const line of parts) {
+          emitBounded(line);
+        }
+
+        if (endsWithCR && remainder.length === 0) {
+          lastEndedWithCR = true;
+        }
+
+        if (remainder.length > MAX_LINE_BUFFER_CHARS) {
+          handleLine(`${remainder.slice(0, MAX_LINE_BUFFER_CHARS)}${TRUNCATED_LINE_SUFFIX}`, kind);
+          remainder = '';
+        }
+
+        buffer = remainder;
       };
 
       const onData = (chunk: Buffer | string): void => {
@@ -592,11 +718,9 @@ export class PlayitManager {
         buffer += decoder.end();
         drainLines();
         if (buffer.length > 0) {
-          const trailing = buffer.replace(/\r$/, '');
+          const trailing = buffer;
           buffer = '';
-          if (trailing.length > 0) {
-            handleLine(trailing, kind);
-          }
+          emitBounded(trailing);
         }
         if (kind === 'stdout') {
           stdoutEnded = true;
@@ -635,7 +759,7 @@ export class PlayitManager {
         this.process = null;
       }
       this.activeSecretKey = null;
-      this.tunnelAddress = null;
+      this.setTunnelAddress(null);
       this.setStatus('error');
 
       let rawMessage: string;
@@ -689,14 +813,77 @@ export class PlayitManager {
     }
   }
 
-  private redactWorldPassError(error: unknown, secretKey: string | null): unknown {
+  private setTunnelAddress(nextAddress: string | null): void {
+    if (this.tunnelAddress === nextAddress) {
+      return;
+    }
+    this.tunnelAddress = nextAddress;
+    for (const listener of [...this.tunnelAddressListeners]) {
+      listener(nextAddress);
+    }
+  }
+
+  private redactError(
+    error: unknown,
+    secretKey: string | null,
+    seen: Set<unknown> = new Set(),
+  ): unknown {
     if (secretKey === null) {
       return error;
     }
+
+    if (typeof error === 'object' && error !== null) {
+      if (seen.has(error)) {
+        return '[Circular]';
+      }
+      seen.add(error);
+    }
+
+    if (error instanceof ValidationError) {
+      const redactedMessage = redactSecret(error.message, secretKey);
+      const redactedCause =
+        error.cause !== undefined ? this.redactError(error.cause, secretKey, seen) : undefined;
+      const wrapped = new ValidationError(
+        redactedMessage,
+        redactedCause !== undefined ? { cause: redactedCause } : undefined,
+      );
+      if (wrapped.stack !== undefined) {
+        wrapped.stack = redactSecret(wrapped.stack, secretKey);
+      }
+      return wrapped;
+    }
+
     if (error instanceof WorldPassError) {
       const redactedMessage = redactSecret(error.message, secretKey);
-      return new WorldPassError(error.code, redactedMessage);
+      const redactedCause =
+        error.cause !== undefined ? this.redactError(error.cause, secretKey, seen) : undefined;
+      const wrapped = new WorldPassError(
+        error.code,
+        redactedMessage,
+        redactedCause !== undefined ? { cause: redactedCause } : undefined,
+      );
+      if (wrapped.stack !== undefined) {
+        wrapped.stack = redactSecret(wrapped.stack, secretKey);
+      }
+      return wrapped;
     }
-    return error;
+
+    if (error instanceof Error) {
+      const redactedMessage = redactSecret(error.message, secretKey);
+      const rawCause = 'cause' in error ? error.cause : undefined;
+      const redactedCause =
+        rawCause !== undefined ? this.redactError(rawCause, secretKey, seen) : undefined;
+      const wrapped = new Error(
+        redactedMessage,
+        redactedCause !== undefined ? { cause: redactedCause } : undefined,
+      );
+      wrapped.name = error.name;
+      if (wrapped.stack !== undefined) {
+        wrapped.stack = redactSecret(wrapped.stack, secretKey);
+      }
+      return wrapped;
+    }
+
+    return redactSecret(String(error), secretKey);
   }
 }

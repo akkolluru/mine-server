@@ -6,20 +6,16 @@ import {
   type Dispatch,
   type SetStateAction,
 } from 'react';
-import type {
-  IpcHostControllerSnapshot,
-  IpcHostLogEntry,
-  IpcHostWarning,
-  LocalConfig,
-} from '../../../shared';
+import type { IpcHostControllerSnapshot, IpcHostWarning, LocalConfig } from '../../../shared';
 import { EMPTY_HOST_SNAPSHOT } from '../types';
+import { appendLogEntries, type ConsoleLogEntry } from '../utils/log-buffer';
 
 export const MAX_LOG_LINES = 1000;
 
 export interface WorldPassStateResult {
   readonly snapshot: IpcHostControllerSnapshot;
   readonly config: LocalConfig | null;
-  readonly logs: readonly IpcHostLogEntry[];
+  readonly logs: readonly ConsoleLogEntry[];
   readonly lastWarning: IpcHostWarning | null;
   readonly loading: boolean;
   readonly error: string | null;
@@ -30,27 +26,20 @@ export interface WorldPassStateResult {
   readonly setConfig: Dispatch<SetStateAction<LocalConfig | null>>;
 }
 
-function appendBoundedLog(
-  prev: readonly IpcHostLogEntry[],
-  entry: IpcHostLogEntry,
-): IpcHostLogEntry[] {
-  if (prev.length >= MAX_LOG_LINES) {
-    const overflow = prev.length - MAX_LOG_LINES + 1;
-    return [...prev.slice(overflow), entry];
-  }
-  return [...prev, entry];
-}
-
 export function useWorldPassState(): WorldPassStateResult {
   const [snapshot, setSnapshot] = useState<IpcHostControllerSnapshot>(EMPTY_HOST_SNAPSHOT);
   const [config, setConfig] = useState<LocalConfig | null>(null);
-  const [logs, setLogs] = useState<IpcHostLogEntry[]>([]);
+  const [logs, setLogs] = useState<ConsoleLogEntry[]>([]);
   const [lastWarning, setLastWarning] = useState<IpcHostWarning | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [lastSnapshotAtMs, setLastSnapshotAtMs] = useState<number>(() => Date.now());
 
   const mountedRef = useRef(false);
+  const nextLogIdRef = useRef<number>(1);
+  const pendingLogsRef = useRef<ConsoleLogEntry[]>([]);
+  const rafIdRef = useRef<number | null>(null);
+  const prevActiveWorldIdRef = useRef<string | null | undefined>(undefined);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -70,7 +59,27 @@ export function useWorldPassState(): WorldPassStateResult {
       if (!active) {
         return;
       }
-      setLogs((prev) => appendBoundedLog(prev, entry));
+      const stamped: ConsoleLogEntry = {
+        ...entry,
+        id: nextLogIdRef.current,
+      };
+      nextLogIdRef.current += 1;
+      pendingLogsRef.current.push(stamped);
+      if (rafIdRef.current === null) {
+        rafIdRef.current = window.requestAnimationFrame(() => {
+          rafIdRef.current = null;
+          if (!active) {
+            pendingLogsRef.current = [];
+            return;
+          }
+          const batch = pendingLogsRef.current;
+          pendingLogsRef.current = [];
+          if (batch.length === 0) {
+            return;
+          }
+          setLogs((prev) => appendLogEntries(prev, batch, MAX_LOG_LINES));
+        });
+      }
     });
 
     const unsubscribeWarning = window.worldpass.state.onWarning((warning) => {
@@ -126,13 +135,44 @@ export function useWorldPassState(): WorldPassStateResult {
     return () => {
       active = false;
       mountedRef.current = false;
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      pendingLogsRef.current = [];
       unsubscribeState();
       unsubscribeLog();
       unsubscribeWarning();
     };
   }, []);
 
+  const activeWorldId = config?.activeWorldId;
+
+  useEffect(() => {
+    if (activeWorldId === undefined) {
+      return;
+    }
+    if (
+      prevActiveWorldIdRef.current !== undefined &&
+      prevActiveWorldIdRef.current !== null &&
+      activeWorldId !== prevActiveWorldIdRef.current
+    ) {
+      pendingLogsRef.current = [];
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      setLogs([]);
+    }
+    prevActiveWorldIdRef.current = activeWorldId;
+  }, [activeWorldId]);
+
   const clearLogs = useCallback(() => {
+    pendingLogsRef.current = [];
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
     setLogs([]);
   }, []);
 

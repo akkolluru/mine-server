@@ -2,6 +2,8 @@ import type { IpcHostLogEntry } from '../../../shared';
 
 export const MAX_CONSOLE_LOG_LINES = 1000;
 
+export type ConsoleLogEntry = IpcHostLogEntry & { readonly id: number };
+
 function normalizeMaxLines(maxLines: number): number {
   if (!Number.isFinite(maxLines) || maxLines <= 0) {
     return 0;
@@ -13,11 +15,11 @@ function normalizeMaxLines(maxLines: number): number {
  * Appends a batch of log entries to an immutable ring buffer capped at `maxLines`,
  * dropping the oldest entries when the capacity would be exceeded.
  */
-export function appendLogEntries(
-  entries: readonly IpcHostLogEntry[],
-  incoming: readonly IpcHostLogEntry[],
+export function appendLogEntries<T extends IpcHostLogEntry>(
+  entries: readonly T[],
+  incoming: readonly T[],
   maxLines = MAX_CONSOLE_LOG_LINES,
-): IpcHostLogEntry[] {
+): T[] {
   const limit = normalizeMaxLines(maxLines);
   if (limit === 0) {
     return [];
@@ -39,11 +41,11 @@ export function appendLogEntries(
 /**
  * Appends a single log entry to an immutable ring buffer capped at `maxLines`.
  */
-export function appendLogEntry(
-  entries: readonly IpcHostLogEntry[],
-  entry: IpcHostLogEntry,
+export function appendLogEntry<T extends IpcHostLogEntry>(
+  entries: readonly T[],
+  entry: T,
   maxLines = MAX_CONSOLE_LOG_LINES,
-): IpcHostLogEntry[] {
+): T[] {
   return appendLogEntries(entries, [entry], maxLines);
 }
 

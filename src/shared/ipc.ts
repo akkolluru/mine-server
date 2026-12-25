@@ -4,10 +4,12 @@
  */
 
 import { z } from 'zod';
-import { INVITE_MIN_PASSPHRASE_LENGTH } from './constants';
+import { INVITE_MAX_INPUT_BYTES, INVITE_MIN_PASSPHRASE_LENGTH } from './constants';
 import { isWorldPassError } from './errors';
 import {
   LocalConfigSchema,
+  SafeAbsoluteNonRootPathSchema,
+  SafePlayitSecretKeySchema,
   SnapshotIdSchema,
   WorldIdSchema,
   type LocalConfig,
@@ -22,40 +24,7 @@ import {
 // Channel Map
 // ---------------------------------------------------------------------------
 
-export const IPC_CHANNELS = {
-  // State queries & push events
-  stateGet: 'state:get',
-  stateChanged: 'state:changed',
-  stateLog: 'state:log',
-  stateWarning: 'state:warning',
-
-  // Host lifecycle commands
-  hostStart: 'host:start',
-  hostStop: 'host:stop',
-  hostRetryUpload: 'host:retryUpload',
-  hostResolveConflict: 'host:resolveConflict',
-  hostForceTakeover: 'host:forceTakeover',
-  hostSendCommand: 'host:sendCommand',
-  hostForceKill: 'host:forceKill',
-  hostAcceptEula: 'host:acceptEula',
-
-  // Snapshots
-  snapshotsList: 'snapshots:list',
-  snapshotsSetPinned: 'snapshots:setPinned',
-  snapshotsRestore: 'snapshots:restore',
-  snapshotsUpdateNote: 'snapshots:updateNote',
-
-  // Worlds, config & native dialogs
-  configGet: 'config:get',
-  configSave: 'config:save',
-  worldsSelect: 'worlds:select',
-  worldsImportInvite: 'worlds:importInvite',
-  worldsExportInvite: 'worlds:exportInvite',
-  dialogPickDirectory: 'dialog:pickDirectory',
-  dialogPickFile: 'dialog:pickFile',
-} as const;
-
-export type IpcChannelName = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];
+export { IPC_CHANNELS, type IpcChannelName } from './channels';
 
 // ---------------------------------------------------------------------------
 // Result & Error Shapes
@@ -69,6 +38,29 @@ export interface IpcErrorShape {
 export type IpcResult<T> =
   { readonly ok: true; readonly data: T } | { readonly ok: false; readonly error: IpcErrorShape };
 
+const CONTROL_CHARS_PATTERN = /[\0\r\n]/;
+
+function sanitizeInternalErrorMessage(rawMessage: string): string {
+  return rawMessage
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^@\s/]+)@/gi, '$1[REDACTED]@')
+    .replace(/(--(?:secret|passphrase)(?:=|\s+))(\S+)/gi, '$1[REDACTED]')
+    .replace(/(["']?passphrase["']?\s*[:=]\s*)(["'])([^"'\r\n]*)\2/gi, '$1$2[REDACTED]$2')
+    .replace(/(\bpassphrase\s+)(["'])([^"'\r\n]*)\2/gi, '$1$2[REDACTED]$2')
+    .replace(
+      /(["']?(?:secretAccessKey|accessKeyId|playitSecretKey|aws_secret_access_key|AWSAccessKeyId|passphrase)["']?\s*[:=]\s*["']?)([^"',\s}\r\n]+)/gi,
+      '$1[REDACTED]',
+    )
+    .replace(/\bWP1\.[A-Za-z0-9_-]+/g, 'WP1.[REDACTED]')
+    .replace(
+      /(Authorization\s*:\s*(?:AWS4-HMAC-SHA256|Bearer|Basic)\s+)([^\r\n]+)/gi,
+      '$1[REDACTED]',
+    )
+    .replace(
+      /\b(Credential|Signature|X-Amz-Security-Token|X-Amz-Credential|X-Amz-Signature|AWSAccessKeyId)=([^\s&,;]+)/gi,
+      '$1=[REDACTED]',
+    );
+}
+
 /**
  * Serializes any thrown value into a safe, typed `{ code, message }` IPC error shape.
  */
@@ -76,7 +68,7 @@ export function serializeIpcError(error: unknown): IpcErrorShape {
   if (isWorldPassError(error)) {
     return {
       code: error.code,
-      message: error.message,
+      message: sanitizeInternalErrorMessage(error.message),
     };
   }
 
@@ -89,20 +81,20 @@ export function serializeIpcError(error: unknown): IpcErrorShape {
       .join('; ');
     return {
       code: 'VALIDATION_ERROR',
-      message: details.length > 0 ? details : error.message,
+      message: sanitizeInternalErrorMessage(details.length > 0 ? details : error.message),
     };
   }
 
   if (error instanceof Error) {
     return {
       code: 'INTERNAL_ERROR',
-      message: error.message,
+      message: sanitizeInternalErrorMessage(error.message),
     };
   }
 
   return {
     code: 'INTERNAL_ERROR',
-    message: String(error),
+    message: sanitizeInternalErrorMessage(String(error)),
   };
 }
 
@@ -245,11 +237,24 @@ export const HostForceTakeoverRequestSchema = z
 
 export const HostSendCommandRequestSchema = z
   .object({
-    command: z.string().min(1),
+    command: z
+      .string()
+      .refine(
+        (value) => !CONTROL_CHARS_PATTERN.test(value),
+        'Command must not contain NUL or newline characters',
+      )
+      .pipe(z.string().trim().min(1).max(1024)),
   })
   .strict();
 
 export const HostAcceptEulaRequestSchema = z
+  .object({
+    worldId: WorldIdSchema.optional(),
+  })
+  .strict()
+  .optional();
+
+export const HostRefreshStatusRequestSchema = z
   .object({
     worldId: WorldIdSchema.optional(),
   })
@@ -295,11 +300,20 @@ export const WorldsSelectRequestSchema = z
   })
   .strict();
 
+export const WorldsSetSecretsRequestSchema = z
+  .object({
+    worldId: WorldIdSchema,
+    accessKeyId: z.string().trim().min(1).max(256),
+    secretAccessKey: z.string().trim().min(1).max(512),
+    playitSecretKey: SafePlayitSecretKeySchema.nullable().optional(),
+  })
+  .strict();
+
 export const WorldsImportInviteRequestSchema = z
   .object({
-    invite: z.string().min(1),
-    passphrase: z.string().min(1),
-    serverDir: z.string().min(1),
+    invite: z.string().min(1).max(INVITE_MAX_INPUT_BYTES),
+    passphrase: z.string().min(1).max(256),
+    serverDir: SafeAbsoluteNonRootPathSchema,
     selectAfterImport: z.boolean().optional(),
   })
   .strict();
@@ -307,30 +321,40 @@ export const WorldsImportInviteRequestSchema = z
 export const WorldsExportInviteRequestSchema = z
   .object({
     worldId: WorldIdSchema.optional(),
-    passphrase: z.string().min(INVITE_MIN_PASSPHRASE_LENGTH),
+    passphrase: z.string().min(INVITE_MIN_PASSPHRASE_LENGTH).max(256),
   })
   .strict();
 
+function createSafeDialogStringSchema(maxLength: number, label: string) {
+  return z
+    .string()
+    .refine(
+      (value) => !CONTROL_CHARS_PATTERN.test(value),
+      `${label} must not contain NUL or newline characters`,
+    )
+    .pipe(z.string().min(1).max(maxLength));
+}
+
 export const DialogFileFilterSchema = z
   .object({
-    name: z.string().min(1),
-    extensions: z.array(z.string().min(1)).min(1),
+    name: createSafeDialogStringSchema(128, 'Filter name'),
+    extensions: z.array(createSafeDialogStringSchema(32, 'Filter extension')).min(1).max(32),
   })
   .strict();
 
 export const DialogPickDirectoryRequestSchema = z
   .object({
-    title: z.string().min(1).optional(),
-    defaultPath: z.string().min(1).optional(),
+    title: createSafeDialogStringSchema(256, 'Dialog title').optional(),
+    defaultPath: createSafeDialogStringSchema(4096, 'Dialog defaultPath').optional(),
   })
   .strict()
   .optional();
 
 export const DialogPickFileRequestSchema = z
   .object({
-    title: z.string().min(1).optional(),
-    defaultPath: z.string().min(1).optional(),
-    filters: z.array(DialogFileFilterSchema).optional(),
+    title: createSafeDialogStringSchema(256, 'Dialog title').optional(),
+    defaultPath: createSafeDialogStringSchema(4096, 'Dialog defaultPath').optional(),
+    filters: z.array(DialogFileFilterSchema).max(32).optional(),
   })
   .strict()
   .optional();
@@ -346,6 +370,7 @@ export type HostResolveConflictRequest = z.infer<typeof HostResolveConflictReque
 export type HostForceTakeoverRequest = z.infer<typeof HostForceTakeoverRequestSchema>;
 export type HostSendCommandRequest = z.infer<typeof HostSendCommandRequestSchema>;
 export type HostAcceptEulaRequest = z.infer<typeof HostAcceptEulaRequestSchema>;
+export type HostRefreshStatusRequest = z.infer<typeof HostRefreshStatusRequestSchema>;
 
 export type SnapshotsListRequest = z.infer<typeof SnapshotsListRequestSchema>;
 export type SnapshotsSetPinnedRequest = z.infer<typeof SnapshotsSetPinnedRequestSchema>;
@@ -353,6 +378,7 @@ export type SnapshotsRestoreRequest = z.infer<typeof SnapshotsRestoreRequestSche
 export type SnapshotsUpdateNoteRequest = z.infer<typeof SnapshotsUpdateNoteRequestSchema>;
 
 export type WorldsSelectRequest = z.infer<typeof WorldsSelectRequestSchema>;
+export type WorldsSetSecretsRequest = z.infer<typeof WorldsSetSecretsRequestSchema>;
 export type WorldsImportInviteRequest = z.infer<typeof WorldsImportInviteRequestSchema>;
 export type WorldsExportInviteRequest = z.infer<typeof WorldsExportInviteRequestSchema>;
 
@@ -384,6 +410,11 @@ export interface WorldPassApi {
     sendCommand(request: HostSendCommandRequest): Promise<IpcResult<void>>;
     forceKill(): Promise<IpcResult<void>>;
     acceptEula(request?: HostAcceptEulaRequest): Promise<IpcResult<void>>;
+    reset(): Promise<IpcResult<IpcHostControllerSnapshot>>;
+    cancelConflict(): Promise<IpcResult<IpcHostControllerSnapshot>>;
+    refreshStatus(
+      request?: HostRefreshStatusRequest,
+    ): Promise<IpcResult<IpcHostControllerSnapshot>>;
   };
   readonly snapshots: {
     list(request?: SnapshotsListRequest): Promise<IpcResult<SnapshotEntry[]>>;
@@ -393,6 +424,7 @@ export interface WorldPassApi {
   };
   readonly worlds: {
     selectWorld(request: WorldsSelectRequest): Promise<IpcResult<LocalConfig>>;
+    setSecrets(request: WorldsSetSecretsRequest): Promise<IpcResult<void>>;
     importInvite(request: WorldsImportInviteRequest): Promise<IpcResult<IpcImportedWorldResult>>;
     exportInvite(request: WorldsExportInviteRequest): Promise<IpcResult<IpcExportInviteResult>>;
   };

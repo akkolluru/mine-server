@@ -8,6 +8,7 @@ export {
   EncryptedSecretsFileSchema,
   SecretStore,
   WorldSecretsSchema,
+  type ConfigLoadRecoveryResult,
   type EncryptedSecretsFile,
   type SafeStorageAdapter,
   type WorldSecrets,

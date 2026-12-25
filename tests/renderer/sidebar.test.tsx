@@ -308,9 +308,13 @@ describe('useWorldPassState', () => {
       }
     });
 
-    expect(result.current.logs).toHaveLength(1000);
+    await waitFor(() => {
+      expect(result.current.logs).toHaveLength(1000);
+    });
     expect(result.current.logs[0]?.line).toBe('line-51');
+    expect(result.current.logs[0]?.id).toBe(51);
     expect(result.current.logs[999]?.line).toBe('line-1050');
+    expect(result.current.logs[999]?.id).toBe(1050);
 
     act(() => {
       result.current.clearLogs();

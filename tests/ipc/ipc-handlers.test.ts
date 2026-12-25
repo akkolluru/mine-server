@@ -1,9 +1,10 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
+  INVITE_MAX_INPUT_BYTES,
   IPC_CHANNELS,
   SCHEMA_VERSION,
   ValidationError,
@@ -81,12 +82,12 @@ class FakeIpcMain implements IpcMainLike {
     this.handlers.delete(channel);
   }
 
-  async invoke<T>(channel: string, payload?: unknown): Promise<IpcResult<T>> {
+  async invoke<T>(channel: string, payload?: unknown, event: unknown = {}): Promise<IpcResult<T>> {
     const handler = this.handlers.get(channel);
     if (handler === undefined) {
       throw new Error(`No handler registered for channel "${channel}"`);
     }
-    return (await handler({}, payload)) as IpcResult<T>;
+    return (await handler(event, payload)) as IpcResult<T>;
   }
 }
 
@@ -173,6 +174,17 @@ function createMockHostController(initialState: HostState = 'idle') {
     sendCommand: vi.fn(),
     forceKill: vi.fn(async () => undefined),
     acceptEula: vi.fn(async () => undefined),
+    resetFromErrorOrFenced: vi.fn(async () => {
+      snapshot = createSnapshot('idle');
+    }),
+    cancelConflict: vi.fn(async () => {
+      snapshot = createSnapshot('idle');
+    }),
+    refreshStatus: vi.fn(async () => snapshot),
+    runExclusiveRestore: async <T>(fn: () => Promise<T>): Promise<T> => {
+      return await fn();
+    },
+    clearWorldScopedState: vi.fn(),
   };
 
   return {
@@ -742,6 +754,682 @@ describe('registerIpcHandlers', () => {
       filters: [{ name: 'Executables', extensions: ['exe', 'bin'] }],
     });
     expect(pickedFile).toEqual({ ok: true, data: null });
+
+    reg.dispose();
+  });
+
+  it('wires host:reset, host:cancelConflict, host:refreshStatus, worlds:setSecrets, sender checks, state guards, and invite path restrictions', async () => {
+    const userDataDir = await makeTempDir('worldpass-user-');
+    const serverDir = await makeTempDir('worldpass-server-');
+    const configStore = new ConfigStore(userDataDir);
+    const secretStore = new SecretStore(userDataDir, createFakeSafeStorage(true));
+    await configStore.upsertWorld({
+      worldId: 'smp-main',
+      displayName: 'SMP Main',
+      serverDir,
+      r2: { accountId: 'acc-1', bucket: 'bucket-1' },
+    });
+    await configStore.selectWorld('smp-main');
+
+    const ipcMain = new FakeIpcMain();
+    const mock = createMockHostController('idle');
+    const mainWindow: MainWindowLike = {
+      isDestroyed: () => false,
+      webContents: {
+        send: vi.fn(),
+      },
+    };
+    const dialog: DialogLike = {
+      showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })),
+    };
+
+    const reg = registerIpcHandlers({
+      ipcMain,
+      dialog,
+      hostController: mock.controller,
+      configStore,
+      secretStore,
+      getMainWindow: () => mainWindow,
+    });
+
+    // Sender verification rejects foreign webContents and accepts mainWindow.webContents
+    const unauthorized = await ipcMain.invoke(IPC_CHANNELS.stateGet, undefined, {
+      sender: { send: vi.fn() },
+    });
+    expect(unauthorized.ok).toBe(false);
+    if (!unauthorized.ok) {
+      expect(unauthorized.error.code).toBe('VALIDATION_ERROR');
+      expect(unauthorized.error.message).toContain('unauthorized sender');
+    }
+
+    const authorized = await ipcMain.invoke(IPC_CHANNELS.stateGet, undefined, {
+      sender: mainWindow.webContents,
+    });
+    expect(authorized.ok).toBe(true);
+
+    // New host channels
+    expect((await ipcMain.invoke(IPC_CHANNELS.hostReset)).ok).toBe(true);
+    expect(mock.controller.resetFromErrorOrFenced).toHaveBeenCalledTimes(1);
+
+    expect((await ipcMain.invoke(IPC_CHANNELS.hostCancelConflict)).ok).toBe(true);
+    expect(mock.controller.cancelConflict).toHaveBeenCalledTimes(1);
+
+    expect((await ipcMain.invoke(IPC_CHANNELS.hostRefreshStatus, { worldId: 'smp-main' })).ok).toBe(
+      true,
+    );
+    expect(mock.controller.refreshStatus).toHaveBeenCalledWith('smp-main');
+
+    // worlds:setSecrets stores secrets without returning them
+    const setSecretsRes = await ipcMain.invoke(IPC_CHANNELS.worldsSetSecrets, {
+      worldId: 'smp-main',
+      accessKeyId: 'NEW_AK_123',
+      secretAccessKey: 'NEW_SK_456',
+      playitSecretKey: 'NEW_PLAYIT_789',
+    });
+    expect(setSecretsRes.ok).toBe(true);
+    expect(JSON.stringify(setSecretsRes)).not.toContain('NEW_SK_456');
+    expect(await secretStore.getWorldSecrets('smp-main')).toEqual({
+      accessKeyId: 'NEW_AK_123',
+      secretAccessKey: 'NEW_SK_456',
+      playitSecretKey: 'NEW_PLAYIT_789',
+    });
+
+    // worlds:setSecrets rejects unconfigured world
+    const missingWorldSecrets = await ipcMain.invoke(IPC_CHANNELS.worldsSetSecrets, {
+      worldId: 'non-existent',
+      accessKeyId: 'ak',
+      secretAccessKey: 'sk',
+    });
+    expect(missingWorldSecrets.ok).toBe(false);
+    if (!missingWorldSecrets.ok) {
+      expect(missingWorldSecrets.error.code).toBe('WORLD_NOT_CONFIGURED');
+    }
+
+    // worlds:select calls clearWorldScopedState when idle
+    const selectIdle = await ipcMain.invoke(IPC_CHANNELS.worldsSelect, { worldId: null });
+    expect(selectIdle.ok).toBe(true);
+    expect(mock.controller.clearWorldScopedState).toHaveBeenCalledWith(null);
+
+    // State guards block mutating handlers while hosting
+    mock.setState('hosting');
+    const selectWhileHosting = await ipcMain.invoke(IPC_CHANNELS.worldsSelect, {
+      worldId: 'smp-main',
+    });
+    expect(selectWhileHosting.ok).toBe(false);
+    if (!selectWhileHosting.ok) {
+      expect(selectWhileHosting.error.code).toBe('INVALID_STATE_TRANSITION');
+    }
+
+    const loadedCfg = await configStore.load();
+    const saveWhileHosting = await ipcMain.invoke(IPC_CHANNELS.configSave, loadedCfg);
+    expect(saveWhileHosting.ok).toBe(false);
+    if (!saveWhileHosting.ok) {
+      expect(saveWhileHosting.error.code).toBe('INVALID_STATE_TRANSITION');
+    }
+
+    const importSelectWhileHosting = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+      invite: 'not-a-real-invite',
+      passphrase: 'pass',
+      serverDir,
+      selectAfterImport: true,
+    });
+    expect(importSelectWhileHosting.ok).toBe(false);
+    if (!importSelectWhileHosting.ok) {
+      expect(importSelectWhileHosting.error.code).toBe('INVALID_STATE_TRANSITION');
+    }
+
+    // worlds:importInvite refuses to read non-.worldpass local files from disk
+    mock.setState('idle');
+    const nonInviteFile = path.join(serverDir, 'secret-file.txt');
+    const invitePayload: InvitePayload = {
+      schemaVersion: SCHEMA_VERSION,
+      worldId: 'smp-blocked',
+      worldDisplayName: 'Blocked',
+      r2: {
+        accountId: 'acc-blocked',
+        bucket: 'bucket-blocked',
+        accessKeyId: 'k',
+        secretAccessKey: 's',
+      },
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+    await writeFile(nonInviteFile, await encodeInviteCode(invitePayload, 'passphrase-123'), 'utf8');
+    const blockedFileRead = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+      invite: nonInviteFile,
+      passphrase: 'passphrase-123',
+      serverDir,
+    });
+    expect(blockedFileRead.ok).toBe(false);
+
+    reg.dispose();
+  });
+
+  it('preserves persisted clientId & sync state in config:save, fails closed on sender/frame checks, and hardens worlds:importInvite', async () => {
+    const userDataDir = await makeTempDir('worldpass-user-hardened-');
+    const serverDir = await makeTempDir('worldpass-srv-hardened-');
+    const ipcMain = new FakeIpcMain();
+    const mock = createMockHostController('idle');
+    const configStore = new ConfigStore(userDataDir);
+    const secretStore = new SecretStore(userDataDir, createFakeSafeStorage(true));
+
+    await configStore.save({
+      schemaVersion: SCHEMA_VERSION,
+      clientId: 'persisted-client-id',
+      displayName: 'Alice',
+      activeWorldId: 'smp-main',
+      worlds: [
+        {
+          worldId: 'smp-main',
+          displayName: 'SMP Main',
+          serverDir,
+          lastSyncedSnapshotId: 'snap-server-managed',
+          lastSyncedEpoch: 42,
+        },
+      ],
+    });
+
+    const mainFrameToken = { id: 'main-frame' };
+    const subFrameToken = { id: 'sub-frame' };
+    let destroyed = false;
+    let currentWindow: MainWindowLike | null = {
+      isDestroyed: () => destroyed,
+      webContents: {
+        send: vi.fn(),
+        mainFrame: mainFrameToken,
+      },
+    };
+
+    const reg = registerIpcHandlers({
+      ipcMain,
+      dialog: {
+        showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })),
+      },
+      hostController: mock.controller,
+      configStore,
+      secretStore,
+      getMainWindow: () => currentWindow,
+    });
+
+    // 1. config:save preserves persisted clientId and server-managed sync state for existing worlds
+    const tamperedSave = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configSave, {
+      schemaVersion: SCHEMA_VERSION,
+      clientId: 'spoofed-client-id',
+      displayName: 'Alice Updated',
+      activeWorldId: 'smp-main',
+      worlds: [
+        {
+          worldId: 'smp-main',
+          displayName: 'SMP Main Renamed',
+          serverDir,
+          lastSyncedSnapshotId: 'spoofed-snap',
+          lastSyncedEpoch: 999,
+        },
+        {
+          worldId: 'smp-new',
+          displayName: 'New World',
+          serverDir,
+        },
+      ],
+    });
+    expect(tamperedSave.ok).toBe(true);
+    if (tamperedSave.ok) {
+      expect(tamperedSave.data.clientId).toBe('persisted-client-id');
+      expect(tamperedSave.data.displayName).toBe('Alice Updated');
+      const mainWorld = tamperedSave.data.worlds.find((w) => w.worldId === 'smp-main');
+      expect(mainWorld?.displayName).toBe('SMP Main Renamed');
+      expect(mainWorld?.lastSyncedSnapshotId).toBe('snap-server-managed');
+      expect(mainWorld?.lastSyncedEpoch).toBe(42);
+      expect(tamperedSave.data.worlds.find((w) => w.worldId === 'smp-new')).toBeDefined();
+    }
+
+    // 2. Fail-closed assertAuthorizedSender: subframe, destroyed window, and null window rejected
+    const wrongFrame = await ipcMain.invoke(IPC_CHANNELS.stateGet, undefined, {
+      sender: currentWindow.webContents,
+      senderFrame: subFrameToken,
+    });
+    expect(wrongFrame.ok).toBe(false);
+
+    const rightFrame = await ipcMain.invoke(IPC_CHANNELS.stateGet, undefined, {
+      sender: currentWindow.webContents,
+      senderFrame: mainFrameToken,
+    });
+    expect(rightFrame.ok).toBe(true);
+
+    destroyed = true;
+    const afterDestroy = await ipcMain.invoke(IPC_CHANNELS.stateGet, undefined, {
+      sender: currentWindow.webContents,
+      senderFrame: mainFrameToken,
+    });
+    expect(afterDestroy.ok).toBe(false);
+
+    const savedWindow = currentWindow;
+    currentWindow = null;
+    const whenNullWindow = await ipcMain.invoke(IPC_CHANNELS.stateGet, undefined, {
+      sender: savedWindow.webContents,
+    });
+    expect(whenNullWindow.ok).toBe(false);
+
+    destroyed = false;
+    currentWindow = savedWindow;
+
+    // 3. worlds:importInvite rejects symlinked .worldpass files and oversized .worldpass files
+    const invitePayload: InvitePayload = {
+      schemaVersion: SCHEMA_VERSION,
+      worldId: 'smp-main',
+      worldDisplayName: 'SMP Main Imported',
+      r2: {
+        accountId: 'acc-1',
+        bucket: 'bucket-1',
+        accessKeyId: 'ak-1',
+        secretAccessKey: 'sk-1',
+      },
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+    const validCode = await encodeInviteCode(invitePayload, 'passphrase-123');
+    const realFile = path.join(serverDir, 'real.worldpass');
+    await writeFile(realFile, validCode, 'utf8');
+    const symlinkFile = path.join(serverDir, 'link.worldpass');
+    await symlink(realFile, symlinkFile);
+
+    const symlinkRes = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+      invite: symlinkFile,
+      passphrase: 'passphrase-123',
+      serverDir,
+    });
+    expect(symlinkRes.ok).toBe(false);
+    if (!symlinkRes.ok) {
+      expect(symlinkRes.error.code).toBe('INVALID_INVITE_FORMAT');
+    }
+
+    const oversizedFile = path.join(serverDir, 'huge.worldpass');
+    await writeFile(oversizedFile, 'A'.repeat(INVITE_MAX_INPUT_BYTES + 10), 'utf8');
+    const oversizedRes = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+      invite: oversizedFile,
+      passphrase: 'passphrase-123',
+      serverDir,
+    });
+    expect(oversizedRes.ok).toBe(false);
+    if (!oversizedRes.ok) {
+      expect(oversizedRes.error.code).toBe('INVALID_INVITE_FORMAT');
+    }
+
+    // 4. worlds:importInvite blocks overwriting activeWorldId while hosting
+    mock.setState('hosting');
+    const overwriteActiveWhileHosting = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+      invite: validCode,
+      passphrase: 'passphrase-123',
+      serverDir,
+      selectAfterImport: false,
+    });
+    expect(overwriteActiveWhileHosting.ok).toBe(false);
+    if (!overwriteActiveWhileHosting.ok) {
+      expect(overwriteActiveWhileHosting.error.code).toBe('INVALID_STATE_TRANSITION');
+    }
+
+    // 5. worlds:importInvite calls clearWorldScopedState when shouldSelect is true
+    mock.setState('idle');
+    const importAndSelect = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+      invite: realFile,
+      passphrase: 'passphrase-123',
+      serverDir,
+      selectAfterImport: true,
+    });
+    expect(importAndSelect.ok).toBe(true);
+    expect(mock.controller.clearWorldScopedState).toHaveBeenCalledWith('smp-main');
+
+    reg.dispose();
+  });
+
+  it('cleans up orphaned secrets on world removal, clears controller state on activeWorld/r2 change, uses loadOrRecover, and validates platform serverDir', async () => {
+    const dataDir = await makeTempDir('worldpass-ipc-iter3-');
+    const serverDirA = path.join(dataDir, 'server-a');
+    const serverDirB = path.join(dataDir, 'server-b');
+    await mkdir(serverDirA, { recursive: true });
+    await mkdir(serverDirB, { recursive: true });
+
+    const configStore = new ConfigStore(dataDir);
+    const secretStore = new SecretStore(dataDir, createFakeSafeStorage(true));
+    const ipcMain = new FakeIpcMain();
+    const mock = createMockHostController('idle');
+
+    const initialConfig: LocalConfig = {
+      schemaVersion: SCHEMA_VERSION,
+      clientId: 'client-iter3',
+      displayName: 'Host',
+      activeWorldId: 'world-a',
+      worlds: [
+        {
+          worldId: 'world-a',
+          displayName: 'World A',
+          serverDir: serverDirA,
+          r2: { accountId: 'acc-1', bucket: 'bucket-a' },
+        },
+        {
+          worldId: 'world-b',
+          displayName: 'World B',
+          serverDir: serverDirB,
+          r2: { accountId: 'acc-2', bucket: 'bucket-b' },
+        },
+      ],
+    };
+    await configStore.save(initialConfig);
+    await secretStore.setWorldSecrets('world-a', {
+      accessKeyId: 'ak-a',
+      secretAccessKey: 'sk-a',
+    });
+    await secretStore.setWorldSecrets('world-b', {
+      accessKeyId: 'ak-b',
+      secretAccessKey: 'sk-b',
+    });
+
+    // Attach loadOrRecover spy to verify config:get, config:save, and worlds:importInvite prefer it
+    const loadOrRecoverSpy = vi.fn(async () => ({
+      config: await configStore.load(),
+      recoveredFromCorruptPath: null,
+    }));
+    (
+      configStore as ConfigStore & {
+        loadOrRecover?: typeof loadOrRecoverSpy;
+      }
+    ).loadOrRecover = loadOrRecoverSpy;
+
+    const reg = registerIpcHandlers({
+      ipcMain,
+      dialog: {
+        showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })),
+      },
+      hostController: mock.controller,
+      configStore,
+      secretStore,
+      getMainWindow: () => null,
+    });
+
+    // 1. config:get uses loadOrRecover
+    const getRes = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configGet);
+    expect(getRes.ok).toBe(true);
+    expect(loadOrRecoverSpy).toHaveBeenCalledTimes(1);
+
+    // 2. config:save rejects non-absolute, cross-platform fake, and root serverDir
+    const rootDir = path.parse(serverDirA).root;
+    const fakeCrossPlatformDir =
+      process.platform === 'win32' ? '/unix/only/path' : 'C:\\fake\\windows\\path';
+    for (const badDir of ['relative/server', rootDir, fakeCrossPlatformDir]) {
+      const badSave = await ipcMain.invoke(IPC_CHANNELS.configSave, {
+        ...initialConfig,
+        worlds: [
+          {
+            ...initialConfig.worlds[0]!,
+            serverDir: badDir,
+          },
+        ],
+      });
+      expect(badSave.ok).toBe(false);
+      if (!badSave.ok) {
+        expect(badSave.error.code).toBe('VALIDATION_ERROR');
+      }
+    }
+
+    // 3. worlds:importInvite rejects root and cross-platform fake serverDir
+    const invitePayload: InvitePayload = {
+      schemaVersion: SCHEMA_VERSION,
+      worldId: 'world-c',
+      worldDisplayName: 'World C',
+      r2: {
+        accountId: 'acc-3',
+        bucket: 'bucket-c',
+        accessKeyId: 'ak-c',
+        secretAccessKey: 'sk-c',
+      },
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+    const inviteCode = await encodeInviteCode(invitePayload, 'passphrase-123');
+    for (const badDir of [rootDir, fakeCrossPlatformDir]) {
+      const badImport = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+        invite: inviteCode,
+        passphrase: 'passphrase-123',
+        serverDir: badDir,
+      });
+      expect(badImport.ok).toBe(false);
+      if (!badImport.ok) {
+        expect(badImport.error.code).toBe('VALIDATION_ERROR');
+      }
+    }
+
+    // 4. config:save changing active world's r2 config triggers clearWorldScopedState
+    vi.mocked(mock.controller.clearWorldScopedState!).mockClear();
+    const r2ChangeRes = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configSave, {
+      ...initialConfig,
+      worlds: [
+        {
+          ...initialConfig.worlds[0]!,
+          r2: { accountId: 'acc-1', bucket: 'bucket-a-new' },
+        },
+        initialConfig.worlds[1]!,
+      ],
+    });
+    expect(r2ChangeRes.ok).toBe(true);
+    expect(mock.controller.clearWorldScopedState).toHaveBeenCalledWith('world-a');
+
+    // 5. config:save removing world-b deletes its orphaned secrets
+    vi.mocked(mock.controller.clearWorldScopedState!).mockClear();
+    const removeWorldBRes = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configSave, {
+      ...initialConfig,
+      worlds: [
+        {
+          ...initialConfig.worlds[0]!,
+          r2: { accountId: 'acc-1', bucket: 'bucket-a-new' },
+        },
+      ],
+    });
+    expect(removeWorldBRes.ok).toBe(true);
+    expect(await secretStore.getWorldSecrets('world-b')).toBeNull();
+    expect(await secretStore.getWorldSecrets('world-a')).not.toBeNull();
+    expect(mock.controller.clearWorldScopedState).not.toHaveBeenCalled();
+
+    // 6. config:save deleting the last world (activeWorldId -> null) deletes secrets & clears controller state with null
+    const deleteLastRes = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configSave, {
+      ...initialConfig,
+      activeWorldId: null,
+      worlds: [],
+    });
+    expect(deleteLastRes.ok).toBe(true);
+    expect(await secretStore.getWorldSecrets('world-a')).toBeNull();
+    expect(mock.controller.clearWorldScopedState).toHaveBeenCalledWith(null);
+
+    // 7. worlds:importInvite uses loadOrRecover on valid serverDir
+    loadOrRecoverSpy.mockClear();
+    const goodImport = await ipcMain.invoke(IPC_CHANNELS.worldsImportInvite, {
+      invite: inviteCode,
+      passphrase: 'passphrase-123',
+      serverDir: serverDirA,
+    });
+    expect(goodImport.ok).toBe(true);
+    expect(loadOrRecoverSpy).toHaveBeenCalledTimes(1);
+
+    reg.dispose();
+  });
+
+  it('prevents silent cloud clobbering by stripping/clearing sync state on new worlds or serverDir/r2 changes and clearing controller state', async () => {
+    const dir = await makeTempDir();
+    const serverDirA = path.join(dir, 'server-a');
+    const serverDirA2 = path.join(dir, 'server-a-2');
+    const serverDirNew = path.join(dir, 'server-new');
+    await mkdir(serverDirA, { recursive: true });
+    await mkdir(serverDirA2, { recursive: true });
+    await mkdir(serverDirNew, { recursive: true });
+
+    const configStore = new ConfigStore(dir);
+    const secretStore = new SecretStore(dir, createFakeSafeStorage(true));
+    const initialConfig: LocalConfig = {
+      schemaVersion: SCHEMA_VERSION,
+      clientId: 'client-sync-safety',
+      displayName: 'Alice',
+      activeWorldId: 'world-a',
+      worlds: [
+        {
+          worldId: 'world-a',
+          displayName: 'World A',
+          serverDir: serverDirA,
+          r2: { accountId: 'acc-1', bucket: 'bucket-a' },
+          lastSyncedSnapshotId: 'snap-10',
+          lastSyncedEpoch: 10,
+        },
+      ],
+    };
+    await configStore.save(initialConfig);
+    await secretStore.setWorldSecrets('world-a', {
+      accessKeyId: 'ak-a',
+      secretAccessKey: 'sk-a',
+    });
+
+    const ipcMain = new FakeIpcMain();
+    const mock = createMockHostController('idle');
+    const reg = registerIpcHandlers({
+      ipcMain,
+      dialog: { showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })) },
+      hostController: mock.controller,
+      configStore,
+      secretStore,
+      getMainWindow: () => null,
+    });
+
+    // 1. config:save strips forged lastSyncedSnapshotId/lastSyncedEpoch on newly added worlds,
+    //    while preserving sync state on unchanged existing worlds.
+    const addNewRes = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configSave, {
+      ...initialConfig,
+      worlds: [
+        initialConfig.worlds[0]!,
+        {
+          worldId: 'world-forged',
+          displayName: 'Forged World',
+          serverDir: serverDirNew,
+          r2: { accountId: 'acc-2', bucket: 'bucket-new' },
+          lastSyncedSnapshotId: 'snap-forged',
+          lastSyncedEpoch: 99,
+        },
+      ],
+    });
+    expect(addNewRes.ok).toBe(true);
+    if (addNewRes.ok) {
+      const savedA = addNewRes.data.worlds.find((w) => w.worldId === 'world-a');
+      const savedForged = addNewRes.data.worlds.find((w) => w.worldId === 'world-forged');
+      expect(savedA?.lastSyncedSnapshotId).toBe('snap-10');
+      expect(savedA?.lastSyncedEpoch).toBe(10);
+      expect(savedForged?.lastSyncedSnapshotId).toBeUndefined();
+      expect(savedForged?.lastSyncedEpoch).toBeUndefined();
+    }
+
+    // 2. config:save changing serverDir clears sync state and clears HostController world-scoped state.
+    vi.mocked(mock.controller.clearWorldScopedState!).mockClear();
+    const serverDirChangeRes = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configSave, {
+      ...initialConfig,
+      worlds: [
+        {
+          ...initialConfig.worlds[0]!,
+          serverDir: serverDirA2,
+        },
+      ],
+    });
+    expect(serverDirChangeRes.ok).toBe(true);
+    if (serverDirChangeRes.ok) {
+      expect(serverDirChangeRes.data.worlds[0]?.lastSyncedSnapshotId).toBeUndefined();
+      expect(serverDirChangeRes.data.worlds[0]?.lastSyncedEpoch).toBeUndefined();
+    }
+    expect(mock.controller.clearWorldScopedState).toHaveBeenCalledWith('world-a');
+
+    // 3. Re-seed sync state, then verify config:save changing r2 clears sync state.
+    await configStore.updateWorldSyncState('world-a', 'snap-11', 11);
+    const currentAfterSeed = await configStore.load();
+    vi.mocked(mock.controller.clearWorldScopedState!).mockClear();
+    const r2ChangeRes = await ipcMain.invoke<LocalConfig>(IPC_CHANNELS.configSave, {
+      ...currentAfterSeed,
+      worlds: [
+        {
+          ...currentAfterSeed.worlds[0]!,
+          r2: { accountId: 'acc-1', bucket: 'bucket-a-v2' },
+        },
+      ],
+    });
+    expect(r2ChangeRes.ok).toBe(true);
+    if (r2ChangeRes.ok) {
+      expect(r2ChangeRes.data.worlds[0]?.lastSyncedSnapshotId).toBeUndefined();
+      expect(r2ChangeRes.data.worlds[0]?.lastSyncedEpoch).toBeUndefined();
+    }
+    expect(mock.controller.clearWorldScopedState).toHaveBeenCalledWith('world-a');
+
+    // 4. worlds:importInvite overwriting active world with different serverDir/r2 clears sync state
+    //    AND clears HostController world-scoped state even when selectAfterImport === false.
+    await configStore.updateWorldSyncState('world-a', 'snap-12', 12);
+    const invitePayload: InvitePayload = {
+      schemaVersion: SCHEMA_VERSION,
+      worldId: 'world-a',
+      worldDisplayName: 'World A Updated',
+      r2: {
+        accountId: 'acc-1',
+        bucket: 'bucket-a-v3',
+        accessKeyId: 'ak-a-new',
+        secretAccessKey: 'sk-a-new',
+      },
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+    const inviteCode = await encodeInviteCode(invitePayload, 'passphrase-123');
+    vi.mocked(mock.controller.clearWorldScopedState!).mockClear();
+    const reimportRes = await ipcMain.invoke<{
+      world: LocalConfig['worlds'][number];
+      config: LocalConfig;
+    }>(IPC_CHANNELS.worldsImportInvite, {
+      invite: inviteCode,
+      passphrase: 'passphrase-123',
+      serverDir: serverDirA,
+      selectAfterImport: false,
+    });
+    expect(reimportRes.ok).toBe(true);
+    if (reimportRes.ok) {
+      expect(reimportRes.data.world.lastSyncedSnapshotId).toBeUndefined();
+      expect(reimportRes.data.world.lastSyncedEpoch).toBeUndefined();
+    }
+    expect(mock.controller.clearWorldScopedState).toHaveBeenCalledWith('world-a');
+
+    reg.dispose();
+  });
+
+  it('uses loadOrRecover consistently in snapshots:list, worlds:setSecrets, and worlds:exportInvite', async () => {
+    const dir = await makeTempDir();
+    const configStore = new ConfigStore(dir);
+    const secretStore = new SecretStore(dir, createFakeSafeStorage(true));
+    const loadOrRecoverSpy = vi.spyOn(configStore, 'loadOrRecover');
+
+    // Write corrupt config.json to prove recovery quarantine works from any handler.
+    await writeFile(path.join(dir, 'config.json'), '{not-valid-json', 'utf8');
+
+    const ipcMain = new FakeIpcMain();
+    const mock = createMockHostController('idle');
+    const reg = registerIpcHandlers({
+      ipcMain,
+      dialog: { showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })) },
+      hostController: mock.controller,
+      configStore,
+      secretStore,
+      getMainWindow: () => null,
+    });
+
+    const listRes = await ipcMain.invoke(IPC_CHANNELS.snapshotsList, {});
+    expect(listRes.ok).toBe(false);
+    expect(loadOrRecoverSpy).toHaveBeenCalledTimes(1);
+
+    const setSecretsRes = await ipcMain.invoke(IPC_CHANNELS.worldsSetSecrets, {
+      worldId: 'nonexistent-world',
+      accessKeyId: 'ak-1',
+      secretAccessKey: 'sk-1',
+    });
+    expect(setSecretsRes.ok).toBe(false);
+    expect(loadOrRecoverSpy).toHaveBeenCalledTimes(2);
+
+    const exportRes = await ipcMain.invoke(IPC_CHANNELS.worldsExportInvite, {
+      passphrase: 'strong-passphrase-123',
+    });
+    expect(exportRes.ok).toBe(false);
+    expect(loadOrRecoverSpy).toHaveBeenCalledTimes(3);
 
     reg.dispose();
   });

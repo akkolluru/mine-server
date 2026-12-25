@@ -87,6 +87,19 @@ describe('redactSecret', () => {
       'key=[REDACTED] and again [REDACTED]',
     );
   });
+
+  it('redacts secretKey case-insensitively, trims whitespace, and redacts URL-encoded variants', () => {
+    const secret = '  MySecret/Key+1=2  ';
+    const encodedUpper = encodeURIComponent(secret.trim());
+    const encodedLower = encodedUpper.toLowerCase();
+
+    expect(
+      redactSecret(
+        `raw=mysecret/key+1=2 upper=MYSECRET/KEY+1=2 url1=${encodedUpper} url2=${encodedLower}`,
+        secret,
+      ),
+    ).toBe('raw=[REDACTED] upper=[REDACTED] url1=[REDACTED] url2=[REDACTED]');
+  });
 });
 
 describe('detectPlayit', () => {
@@ -613,5 +626,251 @@ describe('PlayitManager', () => {
 
     // Calling stop() again while already stopped is a clean no-op.
     await expect(manager.stop()).resolves.toBeUndefined();
+  });
+
+  describe('security and robustness hardening', () => {
+    it('trims secretKey before passing --secret and redacts trimmed secret in logs', async () => {
+      const runArgs: Array<readonly string[]> = [];
+      let runProc: MockChildProcess | undefined;
+      const spawnFn: PlayitSpawnFn = (_command, args) => {
+        if (args[0] === '--version') {
+          return createVersionSuccessProc();
+        }
+        runArgs.push(args);
+        runProc = new MockChildProcess();
+        return runProc;
+      };
+
+      const manager = new PlayitManager({ spawn: spawnFn });
+      const lines: string[] = [];
+      manager.onLine((line) => lines.push(line));
+
+      await manager.start({ secretKey: '  padded-secret-123  ' });
+      expect(runArgs[0]).toEqual(['--secret', 'padded-secret-123']);
+
+      runProc?.stdout.write('auth failed for PADDED-SECRET-123\n');
+      expect(lines).toEqual(['auth failed for [REDACTED]']);
+
+      const stopPromise = manager.stop();
+      runProc?.emitClose(0, 'SIGTERM');
+      await stopPromise;
+    });
+
+    it('redacts secretKey from non-WorldPassError instances thrown during start()', async () => {
+      const secret = 'non-wpe-secret-777';
+      const spawnFn: PlayitSpawnFn = () => {
+        return createVersionSuccessProc();
+      };
+
+      const manager = new PlayitManager({ spawn: spawnFn });
+      // Throw a plain Error containing the secret from a status listener during start()
+      manager.onStatusChange(() => {
+        const innerCause = new Error(`inner cause ${secret}`);
+        throw new Error(`outer failure with ${secret}`, { cause: innerCause });
+      });
+
+      let caught: unknown;
+      try {
+        await manager.start({ secretKey: secret });
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      if (caught instanceof Error) {
+        expect(caught.message).not.toContain(secret);
+        expect(caught.message).toContain('[REDACTED]');
+        expect(caught.stack ?? '').not.toContain(secret);
+        expect(caught.cause).toBeInstanceOf(Error);
+        if (caught.cause instanceof Error) {
+          expect(caught.cause.message).not.toContain(secret);
+          expect(caught.cause.message).toContain('[REDACTED]');
+        }
+      }
+    });
+
+    it('rejects playit infrastructure subdomains and matches *.gl.at.ply.gg tunnel addresses', async () => {
+      let runProc: MockChildProcess | undefined;
+      const spawnFn: PlayitSpawnFn = (_command, args) => {
+        if (args[0] === '--version') {
+          return createVersionSuccessProc();
+        }
+        runProc = new MockChildProcess();
+        return runProc;
+      };
+
+      const manager = new PlayitManager({ spawn: spawnFn });
+      await manager.start();
+
+      // Known infrastructure subdomains must never trigger connected or set tunnelAddress
+      const infraLines = [
+        'connecting to control.playit.gg:5525',
+        'calling api.playit.gg:443',
+        'agent.playit.gg handshake',
+        'visit www.playit.gg',
+        'claim.playit.gg/abc',
+        'docs.playit.gg',
+        'status.playit.gg',
+        'auth.playit.gg',
+        'ping.playit.gg:5525',
+        'relay.playit.gg:5525',
+        'us.relay.playit.gg:5525',
+      ];
+      for (const line of infraLines) {
+        runProc?.stdout.write(`${line}\n`);
+      }
+
+      expect(manager.getStatus()).toBe('starting');
+      expect(manager.getTunnelAddress()).toBeNull();
+
+      // Line containing infra domain followed by real *.gl.at.ply.gg tunnel address
+      runProc?.stdout.write(
+        'control.playit.gg:5525 assigned happy-wolf.gl.at.ply.gg:19132 => 127.0.0.1:25565\n',
+      );
+      expect(manager.getStatus()).toBe('connected');
+      expect(manager.getTunnelAddress()).toBe('happy-wolf.gl.at.ply.gg:19132');
+
+      const stopPromise = manager.stop();
+      runProc?.emitClose(0, 'SIGTERM');
+      await stopPromise;
+    });
+
+    it('splits \\r-only TUI updates and truncates oversized partial lines to prevent OOM', async () => {
+      let runProc: MockChildProcess | undefined;
+      const spawnFn: PlayitSpawnFn = (_command, args) => {
+        if (args[0] === '--version') {
+          return createVersionSuccessProc();
+        }
+        runProc = new MockChildProcess();
+        return runProc;
+      };
+
+      const manager = new PlayitManager({ spawn: spawnFn });
+      const received: string[] = [];
+      manager.onLine((line) => received.push(line));
+
+      const secret = 'tui-secret-999';
+      await manager.start({ secretKey: secret });
+
+      // \r-only TUI progress updates should flush immediately without waiting for \n
+      runProc?.stdout.write(`connecting ${secret}\rretrying ${secret}\rready\r`);
+      expect(received).toEqual(['connecting [REDACTED]', 'retrying [REDACTED]', 'ready']);
+
+      // Oversized partial line with no \r or \n (> 65,536 chars)
+      runProc?.stdout.write('B'.repeat(70_000));
+      expect(received).toHaveLength(4);
+      expect(received[3]?.endsWith(' [TRUNCATED]')).toBe(true);
+      expect(received[3]?.length).toBeLessThan(70_000);
+
+      const stopPromise = manager.stop();
+      runProc?.emitClose(0, 'SIGTERM');
+      await stopPromise;
+    });
+
+    it('notifies onTunnelAddressChange on initial detection, updates while connected, and clearing on stop/exit', async () => {
+      let runProc: MockChildProcess | undefined;
+      const spawnFn: PlayitSpawnFn = (_command, args) => {
+        if (args[0] === '--version') {
+          return createVersionSuccessProc();
+        }
+        runProc = new MockChildProcess();
+        return runProc;
+      };
+
+      const manager = new PlayitManager({ spawn: spawnFn });
+      const addresses: Array<string | null> = [];
+      const unsubscribe = manager.onTunnelAddressChange((addr) => addresses.push(addr));
+
+      await manager.start();
+      runProc?.stdout.write('tunnels running\n');
+      expect(manager.getStatus()).toBe('connected');
+      expect(addresses).toEqual([]);
+
+      // Delayed address arrives after already connected
+      runProc?.stdout.write('assigned: first-host.gl.joinmc.link => 127.0.0.1:25565\n');
+      // Updated address while still connected
+      runProc?.stdout.write('assigned: second-host.gl.at.ply.gg:19132 => 127.0.0.1:25565\n');
+      // Duplicate address should not re-emit
+      runProc?.stdout.write('assigned: second-host.gl.at.ply.gg:19132 => 127.0.0.1:25565\n');
+
+      const stopPromise = manager.stop();
+      runProc?.emitClose(0, 'SIGTERM');
+      await stopPromise;
+
+      expect(addresses).toEqual([
+        'first-host.gl.joinmc.link',
+        'second-host.gl.at.ply.gg:19132',
+        null,
+      ]);
+      unsubscribe();
+    });
+
+    it('resolves stop() via post-SIGKILL fallback timer when child never closes stdio', async () => {
+      vi.useFakeTimers();
+      expect(() => new PlayitManager({ forceKillTimeoutMs: 0 })).toThrow(ValidationError);
+
+      let runProc: MockChildProcess | undefined;
+      const spawnFn: PlayitSpawnFn = (_command, args) => {
+        if (args[0] === '--version') {
+          return createVersionSuccessProc();
+        }
+        runProc = new MockChildProcess();
+        return runProc;
+      };
+
+      const manager = new PlayitManager({
+        spawn: spawnFn,
+        stopTimeoutMs: 1_000,
+        forceKillTimeoutMs: 2_000,
+      });
+
+      const startPromise = manager.start();
+      await vi.advanceTimersByTimeAsync(0);
+      await startPromise;
+
+      let stopResolved = false;
+      const stopPromise = manager.stop().then(() => {
+        stopResolved = true;
+      });
+
+      expect(runProc?.killSignals).toEqual(['SIGTERM']);
+
+      // Advance past stopTimeoutMs -> SIGKILL sent, but child never emits close/exit
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(runProc?.killSignals).toEqual(['SIGTERM', 'SIGKILL']);
+      expect(stopResolved).toBe(false);
+
+      // Advance past forceKillTimeoutMs -> fallback timer resolves stop()
+      await vi.advanceTimersByTimeAsync(2_000);
+      await stopPromise;
+      expect(stopResolved).toBe(true);
+      expect(manager.isRunning()).toBe(false);
+      expect(manager.getStatus()).toBe('stopped');
+      vi.useRealTimers();
+    });
+
+    it('rejects playit secretKey with leading dash, whitespace, or control chars before spawning', async () => {
+      const spawnFn = vi.fn<PlayitSpawnFn>(() => createVersionSuccessProc());
+      const manager = new PlayitManager({ spawn: spawnFn });
+
+      const invalidKeys = [
+        '--claim',
+        '-secret',
+        'has space',
+        'has\ttab',
+        'has\nnewline',
+        'has\rreturn',
+        'has\0null',
+        'has\x1bescape',
+      ];
+
+      for (const secretKey of invalidKeys) {
+        await expect(manager.start({ secretKey })).rejects.toThrow(ValidationError);
+      }
+
+      expect(spawnFn).not.toHaveBeenCalled();
+      expect(manager.isRunning()).toBe(false);
+      expect(manager.getStatus()).toBe('stopped');
+    });
   });
 });

@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
-import type { IpcHostState, LocalWorldEntry } from '../../shared';
+import type { IpcHostState, LocalConfig, LocalWorldEntry } from '../../shared';
 import { AppShell } from './components/AppShell';
 import { Sidebar } from './components/Sidebar';
 import {
-  CloseGuardModal,
   ConflictModal,
   DriftWarningModal,
   EulaModal,
@@ -22,12 +21,14 @@ const EMPTY_WORLDS: readonly LocalWorldEntry[] = [];
 
 const ACTIVE_SESSION_STATES: ReadonlySet<IpcHostState> = new Set<IpcHostState>([
   'checking',
+  'conflict',
   'downloading',
   'starting',
   'hosting',
   'stopping',
   'uploading',
   'upload_failed',
+  'fenced',
 ]);
 
 export function App(): ReactElement {
@@ -40,11 +41,13 @@ export function App(): ReactElement {
     lastSnapshotAtMs,
     clearLogs,
     dismissWarning,
+    refreshConfig,
     setConfig,
   } = useWorldPassState();
 
   const [activeView, setActiveView] = useState<NavView>('dashboard');
   const [busy, setBusy] = useState(false);
+  const [restoringSnapshot, setRestoringSnapshot] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -56,7 +59,7 @@ export function App(): ReactElement {
   const [driftModalOpen, setDriftModalOpen] = useState(false);
   const [takeoverModalOpen, setTakeoverModalOpen] = useState(false);
   const [eulaModalOpen, setEulaModalOpen] = useState(false);
-  const [closeGuardModalOpen, setCloseGuardModalOpen] = useState(false);
+  const pendingActionModeRef = useRef<'start' | 'takeover'>('start');
 
   if (prevHostState !== snapshot.state) {
     setPrevHostState(snapshot.state);
@@ -95,7 +98,11 @@ export function App(): ReactElement {
   }, []);
 
   const worlds: readonly LocalWorldEntry[] = config?.worlds ?? EMPTY_WORLDS;
-  const activeWorldId = config?.activeWorldId ?? snapshot.worldId;
+  const activeWorldId = config !== null ? config.activeWorldId : snapshot.worldId;
+  const activeWorldIdRef = useRef<string | null>(activeWorldId);
+  useEffect(() => {
+    activeWorldIdRef.current = activeWorldId;
+  }, [activeWorldId]);
   const activeWorld = useMemo<LocalWorldEntry | null>(() => {
     if (activeWorldId === null) {
       return null;
@@ -107,6 +114,96 @@ export function App(): ReactElement {
   const displayName = config?.displayName ?? 'Local User';
   const statusBadge = useMemo(() => getHostStatusBadge(snapshot, clientId), [snapshot, clientId]);
   const sessionActive = ACTIVE_SESSION_STATES.has(snapshot.state);
+
+  const configActiveWorldId = config?.activeWorldId ?? null;
+  const prevSnapshotStateRef = useRef<IpcHostState>(snapshot.state);
+  const hasRemoteLock = snapshot.lock !== null;
+
+  useEffect(() => {
+    if (configActiveWorldId === null) {
+      return;
+    }
+    void window.worldpass.host
+      .refreshStatus({ worldId: configActiveWorldId })
+      .catch(() => undefined);
+  }, [configActiveWorldId]);
+
+  useEffect(() => {
+    const previousState = prevSnapshotStateRef.current;
+    prevSnapshotStateRef.current = snapshot.state;
+
+    if (previousState !== 'idle' && snapshot.state === 'idle' && activeWorldId !== null) {
+      void window.worldpass.host.refreshStatus({ worldId: activeWorldId }).catch(() => undefined);
+    }
+  }, [snapshot.state, activeWorldId]);
+
+  useEffect(() => {
+    if (
+      (snapshot.state !== 'idle' && snapshot.state !== 'error') ||
+      !hasRemoteLock ||
+      activeWorldId === null
+    ) {
+      return;
+    }
+    const intervalId = window.setInterval(() => {
+      void window.worldpass.host.refreshStatus({ worldId: activeWorldId }).catch(() => undefined);
+    }, 30_000);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [snapshot.state, hasRemoteLock, activeWorldId]);
+
+  const handleRefreshStatus = useCallback(async () => {
+    if (activeWorldId === null) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await window.worldpass.host.refreshStatus({ worldId: activeWorldId });
+      if (!result.ok) {
+        notify(result.error.message);
+      }
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }, [activeWorldId, notify]);
+
+  const handleConfigUpdated = useCallback(
+    (nextConfig: LocalConfig) => {
+      const prevActiveWorld =
+        config?.activeWorldId !== null && config?.activeWorldId !== undefined
+          ? (config.worlds.find((world) => world.worldId === config.activeWorldId) ?? null)
+          : null;
+      const nextActiveWorld =
+        nextConfig.activeWorldId !== null
+          ? (nextConfig.worlds.find((world) => world.worldId === nextConfig.activeWorldId) ?? null)
+          : null;
+
+      activeWorldIdRef.current = nextConfig.activeWorldId;
+      setConfig(nextConfig);
+
+      if (
+        nextActiveWorld !== null &&
+        nextActiveWorld.worldId === prevActiveWorld?.worldId &&
+        (nextActiveWorld.r2?.accountId !== prevActiveWorld.r2?.accountId ||
+          nextActiveWorld.r2?.bucket !== prevActiveWorld.r2?.bucket)
+      ) {
+        void window.worldpass.host
+          .refreshStatus({ worldId: nextActiveWorld.worldId })
+          .catch(() => undefined);
+      }
+    },
+    [config, setConfig],
+  );
+
+  const handleSecretsUpdated = useCallback((worldId: string) => {
+    if (worldId !== activeWorldIdRef.current) {
+      return;
+    }
+    void window.worldpass.host.refreshStatus({ worldId }).catch(() => undefined);
+  }, []);
 
   const handleSelectWorld = useCallback(
     async (worldId: string) => {
@@ -143,6 +240,7 @@ export function App(): ReactElement {
         const result = await window.worldpass.host.start(request);
         if (!result.ok) {
           if (result.error.code === 'EULA_NOT_ACCEPTED') {
+            pendingActionModeRef.current = 'start';
             setEulaModalOpen(true);
             return;
           }
@@ -150,9 +248,16 @@ export function App(): ReactElement {
             setConflictDismissed(false);
             return;
           }
+          if (result.error.code === 'DRIFT_DETECTED') {
+            pendingActionModeRef.current = 'start';
+            setDriftModalOpen(true);
+            return;
+          }
           notify(result.error.message);
           return;
         }
+        pendingActionModeRef.current = 'start';
+        void refreshConfig();
         if (result.data.drift !== null && !result.data.drift.matches && !options?.allowDrift) {
           setDriftModalOpen(true);
         }
@@ -160,7 +265,7 @@ export function App(): ReactElement {
         setBusy(false);
       }
     },
-    [activeWorldId, notify],
+    [activeWorldId, notify, refreshConfig],
   );
 
   const handleStopHosting = useCallback(async () => {
@@ -173,11 +278,12 @@ export function App(): ReactElement {
         notify(result.error.message);
         return;
       }
+      void refreshConfig();
       notify('Server stopped and world snapshot uploaded.');
     } finally {
       setBusy(false);
     }
-  }, [notify]);
+  }, [notify, refreshConfig]);
 
   const handleRetryUpload = useCallback(async () => {
     setBusy(true);
@@ -188,11 +294,12 @@ export function App(): ReactElement {
         return;
       }
       setRetryDismissed(false);
+      void refreshConfig();
       notify('Upload succeeded and lock released.');
     } finally {
       setBusy(false);
     }
-  }, [notify]);
+  }, [notify, refreshConfig]);
 
   const handleResolveConflict = useCallback(
     async (resolution: 'use_cloud' | 'keep_local') => {
@@ -204,6 +311,7 @@ export function App(): ReactElement {
           return;
         }
         setConflictDismissed(false);
+        void refreshConfig();
         notify(
           resolution === 'use_cloud'
             ? 'Resolved conflict using cloud world.'
@@ -213,25 +321,52 @@ export function App(): ReactElement {
         setBusy(false);
       }
     },
-    [notify],
+    [notify, refreshConfig],
   );
 
-  const handleForceTakeover = useCallback(async () => {
-    setBusy(true);
-    setConflictDismissed(false);
-    try {
-      const request = activeWorldId !== null ? { worldId: activeWorldId } : undefined;
-      const result = await window.worldpass.host.forceTakeover(request);
-      if (!result.ok) {
-        notify(result.error.message);
-        return;
+  const handleForceTakeover = useCallback(
+    async (options?: { allowDrift?: boolean }) => {
+      setBusy(true);
+      setConflictDismissed(false);
+      try {
+        const request: { worldId?: string; allowDrift?: boolean } = {};
+        if (activeWorldId !== null) {
+          request.worldId = activeWorldId;
+        }
+        if (options?.allowDrift === true) {
+          request.allowDrift = true;
+        }
+        const result = await window.worldpass.host.forceTakeover(
+          Object.keys(request).length > 0 ? request : undefined,
+        );
+        setTakeoverModalOpen(false);
+        if (!result.ok) {
+          if (result.error.code === 'EULA_NOT_ACCEPTED') {
+            pendingActionModeRef.current = 'takeover';
+            setEulaModalOpen(true);
+            return;
+          }
+          if (result.error.code === 'CONFLICT_REQUIRED') {
+            setConflictDismissed(false);
+            return;
+          }
+          if (result.error.code === 'DRIFT_DETECTED') {
+            pendingActionModeRef.current = 'takeover';
+            setDriftModalOpen(true);
+            return;
+          }
+          notify(result.error.message);
+          return;
+        }
+        pendingActionModeRef.current = 'start';
+        void refreshConfig();
+        notify('Force takeover succeeded.');
+      } finally {
+        setBusy(false);
       }
-      setTakeoverModalOpen(false);
-      notify('Force takeover succeeded.');
-    } finally {
-      setBusy(false);
-    }
-  }, [activeWorldId, notify]);
+    },
+    [activeWorldId, notify, refreshConfig],
+  );
 
   const handleAcceptEula = useCallback(async () => {
     setBusy(true);
@@ -247,8 +382,45 @@ export function App(): ReactElement {
     } finally {
       setBusy(false);
     }
-    await handleStartHosting();
-  }, [activeWorldId, handleStartHosting, notify]);
+    if (pendingActionModeRef.current === 'takeover') {
+      await handleForceTakeover();
+    } else {
+      await handleStartHosting();
+    }
+  }, [activeWorldId, handleForceTakeover, handleStartHosting, notify]);
+
+  const handleCancelConflict = useCallback(async () => {
+    setBusy(true);
+    try {
+      const result = await window.worldpass.host.cancelConflict();
+      if (!result.ok) {
+        notify(result.error.message);
+        return;
+      }
+      setConflictDismissed(true);
+      notify('Conflict canceled and lock released.');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }, [notify]);
+
+  const handleResetSession = useCallback(async () => {
+    setBusy(true);
+    try {
+      const result = await window.worldpass.host.reset();
+      if (!result.ok) {
+        notify(result.error.message);
+        return;
+      }
+      notify('Session reset. Ready to host.');
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }, [notify]);
 
   const handleForceKill = useCallback(async () => {
     setBusy(true);
@@ -266,11 +438,20 @@ export function App(): ReactElement {
   }, [notify]);
 
   const handleCopyAddress = useCallback(
-    (address: string) => {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        void navigator.clipboard.writeText(address).catch(() => undefined);
+    async (address: string): Promise<boolean> => {
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+        notify('Clipboard is unavailable.');
+        return false;
       }
-      notify(`Copied ${address}`);
+      try {
+        await navigator.clipboard.writeText(address);
+        notify(`Copied ${address}`);
+        return true;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        notify(`Failed to copy address: ${message}`);
+        return false;
+      }
     },
     [notify],
   );
@@ -314,7 +495,7 @@ export function App(): ReactElement {
               void handleSelectWorld(worldId);
             }}
             onSelectView={setActiveView}
-            disabledWorldSwitch={sessionActive || busy}
+            disabledWorldSwitch={sessionActive || busy || restoringSnapshot}
           />
         }
         banner={warningBanner}
@@ -330,10 +511,16 @@ export function App(): ReactElement {
             onStopHosting={handleStopHosting}
             onRetryUpload={handleRetryUpload}
             onRequestForceTakeover={() => setTakeoverModalOpen(true)}
+            onResetSession={handleResetSession}
+            onRefreshStatus={handleRefreshStatus}
+            onOpenForceKill={() => setForceKillDismissed(false)}
             onOpenConflict={() => setConflictDismissed(false)}
-            onOpenDrift={() => setDriftModalOpen(true)}
+            onOpenDrift={() => {
+              pendingActionModeRef.current = 'start';
+              setDriftModalOpen(true);
+            }}
             onCopyAddress={handleCopyAddress}
-            busy={busy}
+            busy={busy || restoringSnapshot}
           />
         )}
 
@@ -347,15 +534,24 @@ export function App(): ReactElement {
         )}
 
         {activeView === 'snapshots' && (
-          <SnapshotsView worldId={activeWorldId} hostState={snapshot.state} onNotify={notify} />
+          <SnapshotsView
+            worldId={activeWorldId}
+            hostState={snapshot.state}
+            onNotify={notify}
+            onRestoringChange={setRestoringSnapshot}
+            onSnapshotRestored={() => {
+              void refreshConfig();
+            }}
+          />
         )}
 
         {activeView === 'settings' && (
           <SettingsView
             config={config}
-            onConfigUpdated={setConfig}
+            onConfigUpdated={handleConfigUpdated}
+            onSecretsUpdated={handleSecretsUpdated}
             onNotify={notify}
-            disabled={sessionActive}
+            disabled={sessionActive || restoringSnapshot}
           />
         )}
       </AppShell>
@@ -370,7 +566,9 @@ export function App(): ReactElement {
         onKeepLocal={() => {
           void handleResolveConflict('keep_local');
         }}
-        onCancel={() => setConflictDismissed(true)}
+        onCancel={() => {
+          void handleCancelConflict();
+        }}
       />
 
       <RetryUploadModal
@@ -390,10 +588,17 @@ export function App(): ReactElement {
         onContinueAnyway={() => {
           setDriftModalOpen(false);
           if (snapshot.state === 'idle' || snapshot.state === 'error') {
-            void handleStartHosting({ allowDrift: true });
+            if (pendingActionModeRef.current === 'takeover') {
+              void handleForceTakeover({ allowDrift: true });
+            } else {
+              void handleStartHosting({ allowDrift: true });
+            }
           }
         }}
-        onCancel={() => setDriftModalOpen(false)}
+        onCancel={() => {
+          pendingActionModeRef.current = 'start';
+          setDriftModalOpen(false);
+        }}
       />
 
       <ForceTakeoverModal
@@ -412,22 +617,10 @@ export function App(): ReactElement {
         onAcceptEula={() => {
           void handleAcceptEula();
         }}
-        onCancel={() => setEulaModalOpen(false)}
-      />
-
-      <CloseGuardModal
-        open={closeGuardModalOpen}
-        hostState={snapshot.state}
-        busy={busy}
-        onHideToTray={() => {
-          setCloseGuardModalOpen(false);
-          notify('WorldPass minimized to tray.');
+        onCancel={() => {
+          pendingActionModeRef.current = 'start';
+          setEulaModalOpen(false);
         }}
-        onStopAndUpload={() => {
-          setCloseGuardModalOpen(false);
-          void handleStopHosting();
-        }}
-        onCancel={() => setCloseGuardModalOpen(false)}
       />
 
       <ForceKillModal

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { IpcHostLogEntry, IpcHostState } from '../../src/shared';
@@ -10,12 +10,14 @@ import {
   appendLogEntry,
   formatLogEntryLine,
   serializeLogsForDownload,
+  type ConsoleLogEntry,
 } from '../../src/renderer/src/utils/log-buffer';
 import { ConsoleView } from '../../src/renderer/src/views/ConsoleView';
 import { createMockWorldPass } from './mock-worldpass';
 
-function makeLogEntry(index: number, overrides?: Partial<IpcHostLogEntry>): IpcHostLogEntry {
+function makeLogEntry(index: number, overrides?: Partial<IpcHostLogEntry>): ConsoleLogEntry {
   return {
+    id: index,
     source: 'minecraft',
     stream: 'stdout',
     line: `Line ${index}`,
@@ -80,7 +82,7 @@ describe('ConsoleView', () => {
   });
 
   it('renders log entries with source/stream classes and line count badge', () => {
-    const logs: IpcHostLogEntry[] = [
+    const logs: ConsoleLogEntry[] = [
       makeLogEntry(1, { source: 'minecraft', stream: 'stdout', line: 'Done (2.1s)!' }),
       makeLogEntry(2, { source: 'playit', stream: 'info', line: 'Tunnel ready' }),
       makeLogEntry(3, { source: 'system', stream: 'stderr', line: 'Fatal warning' }),
@@ -176,7 +178,33 @@ describe('ConsoleView', () => {
     expect(createObjectURL).toHaveBeenCalledTimes(1);
     expect(clickSpy).toHaveBeenCalledTimes(1);
     expect(downloadedName).toBe('worldpass-console.log');
-    expect(revokeObjectURL).toHaveBeenCalledWith('blob:worldpass-test');
+    expect(revokeObjectURL).not.toHaveBeenCalled();
+
+    await waitFor(
+      () => {
+        expect(revokeObjectURL).toHaveBeenCalledWith('blob:worldpass-test');
+      },
+      { timeout: 2000 },
+    );
+  });
+
+  it('preserves DOM element identity via stable monotonic entry.id keys when older entries drop', () => {
+    const entry1 = makeLogEntry(101, { line: 'First line' });
+    const entry2 = makeLogEntry(102, { line: 'Second line' });
+    const entry3 = makeLogEntry(103, { line: 'Third line' });
+
+    const { rerender } = render(
+      <ConsoleView logs={[entry1, entry2]} hostState="hosting" onClear={vi.fn()} />,
+    );
+
+    const secondLineElBefore = screen.getByText('Second line').closest('.console-line');
+    expect(secondLineElBefore).not.toBeNull();
+
+    // Drop entry1 and append entry3 (simulating ring buffer rollover)
+    rerender(<ConsoleView logs={[entry2, entry3]} hostState="hosting" onClear={vi.fn()} />);
+
+    const secondLineElAfter = screen.getByText('Second line').closest('.console-line');
+    expect(secondLineElAfter).toBe(secondLineElBefore);
   });
 
   it('toggles Auto-scroll on and off and scrolls output to bottom when enabled', async () => {
@@ -289,5 +317,32 @@ describe('ConsoleView', () => {
     // Editing input clears the stale error
     await user.type(input, '!');
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('pauses auto-scroll when scrolled up away from bottom and resumes when scrolled back to bottom', () => {
+    render(
+      <ConsoleView
+        logs={[makeLogEntry(1), makeLogEntry(2), makeLogEntry(3)]}
+        hostState="hosting"
+        onClear={vi.fn()}
+      />,
+    );
+
+    const viewport = screen.getByRole('log', { name: 'Console log output' });
+    const autoScrollBtn = screen.getByRole('button', { name: 'Auto-scroll' });
+    expect(autoScrollBtn).toHaveAttribute('aria-pressed', 'true');
+
+    Object.defineProperty(viewport, 'scrollHeight', { value: 1000, configurable: true });
+    Object.defineProperty(viewport, 'clientHeight', { value: 300, configurable: true });
+
+    // Scroll up away from bottom: 1000 - 400 - 300 = 300 (> 24)
+    viewport.scrollTop = 400;
+    fireEvent.scroll(viewport);
+    expect(autoScrollBtn).toHaveAttribute('aria-pressed', 'false');
+
+    // Scroll back near bottom: 1000 - 680 - 300 = 20 (<= 24)
+    viewport.scrollTop = 680;
+    fireEvent.scroll(viewport);
+    expect(autoScrollBtn).toHaveAttribute('aria-pressed', 'true');
   });
 });

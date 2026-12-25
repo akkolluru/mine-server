@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { isWorldPassError } from '../../src/shared/errors';
+import { isWorldPassError, ValidationError } from '../../src/shared/errors';
 import { compareDrift, computeDriftFingerprint, sha256File } from '../../src/main/sync/drift';
 
 const tempDirs: string[] = [];
@@ -111,5 +111,31 @@ describe('drift fingerprint', () => {
       removedMods: ['RemovedZ.jar', 'removedA.jar'],
       changedMods: ['Changed.jar'],
     });
+  });
+
+  it('maps ELOOP symlink loops and ENOTDIR mods file to ValidationError', async () => {
+    // ENOTDIR: mods is a regular file instead of a directory
+    const enotdirDir = await makeTempDir();
+    await writeFile(path.join(enotdirDir, 'server.jar'), 'jar');
+    await writeFile(path.join(enotdirDir, 'mods'), 'not-a-directory');
+
+    await expect(computeDriftFingerprint(enotdirDir)).rejects.toBeInstanceOf(ValidationError);
+
+    // ELOOP: self-referential symlink for server.jar
+    const eloopJarDir = await makeTempDir();
+    await symlink(path.join(eloopJarDir, 'server.jar'), path.join(eloopJarDir, 'server.jar'));
+
+    await expect(computeDriftFingerprint(eloopJarDir)).rejects.toBeInstanceOf(ValidationError);
+
+    // ELOOP: self-referential symlink inside mods/
+    const eloopModDir = await makeTempDir();
+    await writeFile(path.join(eloopModDir, 'server.jar'), 'jar');
+    await mkdir(path.join(eloopModDir, 'mods'), { recursive: true });
+    await symlink(
+      path.join(eloopModDir, 'mods', 'loop.jar'),
+      path.join(eloopModDir, 'mods', 'loop.jar'),
+    );
+
+    await expect(computeDriftFingerprint(eloopModDir)).rejects.toBeInstanceOf(ValidationError);
   });
 });

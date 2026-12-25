@@ -5,6 +5,9 @@ directories:
   output: dist
 asar: true
 publish: null
+extraResources:
+  - from: build/icon.png
+    to: tray-icon.png
 files:
   - out/**/*
   - package.json

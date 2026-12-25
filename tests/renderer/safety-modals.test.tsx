@@ -148,6 +148,25 @@ describe('DriftWarningModal', () => {
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
+
+  it('renders null when drift.matches is true', () => {
+    const { container } = render(
+      <DriftWarningModal
+        open
+        drift={{
+          matches: true,
+          jarChanged: false,
+          addedMods: [],
+          removedMods: [],
+          changedMods: [],
+        }}
+        onContinueAnyway={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+
+    expect(container.firstChild).toBeNull();
+  });
 });
 
 describe('ForceTakeoverModal', () => {

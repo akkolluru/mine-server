@@ -1,5 +1,14 @@
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -607,6 +616,299 @@ describe('MinecraftRunner', () => {
       await runner.forceKill();
       expect(child.kill).toHaveBeenCalledWith('SIGKILL');
       expect(runner.isRunning()).toBe(false);
+    });
+
+    it('forceKill() ignores ESRCH and resolves after bounded timeout if exit event stalls', async () => {
+      vi.useFakeTimers();
+      const { runner, getServerChild } = createRunnerWithMockServer();
+      await runner.start({ serverDir });
+      const child = getServerChild();
+
+      // Simulate ESRCH on SIGKILL and a stalled OS exit event (never emits exit/close).
+      child.kill.mockImplementation(() => {
+        const esrch = Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+        throw esrch;
+      });
+
+      let resolved = false;
+      const killPromise = runner.forceKill().then(() => {
+        resolved = true;
+      });
+
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(resolved).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await killPromise;
+      expect(resolved).toBe(true);
+    });
+  });
+
+  describe('security and robustness hardening', () => {
+    it('blocks player chat and stderr spoofing of READY_MARKER while accepting valid stdout markers', async () => {
+      const { runner, getServerChild } = createRunnerWithMockServer();
+      const onReady = vi.fn();
+      runner.onReady(onReady);
+
+      await runner.start({ serverDir });
+      const child = getServerChild();
+
+      // Spoofed via player chat (signed and unsigned) and stderr
+      child.stdout.write(
+        '[12:34:56] [Server thread/INFO]: <Player> Done (1.23s)! For help, type "help"\n',
+      );
+      child.stdout.write(
+        '[12:34:56] [Server thread/INFO]: [Not Secure] <Player> Done (1.23s)! For help, type "help"\n',
+      );
+      child.stderr.write('[12:34:56] [Server thread/INFO]: Done (1.23s)! For help, type "help"\n');
+      child.stderr.write('Done (1.23s)! For help, type "help"\n');
+
+      expect(runner.isReady()).toBe(false);
+      expect(onReady).not.toHaveBeenCalled();
+
+      // Legitimate server-thread stdout line triggers ready
+      child.stdout.write('[12:34:57] [Server thread/INFO]: Done (4.56s)! For help, type "help"\n');
+      expect(runner.isReady()).toBe(true);
+      expect(onReady).toHaveBeenCalledTimes(1);
+    });
+
+    it('blocks player chat, trailing text, and stderr spoofing of SAVE_COMPLETE_MARKER', async () => {
+      const { runner, getServerChild } = createRunnerWithMockServer({ saveFlushTimeoutMs: 5_000 });
+      await runner.start({ serverDir });
+      const child = getServerChild();
+
+      let archiveCalled = false;
+      const flushPromise = runner.runWithSaveFlush(async () => {
+        archiveCalled = true;
+        return 'ok';
+      });
+
+      // Spoofed lines must not resolve the save waiter
+      child.stdout.write('[12:34:56] [Server thread/INFO]: <Player> Saved the game\n');
+      child.stdout.write('[12:34:56] [Server thread/INFO]: [Not Secure] <Player> Saved the game\n');
+      child.stdout.write('[12:34:56] [Server thread/INFO]: Saved the game extra\n');
+      child.stderr.write('[12:34:56] [Server thread/INFO]: Saved the game\n');
+
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(archiveCalled).toBe(false);
+
+      // Genuine stdout marker resolves the save flush
+      child.stdout.write('[12:34:57] [Server thread/INFO]: Saved the game\n');
+      await expect(flushPromise).resolves.toBe('ok');
+      expect(archiveCalled).toBe(true);
+    });
+
+    it('blocks newline and null-byte command injection in sendCommand()', async () => {
+      const { runner, getServerChild } = createRunnerWithMockServer();
+      await runner.start({ serverDir });
+      const child = getServerChild();
+
+      expect(() => runner.sendCommand('say hi\nop attacker')).toThrow(ValidationError);
+      expect(() => runner.sendCommand('say hi\rop attacker')).toThrow(ValidationError);
+      expect(() => runner.sendCommand('say hi\0op attacker')).toThrow(ValidationError);
+      expect(() => runner.sendCommand('say hi\n')).toThrow(ValidationError);
+      expect(() => runner.sendCommand('\nsay hi')).toThrow(ValidationError);
+
+      expect(child.writtenCommands).toEqual([]);
+    });
+
+    it('swallows EPIPE errors on child.stdin and stdin.write without uncaught exceptions', async () => {
+      const { runner, getServerChild } = createRunnerWithMockServer();
+      await runner.start({ serverDir });
+      const child = getServerChild();
+
+      // Emitting error on stdin must not throw unhandled error event
+      const epipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+      expect(() => child.stdin.emit('error', epipe)).not.toThrow();
+
+      // Simulate async write error callback
+      vi.spyOn(child.stdin, 'write').mockImplementation(((_chunk: unknown, cb?: unknown) => {
+        if (typeof cb === 'function') {
+          (cb as (err?: Error | null) => void)(epipe);
+        }
+        return false;
+      }) as typeof child.stdin.write);
+
+      expect(() => runner.sendCommand('list')).not.toThrow();
+    });
+
+    it('decodes split multi-byte UTF-8 chunks cleanly and truncates oversized partial lines', async () => {
+      const { runner, getServerChild } = createRunnerWithMockServer();
+      const lines: MinecraftLogLine[] = [];
+      runner.onLine((line) => lines.push(line));
+
+      await runner.start({ serverDir });
+      const child = getServerChild();
+
+      // Split 4-byte UTF-8 emoji across two Buffer writes
+      const emojiBuf = Buffer.from('hello 🎮 world\n', 'utf8');
+      child.stdout.write(emojiBuf.subarray(0, 8));
+      child.stdout.write(emojiBuf.subarray(8));
+
+      expect(lines).toHaveLength(1);
+      expect(lines[0]?.line).toBe('hello 🎮 world');
+
+      // Oversized partial line without newline (> 65,536 chars)
+      const hugeChunk = 'A'.repeat(70_000);
+      child.stdout.write(hugeChunk);
+
+      expect(lines).toHaveLength(2);
+      expect(lines[1]?.line.endsWith(' [TRUNCATED]')).toBe(true);
+      expect(lines[1]?.line.length).toBeLessThan(70_000);
+    });
+
+    it('caps oversized output in detectJava() without failing to parse version', async () => {
+      const hugeNoise = 'x'.repeat(100_000);
+      const { spawnFn } = createJavaVersionSpawn({
+        java: {
+          stderr: `openjdk version "21.0.2" 2024-01-16\n${hugeNoise}`,
+          code: 0,
+        },
+      });
+
+      const result = await detectJava(undefined, { spawnFn });
+      expect(result.majorVersion).toBe(21);
+      expect(result.versionRaw).toBe('openjdk version "21.0.2" 2024-01-16');
+    });
+
+    it('strips ANSI codes and recognizes Vanilla, Paper/Spigot, Fabric, and Forge/NeoForge ready & save lines while rejecting spoofed chat', async () => {
+      const formats = [
+        {
+          name: 'Forge/NeoForge',
+          ready:
+            '[23Dec2026 12:34:56.789] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer/]: Done (2.345s)! For help, type "help"\n',
+          save: '[23Dec2026 12:35:00.123] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer/]: Saved the game\n',
+        },
+        {
+          name: 'Paper/Spigot with ANSI colors',
+          ready: '\u001b[32m[12:34:56 INFO]: \u001b[0mDone (1.234s)! For help, type "help"\n',
+          save: '\u001b[36m[12:35:00 INFO]: Saved the game\u001b[0m\n',
+        },
+        {
+          name: 'Vanilla/Fabric with ANSI codes',
+          ready:
+            '\u001b[1;34m[12:34:56] [Server thread/INFO]:\u001b[0m Done (0.987s)! For help, type "help"\n',
+          save: '\u001b[33m[12:35:00] [Server thread/INFO]: Saved the game\u001b[0m\n',
+        },
+      ];
+
+      for (const fmt of formats) {
+        const { runner, getServerChild } = createRunnerWithMockServer({
+          saveFlushTimeoutMs: 5_000,
+        });
+        const onReady = vi.fn();
+        runner.onReady(onReady);
+        await runner.start({ serverDir });
+        const child = getServerChild();
+
+        // ANSI-colored chat spoofing must still be rejected
+        child.stdout.write(
+          '\u001b[32m[12:34:56] [Server thread/INFO]: <Attacker> Done (1.0s)! For help, type "help"\u001b[0m\n',
+        );
+        child.stdout.write(
+          '\u001b[32m[23Dec2026 12:34:56.789] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer/]: [Not Secure] <Attacker> Done (1.0s)! For help, type "help"\u001b[0m\n',
+        );
+        child.stderr.write(fmt.ready);
+        expect(runner.isReady(), fmt.name).toBe(false);
+
+        child.stdout.write(fmt.ready);
+        expect(runner.isReady(), fmt.name).toBe(true);
+        expect(onReady).toHaveBeenCalledTimes(1);
+
+        const flushPromise = runner.runWithSaveFlush(async () => fmt.name);
+        child.stdout.write(
+          '\u001b[36m[12:35:00 INFO]: [Not Secure] <Attacker> Saved the game\u001b[0m\n',
+        );
+        child.stderr.write(fmt.save);
+        child.stdout.write(fmt.save);
+        await expect(flushPromise).resolves.toBe(fmt.name);
+
+        const stopPromise = runner.stop();
+        child.emitExit(0, null);
+        await stopPromise;
+      }
+    });
+
+    it('rejects symlinked, non-regular, and oversized eula.txt in checkEula() and acceptEula()', async () => {
+      const outsideTarget = path.join(serverDir, 'outside-target.txt');
+      await writeFile(outsideTarget, 'sensitive-data\n', 'utf8');
+
+      // 1. Symlinked eula.txt
+      const eulaPath = path.join(serverDir, 'eula.txt');
+      await rm(eulaPath, { force: true });
+      await symlink(outsideTarget, eulaPath);
+
+      await expect(checkEula(serverDir)).rejects.toThrow(ValidationError);
+      await expect(acceptEula(serverDir)).rejects.toThrow(ValidationError);
+      // Symlink target must remain untouched
+      expect(await readFile(outsideTarget, 'utf8')).toBe('sensitive-data\n');
+      await rm(eulaPath, { force: true });
+
+      // 2. Non-regular eula.txt (directory)
+      await mkdir(eulaPath);
+      await expect(checkEula(serverDir)).rejects.toThrow(ValidationError);
+      await expect(acceptEula(serverDir)).rejects.toThrow(ValidationError);
+      await rm(eulaPath, { recursive: true, force: true });
+
+      // 3. Oversized eula.txt (> 65_536 bytes)
+      await writeFile(eulaPath, 'eula=true\n' + 'A'.repeat(66_000), 'utf8');
+      await expect(checkEula(serverDir)).rejects.toThrow(ValidationError);
+      await expect(acceptEula(serverDir)).rejects.toThrow(ValidationError);
+      await rm(eulaPath, { force: true });
+
+      // 4. Atomic acceptEula writes cleanly with no leftover temp files
+      await acceptEula(serverDir);
+      expect(await checkEula(serverDir)).toEqual({ accepted: true, exists: true });
+      const entries = await readdir(serverDir);
+      expect(entries.filter((name) => name.startsWith('eula.txt.tmp-'))).toEqual([]);
+    });
+
+    it('retries transient Windows rename() errors (EPERM, EACCES, EBUSY) in acceptEula() and cleans up on failure', async () => {
+      const eulaPath = path.join(serverDir, 'eula.txt');
+      await writeFile(eulaPath, 'eula=false\n', 'utf8');
+
+      // 1. Fails 3 times with EPERM, EACCES, EBUSY, then succeeds on 4th attempt
+      const transientCodes = ['EPERM', 'EACCES', 'EBUSY'] as const;
+      let attempts = 0;
+      await acceptEula(serverDir, {
+        renameFn: async (oldPath, newPath) => {
+          const code = transientCodes[attempts];
+          attempts += 1;
+          if (code !== undefined) {
+            throw Object.assign(new Error(`transient ${code}`), { code });
+          }
+          await rename(oldPath, newPath);
+        },
+      });
+      expect(attempts).toBe(4);
+      expect(await checkEula(serverDir)).toEqual({ accepted: true, exists: true });
+
+      // 2. Exhausting retries throws the error and removes the temporary file
+      let exhaustedAttempts = 0;
+      await expect(
+        acceptEula(serverDir, {
+          renameFn: async () => {
+            exhaustedAttempts += 1;
+            throw Object.assign(new Error('persistent EBUSY'), { code: 'EBUSY' });
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'EBUSY' });
+      expect(exhaustedAttempts).toBe(4);
+      const entriesAfterFail = await readdir(serverDir);
+      expect(entriesAfterFail.filter((name) => name.startsWith('eula.txt.tmp-'))).toEqual([]);
+
+      // 3. Non-retryable error (e.g. ENOSPC) fails immediately on 1st attempt
+      let nonRetryableAttempts = 0;
+      await expect(
+        acceptEula(serverDir, {
+          renameFn: async () => {
+            nonRetryableAttempts += 1;
+            throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'ENOSPC' });
+      expect(nonRetryableAttempts).toBe(1);
     });
   });
 });

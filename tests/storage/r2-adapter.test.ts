@@ -7,7 +7,7 @@ import {
   ListObjectsV2Command,
   PutObjectCommand,
 } from '@aws-sdk/client-s3';
-import { WorldPassError } from '../../src/shared/errors';
+import { ValidationError, WorldPassError } from '../../src/shared/errors';
 
 const s3ClientCtorSpy = vi.fn();
 const middlewareAddSpy = vi.fn();
@@ -458,5 +458,272 @@ describe('R2StorageAdapter', () => {
 
     // Wait past defaultTimeoutMs to ensure the guarded timer never triggers STORAGE_TIMEOUT.
     await new Promise((resolve) => setTimeout(resolve, 40));
+  });
+
+  it('rejects invalid accountId and bucket in constructor with ValidationError', () => {
+    const badAccountIds = [
+      '',
+      'evil.com/path',
+      'acc@evil.com',
+      '-leading',
+      'trailing-',
+      'a'.repeat(64),
+    ];
+    for (const accountId of badAccountIds) {
+      expect(
+        () =>
+          new R2StorageAdapter({
+            accountId,
+            bucket: 'valid-bucket',
+            accessKeyId: 'id',
+            secretAccessKey: 'secret',
+          }),
+        `accountId=${accountId}`,
+      ).toThrow(ValidationError);
+    }
+
+    const badBuckets = ['', 'ab', 'UPPERCASE', 'has_underscore', 'has.dot', '-bad', 'bad-'];
+    for (const bucket of badBuckets) {
+      expect(
+        () =>
+          new R2StorageAdapter({
+            accountId: 'acc123',
+            bucket,
+            accessKeyId: 'id',
+            secretAccessKey: 'secret',
+          }),
+        `bucket=${bucket}`,
+      ).toThrow(ValidationError);
+    }
+  });
+
+  it('maps NoSuchBucket to STORAGE_ERROR (not STORAGE_NOT_FOUND) even with HTTP 404', async () => {
+    const cases = [
+      { name: 'NoSuchBucket', $metadata: { httpStatusCode: 404 }, message: 'bucket missing' },
+      { Code: 'NoSuchBucket', $metadata: { httpStatusCode: 404 }, message: 'bucket missing' },
+    ];
+
+    for (const err of cases) {
+      const adapter = new R2StorageAdapter({
+        accountId: 'acc123',
+        bucket: 'my-bucket',
+        accessKeyId: 'id',
+        secretAccessKey: 'secret',
+        client: createMockClient(async () => {
+          throw err;
+        }),
+      });
+      await expect(adapter.getObject('worlds/a/lock.json')).rejects.toMatchObject({
+        code: 'STORAGE_ERROR',
+      });
+    }
+  });
+
+  it('maps HTTP 409 and ConditionalRequestConflict to STORAGE_PRECONDITION_FAILED', async () => {
+    const cases = [
+      { $metadata: { httpStatusCode: 409 }, message: 'conflict 409' },
+      { name: 'ConditionalRequestConflict', message: 'conditional conflict' },
+      { Code: 'ConditionalRequestConflict', message: 'conditional conflict code' },
+    ];
+
+    for (const err of cases) {
+      const adapter = new R2StorageAdapter({
+        accountId: 'acc123',
+        bucket: 'my-bucket',
+        accessKeyId: 'id',
+        secretAccessKey: 'secret',
+        client: createMockClient(async () => {
+          throw err;
+        }),
+      });
+      await expect(adapter.putObject('k', new Uint8Array([1]))).rejects.toMatchObject({
+        code: 'STORAGE_PRECONDITION_FAILED',
+      });
+    }
+  });
+
+  it('aborts immediately without invoking client.send when caller signal is already aborted', async () => {
+    const send = vi.fn<S3ClientLike['send']>();
+    const adapter = new R2StorageAdapter({
+      accountId: 'acc123',
+      bucket: 'my-bucket',
+      accessKeyId: 'id',
+      secretAccessKey: 'secret',
+      client: { send },
+    });
+
+    const caller = new AbortController();
+    caller.abort(new Error('already aborted'));
+
+    await expect(adapter.getServerTime({ signal: caller.signal })).rejects.toMatchObject({
+      code: 'STORAGE_ERROR',
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('destroys getObject Body stream on timeout abort to prevent background leaks', async () => {
+    const destroy = vi.fn();
+    const client = createMockClient(async () => ({
+      Body: {
+        transformToByteArray: () => new Promise<Uint8Array>(() => {}),
+        destroy,
+      },
+      ETag: '"etag-leak"',
+      $metadata: { httpHeaders: { date: SERVER_DATE_RFC } },
+    }));
+
+    const adapter = new R2StorageAdapter({
+      accountId: 'acc123',
+      bucket: 'my-bucket',
+      accessKeyId: 'id',
+      secretAccessKey: 'secret',
+      defaultTimeoutMs: 25,
+      client,
+    });
+
+    await expect(adapter.getObject('worlds/alpha/slow.bin')).rejects.toMatchObject({
+      code: 'STORAGE_TIMEOUT',
+    });
+    expect(destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects truncated listObjects without NextContinuationToken or with duplicate tokens', async () => {
+    const missingTokenAdapter = new R2StorageAdapter({
+      accountId: 'acc123',
+      bucket: 'my-bucket',
+      accessKeyId: 'id',
+      secretAccessKey: 'secret',
+      client: createMockClient(async () => ({
+        Contents: [],
+        IsTruncated: true,
+        $metadata: { httpHeaders: { date: SERVER_DATE_RFC } },
+      })),
+    });
+
+    await expect(missingTokenAdapter.listObjects('worlds/')).rejects.toMatchObject({
+      code: 'STORAGE_ERROR',
+    });
+
+    const loopSend = vi
+      .fn()
+      .mockResolvedValueOnce({
+        Contents: [],
+        IsTruncated: true,
+        NextContinuationToken: 'same-token',
+        $metadata: { httpHeaders: { date: SERVER_DATE_RFC } },
+      })
+      .mockResolvedValueOnce({
+        Contents: [],
+        IsTruncated: true,
+        NextContinuationToken: 'same-token',
+        $metadata: { httpHeaders: { date: SERVER_DATE_RFC } },
+      });
+
+    const loopingAdapter = new R2StorageAdapter({
+      accountId: 'acc123',
+      bucket: 'my-bucket',
+      accessKeyId: 'id',
+      secretAccessKey: 'secret',
+      client: { send: loopSend },
+    });
+
+    await expect(loopingAdapter.listObjects('worlds/')).rejects.toMatchObject({
+      code: 'STORAGE_ERROR',
+    });
+    expect(loopSend).toHaveBeenCalledTimes(2);
+  });
+
+  it('automatically attaches Date capture middleware to a custom S3Client with middlewareStack', async () => {
+    const actualSdk =
+      await vi.importActual<typeof import('@aws-sdk/client-s3')>('@aws-sdk/client-s3');
+    const realClient = new actualSdk.S3Client({
+      region: 'auto',
+      endpoint: 'https://acc123.r2.cloudflarestorage.com',
+      forcePathStyle: false,
+      credentials: {
+        accessKeyId: 'AKIAEXAMPLE',
+        secretAccessKey: 'SECRETEXAMPLE',
+      },
+      requestHandler: {
+        handle: async () => ({
+          response: {
+            statusCode: 200,
+            headers: {
+              date: SERVER_DATE_RFC,
+              'content-length': '0',
+            },
+            body: undefined,
+          },
+        }),
+      },
+    });
+
+    // Do NOT manually call attachDateCaptureMiddleware(realClient) here.
+    const adapter = new R2StorageAdapter({
+      accountId: 'acc123',
+      bucket: 'my-bucket',
+      accessKeyId: 'id',
+      secretAccessKey: 'secret',
+      client: realClient,
+    });
+
+    const serverDate = await adapter.getServerTime();
+    expect(serverDate.getTime()).toBe(SERVER_DATE.getTime());
+  });
+
+  it('maps 404 from HeadBucketCommand in getServerTime() to STORAGE_ERROR (not STORAGE_NOT_FOUND)', async () => {
+    const adapter = new R2StorageAdapter({
+      accountId: 'acc123',
+      bucket: 'my-bucket',
+      accessKeyId: 'id',
+      secretAccessKey: 'secret',
+      client: createMockClient(async () => {
+        throw { $metadata: { httpStatusCode: 404 }, name: 'NotFound', message: 'Bucket not found' };
+      }),
+    });
+
+    await expect(adapter.getServerTime()).rejects.toMatchObject({
+      code: 'STORAGE_ERROR',
+    });
+  });
+
+  it('throws STORAGE_ERROR when ETag header is missing or empty in getObject, headObject, and putObject', async () => {
+    for (const badEtag of [undefined, '', '""']) {
+      const adapter = new R2StorageAdapter({
+        accountId: 'acc123',
+        bucket: 'my-bucket',
+        accessKeyId: 'id',
+        secretAccessKey: 'secret',
+        client: createMockClient(async (command) => {
+          if (command instanceof GetObjectCommand) {
+            return {
+              Body: { transformToByteArray: async () => new Uint8Array([1]) },
+              ETag: badEtag,
+              $metadata: { httpHeaders: { date: SERVER_DATE_RFC } },
+            };
+          }
+          if (command instanceof HeadObjectCommand) {
+            return {
+              ETag: badEtag,
+              ContentLength: 1,
+              $metadata: { httpHeaders: { date: SERVER_DATE_RFC } },
+            };
+          }
+          if (command instanceof PutObjectCommand) {
+            return {
+              ETag: badEtag,
+              $metadata: { httpHeaders: { date: SERVER_DATE_RFC } },
+            };
+          }
+          throw new Error('Unexpected command');
+        }),
+      });
+
+      await expect(adapter.getObject('k')).rejects.toMatchObject({ code: 'STORAGE_ERROR' });
+      await expect(adapter.headObject('k')).rejects.toMatchObject({ code: 'STORAGE_ERROR' });
+      await expect(adapter.putObject('k', new Uint8Array([1]))).rejects.toMatchObject({
+        code: 'STORAGE_ERROR',
+      });
+    }
   });
 });

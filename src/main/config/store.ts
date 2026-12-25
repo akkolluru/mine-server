@@ -11,6 +11,7 @@ import { z } from 'zod';
 import {
   LocalConfigSchema,
   LocalWorldEntrySchema,
+  SafePlayitSecretKeySchema,
   SCHEMA_VERSION,
   SnapshotIdSchema,
   ValidationError,
@@ -22,15 +23,32 @@ import {
 
 const CONFIG_FILENAME = 'config.json';
 const SECRETS_FILENAME = 'secrets.enc.json';
-const SECRET_FILE_MODE = 0o600;
+const PRIVATE_FILE_MODE = 0o600;
+const UNSAFE_LINUX_STORAGE_BACKENDS = new Set(['basic_text', 'unknown']);
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const TRANSIENT_RENAME_ERROR_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const RENAME_MAX_ATTEMPTS = 4;
+const RENAME_BASE_DELAY_MS = 20;
+
+class AsyncSerialQueue {
+  private tail: Promise<void> = Promise.resolve();
+
+  run<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(operation, operation);
+    this.tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+}
 
 const SyncEpochSchema = z.number().int().min(0);
 
 export const WorldSecretsSchema = z.object({
   accessKeyId: z.string().min(1),
   secretAccessKey: z.string().min(1),
-  playitSecretKey: z.string().min(1).nullable().optional(),
+  playitSecretKey: SafePlayitSecretKeySchema.nullable().optional(),
 });
 
 export const EncryptedSecretsFileSchema = z.object({
@@ -48,6 +66,7 @@ export interface SafeStorageAdapter {
   isEncryptionAvailable(): boolean;
   encryptString(plainText: string): Buffer;
   decryptString(encrypted: Buffer): string;
+  getSelectedStorageBackend?(): string;
 }
 
 interface ElectronSafeStorageCarrier {
@@ -96,16 +115,48 @@ export function createElectronSafeStorageAdapter(): SafeStorageAdapter {
       }
       return safeStorage.decryptString(encrypted);
     },
+    getSelectedStorageBackend(): string {
+      const safeStorage = resolveElectronSafeStorage();
+      if (!safeStorage || typeof safeStorage.getSelectedStorageBackend !== 'function') {
+        return 'unknown';
+      }
+      return safeStorage.getSelectedStorageBackend();
+    },
   };
 }
 
+function getErrorCode(error: unknown): string | undefined {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === 'string' ? code : undefined;
+  }
+  return undefined;
+}
+
 function isEnoentError(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { code?: unknown }).code === 'ENOENT'
-  );
+  return getErrorCode(error) === 'ENOENT';
+}
+
+async function renameWithRetry(sourcePath: string, destPath: string): Promise<void> {
+  for (let attempt = 1; attempt <= RENAME_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      await rename(sourcePath, destPath);
+      return;
+    } catch (error) {
+      const code = getErrorCode(error);
+      if (
+        attempt >= RENAME_MAX_ATTEMPTS ||
+        code === undefined ||
+        !TRANSIENT_RENAME_ERROR_CODES.has(code)
+      ) {
+        throw error;
+      }
+      const delayMs = RENAME_BASE_DELAY_MS * 2 ** (attempt - 1);
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, delayMs);
+      });
+    }
+  }
 }
 
 function assertNonEmptyDir(userDataDir: string): string {
@@ -167,7 +218,7 @@ async function writeFileAtomic(filePath: string, content: string, mode?: number)
       await chmod(tempPath, mode);
     }
 
-    await rename(tempPath, filePath);
+    await renameWithRetry(tempPath, filePath);
 
     if (mode !== undefined && process.platform !== 'win32') {
       await chmod(filePath, mode);
@@ -188,11 +239,17 @@ function createDefaultConfig(): LocalConfig {
   };
 }
 
+export interface ConfigLoadRecoveryResult {
+  readonly config: LocalConfig;
+  readonly recoveredFromCorruptPath: string | null;
+}
+
 /**
  * Persists non-secret WorldPass client and per-world settings in `<userDataDir>/config.json`.
  */
 export class ConfigStore {
   readonly configPath: string;
+  private readonly writeQueue = new AsyncSerialQueue();
 
   constructor(userDataDir: string) {
     const dir = assertNonEmptyDir(userDataDir);
@@ -207,14 +264,49 @@ export class ConfigStore {
     return loaded ?? createDefaultConfig();
   }
 
+  private async loadOrRecoverUnlocked(): Promise<ConfigLoadRecoveryResult> {
+    try {
+      const config = await this.load();
+      return { config, recoveredFromCorruptPath: null };
+    } catch (error) {
+      if (error instanceof ValidationError) {
+        const corruptPath = `${this.configPath}.corrupt-${Date.now()}`;
+        let recoveredFromCorruptPath: string | null = null;
+        try {
+          await renameWithRetry(this.configPath, corruptPath);
+          recoveredFromCorruptPath = corruptPath;
+        } catch {
+          // Leave recoveredFromCorruptPath as null if quarantine rename fails.
+        }
+        return {
+          config: createDefaultConfig(),
+          recoveredFromCorruptPath,
+        };
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Loads `config.json`, quarantining corrupt JSON/schema files to `config.json.corrupt-<timestamp>`
+   * and returning a fresh default config instead of permanently failing.
+   */
+  async loadOrRecover(): Promise<ConfigLoadRecoveryResult> {
+    return this.writeQueue.run(() => this.loadOrRecoverUnlocked());
+  }
+
+  private async writeConfigUnlocked(config: LocalConfig): Promise<LocalConfig> {
+    const validated = parseWithSchema(LocalConfigSchema, config, CONFIG_FILENAME);
+    const serialized = `${JSON.stringify(validated, null, 2)}\n`;
+    await writeFileAtomic(this.configPath, serialized, PRIVATE_FILE_MODE);
+    return validated;
+  }
+
   /**
    * Validates and atomically persists `config.json`.
    */
   async save(config: LocalConfig): Promise<LocalConfig> {
-    const validated = parseWithSchema(LocalConfigSchema, config, CONFIG_FILENAME);
-    const serialized = `${JSON.stringify(validated, null, 2)}\n`;
-    await writeFileAtomic(this.configPath, serialized);
-    return validated;
+    return this.writeQueue.run(() => this.writeConfigUnlocked(config));
   }
 
   /**
@@ -222,17 +314,22 @@ export class ConfigStore {
    */
   async upsertWorld(entry: LocalWorldEntry): Promise<LocalConfig> {
     const validEntry = parseWithSchema(LocalWorldEntrySchema, entry, 'world entry');
-    const config = await this.load();
 
-    const existingIndex = config.worlds.findIndex((world) => world.worldId === validEntry.worldId);
-    const nextWorlds =
-      existingIndex >= 0
-        ? config.worlds.map((world, idx) => (idx === existingIndex ? validEntry : world))
-        : [...config.worlds, validEntry];
+    return this.writeQueue.run(async () => {
+      const { config } = await this.loadOrRecoverUnlocked();
 
-    return this.save({
-      ...config,
-      worlds: nextWorlds,
+      const existingIndex = config.worlds.findIndex(
+        (world) => world.worldId === validEntry.worldId,
+      );
+      const nextWorlds =
+        existingIndex >= 0
+          ? config.worlds.map((world, idx) => (idx === existingIndex ? validEntry : world))
+          : [...config.worlds, validEntry];
+
+      return this.writeConfigUnlocked({
+        ...config,
+        worlds: nextWorlds,
+      });
     });
   }
 
@@ -242,18 +339,21 @@ export class ConfigStore {
   async selectWorld(worldId: string | null): Promise<LocalConfig> {
     const validWorldId =
       worldId === null ? null : parseWithSchema(WorldIdSchema, worldId, 'worldId');
-    const config = await this.load();
 
-    if (validWorldId !== null && !config.worlds.some((world) => world.worldId === validWorldId)) {
-      throw new WorldPassError(
-        'WORLD_NOT_CONFIGURED',
-        `Cannot select world "${validWorldId}" because it is not configured`,
-      );
-    }
+    return this.writeQueue.run(async () => {
+      const { config } = await this.loadOrRecoverUnlocked();
 
-    return this.save({
-      ...config,
-      activeWorldId: validWorldId,
+      if (validWorldId !== null && !config.worlds.some((world) => world.worldId === validWorldId)) {
+        throw new WorldPassError(
+          'WORLD_NOT_CONFIGURED',
+          `Cannot select world "${validWorldId}" because it is not configured`,
+        );
+      }
+
+      return this.writeConfigUnlocked({
+        ...config,
+        activeWorldId: validWorldId,
+      });
     });
   }
 
@@ -269,28 +369,30 @@ export class ConfigStore {
     const validSnapshotId = parseWithSchema(SnapshotIdSchema.nullable(), snapshotId, 'snapshotId');
     const validEpoch = parseWithSchema(SyncEpochSchema, epoch, 'epoch');
 
-    const config = await this.load();
-    const index = config.worlds.findIndex((world) => world.worldId === validWorldId);
-    const existingWorld = config.worlds[index];
+    return this.writeQueue.run(async () => {
+      const { config } = await this.loadOrRecoverUnlocked();
+      const index = config.worlds.findIndex((world) => world.worldId === validWorldId);
+      const existingWorld = config.worlds[index];
 
-    if (index < 0 || existingWorld === undefined) {
-      throw new WorldPassError(
-        'WORLD_NOT_CONFIGURED',
-        `Cannot update sync state for unconfigured world "${validWorldId}"`,
-      );
-    }
+      if (index < 0 || existingWorld === undefined) {
+        throw new WorldPassError(
+          'WORLD_NOT_CONFIGURED',
+          `Cannot update sync state for unconfigured world "${validWorldId}"`,
+        );
+      }
 
-    const updatedWorld: LocalWorldEntry = {
-      ...existingWorld,
-      lastSyncedSnapshotId: validSnapshotId,
-      lastSyncedEpoch: validEpoch,
-    };
+      const updatedWorld: LocalWorldEntry = {
+        ...existingWorld,
+        lastSyncedSnapshotId: validSnapshotId,
+        lastSyncedEpoch: validEpoch,
+      };
 
-    const nextWorlds = config.worlds.map((world, idx) => (idx === index ? updatedWorld : world));
+      const nextWorlds = config.worlds.map((world, idx) => (idx === index ? updatedWorld : world));
 
-    return this.save({
-      ...config,
-      worlds: nextWorlds,
+      return this.writeConfigUnlocked({
+        ...config,
+        worlds: nextWorlds,
+      });
     });
   }
 }
@@ -302,6 +404,7 @@ export class ConfigStore {
 export class SecretStore {
   readonly secretsPath: string;
   private readonly safeStorage: SafeStorageAdapter;
+  private readonly writeQueue = new AsyncSerialQueue();
 
   constructor(userDataDir: string, safeStorage?: SafeStorageAdapter) {
     const dir = assertNonEmptyDir(userDataDir);
@@ -313,7 +416,21 @@ export class SecretStore {
    * Returns whether OS-backed encryption is currently available.
    */
   isAvailable(): boolean {
-    return this.safeStorage.isEncryptionAvailable();
+    if (!this.safeStorage.isEncryptionAvailable()) {
+      return false;
+    }
+
+    if (
+      process.platform === 'linux' &&
+      typeof this.safeStorage.getSelectedStorageBackend === 'function'
+    ) {
+      const backend = this.safeStorage.getSelectedStorageBackend();
+      if (UNSAFE_LINUX_STORAGE_BACKENDS.has(backend)) {
+        return false;
+      }
+    }
+
+    return true;
   }
 
   private assertEncryptionAvailable(): void {
@@ -339,10 +456,27 @@ export class SecretStore {
     );
   }
 
+  private async loadOrRecoverSecretsFile(): Promise<EncryptedSecretsFile> {
+    try {
+      return await this.loadSecretsFile();
+    } catch (error) {
+      if (error instanceof ValidationError) {
+        await rename(this.secretsPath, `${this.secretsPath}.corrupt-${Date.now()}`).catch(
+          () => undefined,
+        );
+        return {
+          schemaVersion: SCHEMA_VERSION,
+          worlds: {},
+        };
+      }
+      throw error;
+    }
+  }
+
   private async saveSecretsFile(file: EncryptedSecretsFile): Promise<void> {
     const validated = parseWithSchema(EncryptedSecretsFileSchema, file, SECRETS_FILENAME);
     const serialized = `${JSON.stringify(validated, null, 2)}\n`;
-    await writeFileAtomic(this.secretsPath, serialized, SECRET_FILE_MODE);
+    await writeFileAtomic(this.secretsPath, serialized, PRIVATE_FILE_MODE);
   }
 
   /**
@@ -358,6 +492,10 @@ export class SecretStore {
       SECRETS_FILENAME,
     );
     if (file === null) {
+      return null;
+    }
+
+    if (!Object.hasOwn(file.worlds, validWorldId)) {
       return null;
     }
 
@@ -417,13 +555,15 @@ export class SecretStore {
     const encryptedBuffer = this.safeStorage.encryptString(JSON.stringify(validSecrets));
     const encodedCiphertext = encryptedBuffer.toString('base64');
 
-    const file = await this.loadSecretsFile();
-    await this.saveSecretsFile({
-      schemaVersion: SCHEMA_VERSION,
-      worlds: {
-        ...file.worlds,
-        [validWorldId]: encodedCiphertext,
-      },
+    return this.writeQueue.run(async () => {
+      const file = await this.loadOrRecoverSecretsFile();
+      await this.saveSecretsFile({
+        schemaVersion: SCHEMA_VERSION,
+        worlds: {
+          ...file.worlds,
+          [validWorldId]: encodedCiphertext,
+        },
+      });
     });
   }
 
@@ -432,25 +572,44 @@ export class SecretStore {
    */
   async deleteWorldSecrets(worldId: string): Promise<void> {
     const validWorldId = parseWithSchema(WorldIdSchema, worldId, 'worldId');
-    const file = await readValidatedJsonFile(
-      this.secretsPath,
-      EncryptedSecretsFileSchema,
-      SECRETS_FILENAME,
-    );
-    if (file === null || file.worlds[validWorldId] === undefined) {
-      return;
-    }
 
-    const remainingWorlds: Record<string, string> = {};
-    for (const [id, ciphertext] of Object.entries(file.worlds)) {
-      if (id !== validWorldId) {
-        remainingWorlds[id] = ciphertext;
+    return this.writeQueue.run(async () => {
+      let file: EncryptedSecretsFile | null;
+      try {
+        file = await readValidatedJsonFile(
+          this.secretsPath,
+          EncryptedSecretsFileSchema,
+          SECRETS_FILENAME,
+        );
+      } catch (error) {
+        if (error instanceof ValidationError) {
+          await rename(this.secretsPath, `${this.secretsPath}.corrupt-${Date.now()}`).catch(
+            () => undefined,
+          );
+          await this.saveSecretsFile({
+            schemaVersion: SCHEMA_VERSION,
+            worlds: {},
+          });
+          return;
+        }
+        throw error;
       }
-    }
 
-    await this.saveSecretsFile({
-      schemaVersion: SCHEMA_VERSION,
-      worlds: remainingWorlds,
+      if (file === null || !Object.hasOwn(file.worlds, validWorldId)) {
+        return;
+      }
+
+      const remainingWorlds: Record<string, string> = {};
+      for (const [id, ciphertext] of Object.entries(file.worlds)) {
+        if (id !== validWorldId) {
+          remainingWorlds[id] = ciphertext;
+        }
+      }
+
+      await this.saveSecretsFile({
+        schemaVersion: SCHEMA_VERSION,
+        worlds: remainingWorlds,
+      });
     });
   }
 }

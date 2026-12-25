@@ -24,9 +24,12 @@ export interface DashboardViewProps {
   readonly onStopHosting: () => void | Promise<void>;
   readonly onRetryUpload: () => void | Promise<void>;
   readonly onRequestForceTakeover: () => void;
+  readonly onResetSession?: () => void | Promise<void>;
+  readonly onRefreshStatus?: () => void | Promise<void>;
+  readonly onOpenForceKill?: () => void;
   readonly onOpenConflict?: () => void;
   readonly onOpenDrift?: () => void;
-  readonly onCopyAddress?: (address: string) => void;
+  readonly onCopyAddress?: (address: string) => boolean | void | Promise<boolean | void>;
   readonly busy?: boolean;
 }
 
@@ -105,6 +108,9 @@ export function DashboardView({
   onStopHosting,
   onRetryUpload,
   onRequestForceTakeover,
+  onResetSession,
+  onRefreshStatus,
+  onOpenForceKill,
   onOpenConflict,
   onOpenDrift,
   onCopyAddress,
@@ -156,15 +162,26 @@ export function DashboardView({
 
   const ownerLabel = snapshot.lock !== null ? snapshot.lock.ownerName : 'Unlocked / None';
 
-  const handleCopyAddress = (): void => {
+  const handleCopyAddress = async (): Promise<void> => {
     const address = snapshot.tunnelAddress;
     if (address === null || address.length === 0) {
       return;
     }
-    if (onCopyAddress !== undefined) {
-      onCopyAddress(address);
-    } else if (typeof navigator !== 'undefined' && navigator.clipboard !== undefined) {
-      void navigator.clipboard.writeText(address).catch(() => undefined);
+    let didCopy = false;
+    try {
+      if (onCopyAddress !== undefined) {
+        const result = await onCopyAddress(address);
+        didCopy = result !== false;
+      } else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(address);
+        didCopy = true;
+      }
+    } catch {
+      didCopy = false;
+    }
+    if (!didCopy) {
+      setCopied(false);
+      return;
     }
     setCopied(true);
     if (copyTimerRef.current !== null) {
@@ -282,6 +299,39 @@ export function DashboardView({
       );
     }
 
+    if (snapshot.state === 'fenced') {
+      return (
+        <button
+          type="button"
+          className="dashboard-btn dashboard-btn--amber"
+          disabled={busy || onResetSession === undefined}
+          onClick={() => {
+            void onResetSession?.();
+          }}
+        >
+          Reset Session
+        </button>
+      );
+    }
+
+    if (snapshot.state === 'stopping' && snapshot.stopTimedOut) {
+      return (
+        <>
+          <button type="button" className="dashboard-btn" disabled>
+            {TRANSITIONAL_LABELS.stopping}
+          </button>
+          <button
+            type="button"
+            className="dashboard-btn dashboard-btn--danger"
+            disabled={busy || onOpenForceKill === undefined}
+            onClick={onOpenForceKill}
+          >
+            Force Kill Server
+          </button>
+        </>
+      );
+    }
+
     if (isTransitionalState(snapshot.state)) {
       return (
         <button type="button" className="dashboard-btn" disabled>
@@ -318,12 +368,28 @@ export function DashboardView({
               : 'No world selected. Open Settings to configure a world or import a .worldpass invite.'}
           </p>
         </div>
-        <span
-          className={`dashboard-pill dashboard-pill--${badge.variant}`}
-          data-testid="dashboard-status-badge"
-        >
-          {badge.label}
-        </span>
+        <div className="dashboard-header-actions">
+          {onRefreshStatus !== undefined &&
+            activeWorld !== null &&
+            (snapshot.state === 'idle' || snapshot.state === 'error') && (
+              <button
+                type="button"
+                className="dashboard-btn dashboard-btn--compact"
+                disabled={busy}
+                onClick={() => {
+                  void onRefreshStatus();
+                }}
+              >
+                Refresh Status
+              </button>
+            )}
+          <span
+            className={`dashboard-pill dashboard-pill--${badge.variant}`}
+            data-testid="dashboard-status-badge"
+          >
+            {badge.label}
+          </span>
+        </div>
       </header>
 
       {snapshot.lastError !== null && (
@@ -435,7 +501,9 @@ export function DashboardView({
               type="button"
               className="dashboard-btn dashboard-btn--compact"
               disabled={snapshot.tunnelAddress === null}
-              onClick={handleCopyAddress}
+              onClick={() => {
+                void handleCopyAddress();
+              }}
             >
               {copied ? 'Copied' : 'Copy Address'}
             </button>

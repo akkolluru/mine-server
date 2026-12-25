@@ -4,7 +4,8 @@
  */
 
 import type { OpenDialogOptions, OpenDialogReturnValue } from 'electron';
-import { readFile, stat } from 'node:fs/promises';
+import { lstat, open } from 'node:fs/promises';
+import path from 'node:path';
 import type { z } from 'zod';
 import {
   ConfigSaveRequestSchema,
@@ -12,12 +13,14 @@ import {
   DialogPickFileRequestSchema,
   HostAcceptEulaRequestSchema,
   HostForceTakeoverRequestSchema,
+  HostRefreshStatusRequestSchema,
   HostResolveConflictRequestSchema,
   HostRetryUploadRequestSchema,
   HostSendCommandRequestSchema,
   HostStartRequestSchema,
   HostStopRequestSchema,
   INVITE_CODE_PREFIX,
+  INVITE_MAX_INPUT_BYTES,
   IPC_CHANNELS,
   SCHEMA_VERSION,
   serializeIpcError,
@@ -25,10 +28,12 @@ import {
   SnapshotsRestoreRequestSchema,
   SnapshotsSetPinnedRequestSchema,
   SnapshotsUpdateNoteRequestSchema,
+  ValidationError,
   WorldPassError,
   WorldsExportInviteRequestSchema,
   WorldsImportInviteRequestSchema,
   WorldsSelectRequestSchema,
+  WorldsSetSecretsRequestSchema,
   type InvitePayload,
   type IpcExportInviteResult,
   type IpcHostControllerSnapshot,
@@ -74,6 +79,7 @@ export interface MainWindowLike {
   isDestroyed(): boolean;
   readonly webContents: {
     send(channel: string, ...args: unknown[]): void;
+    readonly mainFrame?: unknown;
   };
 }
 
@@ -89,6 +95,11 @@ export interface HostControllerLike {
   sendCommand(command: string): void;
   forceKill(): Promise<void>;
   acceptEula(worldId?: string): Promise<void>;
+  resetFromErrorOrFenced(): Promise<void>;
+  cancelConflict(): Promise<void>;
+  refreshStatus(worldId?: string): Promise<HostControllerSnapshot>;
+  runExclusiveRestore?<T>(fn: () => Promise<T>): Promise<T>;
+  clearWorldScopedState?(nextWorldId: string | null): void;
 }
 
 export interface IpcHandlerDeps {
@@ -104,6 +115,35 @@ export interface IpcHandlerDeps {
 
 export interface IpcHandlerRegistration {
   dispose(): void;
+}
+
+type ConfigStoreWithRecovery = ConfigStore & {
+  loadOrRecover?: () => Promise<{
+    readonly config: LocalConfig;
+    readonly recoveredFromCorruptPath: string | null;
+  }>;
+};
+
+async function loadConfigWithRecovery(configStore: ConfigStore): Promise<LocalConfig> {
+  const storeWithRecovery = configStore as ConfigStoreWithRecovery;
+  if (typeof storeWithRecovery.loadOrRecover === 'function') {
+    const result = await storeWithRecovery.loadOrRecover();
+    return result.config;
+  }
+  return await configStore.load();
+}
+
+function assertPlatformValidServerDir(serverDir: string): void {
+  const trimmed = serverDir.trim();
+  if (trimmed.length === 0 || !path.isAbsolute(trimmed)) {
+    throw new ValidationError(
+      `serverDir must be an absolute path on this platform: "${serverDir}".`,
+    );
+  }
+  const resolved = path.resolve(trimmed);
+  if (path.parse(resolved).root === resolved) {
+    throw new ValidationError(`serverDir must not be a filesystem root directory: "${serverDir}".`);
+  }
 }
 
 function defaultCreateStorageAdapter(
@@ -194,7 +234,7 @@ async function resolveWorldAndAdapter(
   readonly secrets: WorldSecrets;
   readonly adapter: StorageAdapter;
 }> {
-  const config = await deps.configStore.load();
+  const config = await loadConfigWithRecovery(deps.configStore);
   const targetWorldId = requestedWorldId ?? config.activeWorldId;
   if (targetWorldId === null) {
     throw new WorldPassError('WORLD_NOT_CONFIGURED', 'No active world is configured.');
@@ -226,12 +266,41 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
   const now = deps.now ?? (() => new Date());
   const registeredChannels: string[] = [];
 
+  const assertAuthorizedSender = (event: unknown): void => {
+    const hasSenderProp = typeof event === 'object' && event !== null && 'sender' in event;
+    const sender = hasSenderProp ? (event as { readonly sender?: unknown }).sender : undefined;
+    if (!hasSenderProp && sender === undefined) {
+      return;
+    }
+
+    const mainWindow = deps.getMainWindow();
+    if (mainWindow === null || mainWindow.isDestroyed() || sender !== mainWindow.webContents) {
+      throw new WorldPassError('VALIDATION_ERROR', 'IPC request rejected: unauthorized sender.');
+    }
+
+    const senderFrame =
+      'senderFrame' in (event as object)
+        ? (event as { readonly senderFrame?: unknown }).senderFrame
+        : undefined;
+    if (
+      senderFrame !== undefined &&
+      mainWindow.webContents.mainFrame !== undefined &&
+      senderFrame !== mainWindow.webContents.mainFrame
+    ) {
+      throw new WorldPassError(
+        'VALIDATION_ERROR',
+        'IPC request rejected: unauthorized sender frame.',
+      );
+    }
+  };
+
   const registerNoArg = <TResult>(
     channel: string,
     handler: () => Promise<TResult> | TResult,
   ): void => {
-    deps.ipcMain.handle(channel, async (): Promise<IpcResult<TResult>> => {
+    deps.ipcMain.handle(channel, async (event): Promise<IpcResult<TResult>> => {
       try {
+        assertAuthorizedSender(event);
         return ok(await handler());
       } catch (error) {
         return fail(error);
@@ -245,8 +314,9 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
     schema: z.ZodType<TInput>,
     handler: (input: TInput) => Promise<TResult> | TResult,
   ): void => {
-    deps.ipcMain.handle(channel, async (_event, rawPayload): Promise<IpcResult<TResult>> => {
+    deps.ipcMain.handle(channel, async (event, rawPayload): Promise<IpcResult<TResult>> => {
       try {
+        assertAuthorizedSender(event);
         const parsed = schema.parse(rawPayload);
         return ok(await handler(parsed));
       } catch (error) {
@@ -327,6 +397,24 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
     },
   );
 
+  registerNoArg<IpcHostControllerSnapshot>(IPC_CHANNELS.hostReset, async () => {
+    await deps.hostController.resetFromErrorOrFenced();
+    return deps.hostController.getSnapshot();
+  });
+
+  registerNoArg<IpcHostControllerSnapshot>(IPC_CHANNELS.hostCancelConflict, async () => {
+    await deps.hostController.cancelConflict();
+    return deps.hostController.getSnapshot();
+  });
+
+  registerValidated(
+    IPC_CHANNELS.hostRefreshStatus,
+    HostRefreshStatusRequestSchema,
+    async (req): Promise<IpcHostControllerSnapshot> => {
+      return await deps.hostController.refreshStatus(req?.worldId);
+    },
+  );
+
   // -------------------------------------------------------------------------
   // Snapshots
   // -------------------------------------------------------------------------
@@ -366,36 +454,43 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
     IPC_CHANNELS.snapshotsRestore,
     SnapshotsRestoreRequestSchema,
     async (req): Promise<IpcRestoreSnapshotResult> => {
-      const currentState = deps.hostController.getSnapshot().state;
-      if (currentState !== 'idle' && currentState !== 'error') {
-        throw new WorldPassError(
-          'INVALID_STATE_TRANSITION',
-          `Cannot restore snapshot while host controller is in state "${currentState}". Stop hosting before restoring.`,
+      const executeRestore = async (): Promise<IpcRestoreSnapshotResult> => {
+        const currentState = deps.hostController.getSnapshot().state;
+        if (currentState !== 'idle' && currentState !== 'error') {
+          throw new WorldPassError(
+            'INVALID_STATE_TRANSITION',
+            `Cannot restore snapshot while host controller is in state "${currentState}". Stop hosting before restoring.`,
+          );
+        }
+
+        const { world, adapter } = await resolveWorldAndAdapter(
+          deps,
+          createStorageAdapter,
+          req.worldId,
         );
+
+        const result = await downloadSnapshot({
+          adapter,
+          worldId: world.worldId,
+          snapshotId: req.snapshotId,
+          targetServerDir: world.serverDir,
+          backupExisting: req.backupExisting ?? true,
+          now,
+        });
+
+        await deps.configStore.updateWorldSyncState(
+          world.worldId,
+          result.entry.snapshotId,
+          result.entry.epoch,
+        );
+
+        return result;
+      };
+
+      if (deps.hostController.runExclusiveRestore !== undefined) {
+        return await deps.hostController.runExclusiveRestore(executeRestore);
       }
-
-      const { world, adapter } = await resolveWorldAndAdapter(
-        deps,
-        createStorageAdapter,
-        req.worldId,
-      );
-
-      const result = await downloadSnapshot({
-        adapter,
-        worldId: world.worldId,
-        snapshotId: req.snapshotId,
-        targetServerDir: world.serverDir,
-        backupExisting: req.backupExisting ?? true,
-        now,
-      });
-
-      await deps.configStore.updateWorldSyncState(
-        world.worldId,
-        result.entry.snapshotId,
-        result.entry.epoch,
-      );
-
-      return result;
+      return await executeRestore();
     },
   );
 
@@ -422,14 +517,81 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
   // -------------------------------------------------------------------------
 
   registerNoArg<LocalConfig>(IPC_CHANNELS.configGet, async () => {
-    return await deps.configStore.load();
+    return await loadConfigWithRecovery(deps.configStore);
   });
 
   registerValidated(
     IPC_CHANNELS.configSave,
     ConfigSaveRequestSchema,
     async (config): Promise<LocalConfig> => {
-      return await deps.configStore.save(config);
+      const currentState = deps.hostController.getSnapshot().state;
+      if (currentState !== 'idle' && currentState !== 'error') {
+        throw new WorldPassError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot save configuration while host controller is in state "${currentState}".`,
+        );
+      }
+      for (const world of config.worlds) {
+        assertPlatformValidServerDir(world.serverDir);
+      }
+      const existing = await loadConfigWithRecovery(deps.configStore);
+      const existingWorldsById = new Map(existing.worlds.map((world) => [world.worldId, world]));
+      const sanitizedWorlds: LocalWorldEntry[] = config.worlds.map((world) => {
+        const persisted = existingWorldsById.get(world.worldId);
+        if (persisted === undefined) {
+          const sanitized: LocalWorldEntry = { ...world };
+          delete sanitized.lastSyncedSnapshotId;
+          delete sanitized.lastSyncedEpoch;
+          return sanitized;
+        }
+        const sameSyncTarget =
+          world.serverDir === persisted.serverDir &&
+          world.r2?.accountId === persisted.r2?.accountId &&
+          world.r2?.bucket === persisted.r2?.bucket;
+        const merged: LocalWorldEntry = { ...world };
+        if (sameSyncTarget && persisted.lastSyncedSnapshotId !== undefined) {
+          merged.lastSyncedSnapshotId = persisted.lastSyncedSnapshotId;
+        } else {
+          delete merged.lastSyncedSnapshotId;
+        }
+        if (sameSyncTarget && persisted.lastSyncedEpoch !== undefined) {
+          merged.lastSyncedEpoch = persisted.lastSyncedEpoch;
+        } else {
+          delete merged.lastSyncedEpoch;
+        }
+        return merged;
+      });
+      const sanitizedConfig: LocalConfig = {
+        ...config,
+        clientId: existing.clientId,
+        worlds: sanitizedWorlds,
+      };
+      const saved = await deps.configStore.save(sanitizedConfig);
+
+      const nextWorldIds = new Set(sanitizedConfig.worlds.map((world) => world.worldId));
+      for (const prevWorld of existing.worlds) {
+        if (!nextWorldIds.has(prevWorld.worldId)) {
+          await deps.secretStore.deleteWorldSecrets(prevWorld.worldId).catch(() => undefined);
+        }
+      }
+
+      const activeWorldChanged = sanitizedConfig.activeWorldId !== existing.activeWorldId;
+      let activeWorldTargetChanged = false;
+      if (!activeWorldChanged && sanitizedConfig.activeWorldId !== null) {
+        const prevActive = existingWorldsById.get(sanitizedConfig.activeWorldId);
+        const nextActive = sanitizedConfig.worlds.find(
+          (world) => world.worldId === sanitizedConfig.activeWorldId,
+        );
+        activeWorldTargetChanged =
+          prevActive?.serverDir !== nextActive?.serverDir ||
+          prevActive?.r2?.accountId !== nextActive?.r2?.accountId ||
+          prevActive?.r2?.bucket !== nextActive?.r2?.bucket;
+      }
+      if (activeWorldChanged || activeWorldTargetChanged) {
+        deps.hostController.clearWorldScopedState?.(sanitizedConfig.activeWorldId);
+      }
+
+      return saved;
     },
   );
 
@@ -437,7 +599,46 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
     IPC_CHANNELS.worldsSelect,
     WorldsSelectRequestSchema,
     async (req): Promise<LocalConfig> => {
-      return await deps.configStore.selectWorld(req.worldId);
+      const currentState = deps.hostController.getSnapshot().state;
+      if (currentState !== 'idle' && currentState !== 'error') {
+        throw new WorldPassError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot switch active world while host controller is in state "${currentState}".`,
+        );
+      }
+      const updated = await deps.configStore.selectWorld(req.worldId);
+      deps.hostController.clearWorldScopedState?.(req.worldId);
+      return updated;
+    },
+  );
+
+  registerValidated(
+    IPC_CHANNELS.worldsSetSecrets,
+    WorldsSetSecretsRequestSchema,
+    async (req): Promise<void> => {
+      const currentState = deps.hostController.getSnapshot().state;
+      if (currentState !== 'idle' && currentState !== 'error') {
+        throw new WorldPassError(
+          'INVALID_STATE_TRANSITION',
+          `Cannot update world secrets while host controller is in state "${currentState}".`,
+        );
+      }
+      const config = await loadConfigWithRecovery(deps.configStore);
+      const world = config.worlds.find((entry) => entry.worldId === req.worldId);
+      if (world === undefined) {
+        throw new WorldPassError(
+          'WORLD_NOT_CONFIGURED',
+          `World "${req.worldId}" is not configured.`,
+        );
+      }
+      const secrets: WorldSecrets = {
+        accessKeyId: req.accessKeyId,
+        secretAccessKey: req.secretAccessKey,
+        ...(req.playitSecretKey !== undefined && req.playitSecretKey !== null
+          ? { playitSecretKey: req.playitSecretKey }
+          : {}),
+      };
+      await deps.secretStore.setWorldSecrets(req.worldId, secrets);
     },
   );
 
@@ -445,20 +646,101 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
     IPC_CHANNELS.worldsImportInvite,
     WorldsImportInviteRequestSchema,
     async (req): Promise<IpcImportedWorldResult> => {
+      assertPlatformValidServerDir(req.serverDir);
+
+      if (req.selectAfterImport === true) {
+        const currentState = deps.hostController.getSnapshot().state;
+        if (currentState !== 'idle' && currentState !== 'error') {
+          throw new WorldPassError(
+            'INVALID_STATE_TRANSITION',
+            `Cannot select imported world while host controller is in state "${currentState}".`,
+          );
+        }
+      }
+
       let rawInvite = req.invite.trim();
-      if (!rawInvite.startsWith(INVITE_CODE_PREFIX) && !rawInvite.startsWith('{')) {
+      const isWorldPassFilePath =
+        !rawInvite.startsWith(INVITE_CODE_PREFIX) &&
+        !rawInvite.startsWith('{') &&
+        !rawInvite.includes('\0') &&
+        rawInvite.toLowerCase().endsWith('.worldpass');
+      if (isWorldPassFilePath) {
+        let linkInfo: Awaited<ReturnType<typeof lstat>> | null = null;
         try {
-          const info = await stat(rawInvite);
-          if (info.isFile() && info.size <= 1_048_576) {
-            rawInvite = (await readFile(rawInvite, 'utf8')).trim();
-          }
+          linkInfo = await lstat(rawInvite);
         } catch {
           // Not a readable local file; fall through to decryptInvite for standard validation error.
+        }
+
+        if (linkInfo !== null) {
+          if (linkInfo.isSymbolicLink()) {
+            throw new WorldPassError(
+              'INVALID_INVITE_FORMAT',
+              'Invite file cannot be a symbolic link.',
+            );
+          }
+          if (linkInfo.isFile()) {
+            const fh = await open(rawInvite, 'r');
+            try {
+              const fileInfo = await fh.stat();
+              if (!fileInfo.isFile()) {
+                throw new WorldPassError(
+                  'INVALID_INVITE_FORMAT',
+                  'Invite path must reference a regular file.',
+                );
+              }
+              if (fileInfo.size > INVITE_MAX_INPUT_BYTES) {
+                throw new WorldPassError(
+                  'INVALID_INVITE_FORMAT',
+                  `Invite file exceeds maximum allowed size of ${INVITE_MAX_INPUT_BYTES} bytes.`,
+                );
+              }
+              const buffer = Buffer.allocUnsafe(INVITE_MAX_INPUT_BYTES + 1);
+              let totalRead = 0;
+              while (totalRead < buffer.length) {
+                const { bytesRead } = await fh.read(
+                  buffer,
+                  totalRead,
+                  buffer.length - totalRead,
+                  null,
+                );
+                if (bytesRead === 0) {
+                  break;
+                }
+                totalRead += bytesRead;
+              }
+              if (totalRead > INVITE_MAX_INPUT_BYTES) {
+                throw new WorldPassError(
+                  'INVALID_INVITE_FORMAT',
+                  `Invite file exceeds maximum allowed size of ${INVITE_MAX_INPUT_BYTES} bytes.`,
+                );
+              }
+              rawInvite = buffer.subarray(0, totalRead).toString('utf8').trim();
+            } finally {
+              await fh.close();
+            }
+          }
         }
       }
       const payload = rawInvite.startsWith(INVITE_CODE_PREFIX)
         ? await decodeInviteCode(rawInvite, req.passphrase)
         : await decryptInvite(rawInvite, req.passphrase);
+
+      const existingConfig = await loadConfigWithRecovery(deps.configStore);
+      const willSelect =
+        req.selectAfterImport === true ||
+        (req.selectAfterImport !== false && existingConfig.activeWorldId === null);
+      const overwritesActiveWorld = existingConfig.activeWorldId === payload.worldId;
+
+      if (willSelect || overwritesActiveWorld) {
+        const currentState = deps.hostController.getSnapshot().state;
+        if (currentState !== 'idle' && currentState !== 'error') {
+          throw new WorldPassError(
+            'INVALID_STATE_TRANSITION',
+            `Cannot import world while host controller is in state "${currentState}".`,
+          );
+        }
+      }
 
       const secrets: WorldSecrets = {
         accessKeyId: payload.r2.accessKeyId,
@@ -472,8 +754,12 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
       // so we never write plaintext secrets or partial config state.
       await deps.secretStore.setWorldSecrets(payload.worldId, secrets);
 
-      const existingConfig = await deps.configStore.load();
       const existingWorld = existingConfig.worlds.find((w) => w.worldId === payload.worldId);
+      const preserveSyncState =
+        existingWorld !== undefined &&
+        req.serverDir === existingWorld.serverDir &&
+        payload.r2.accountId === existingWorld.r2?.accountId &&
+        payload.r2.bucket === existingWorld.r2?.bucket;
 
       const worldEntry: LocalWorldEntry = {
         ...(existingWorld ?? {}),
@@ -485,14 +771,21 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
           bucket: payload.r2.bucket,
         },
       };
+      if (!preserveSyncState) {
+        delete worldEntry.lastSyncedSnapshotId;
+        delete worldEntry.lastSyncedEpoch;
+      }
 
       let finalConfig = await deps.configStore.upsertWorld(worldEntry);
       const shouldSelect =
         req.selectAfterImport === true ||
-        (req.selectAfterImport === undefined && finalConfig.activeWorldId === null);
+        (req.selectAfterImport !== false && finalConfig.activeWorldId === null);
 
       if (shouldSelect) {
         finalConfig = await deps.configStore.selectWorld(payload.worldId);
+        deps.hostController.clearWorldScopedState?.(payload.worldId);
+      } else if (overwritesActiveWorld) {
+        deps.hostController.clearWorldScopedState?.(payload.worldId);
       }
 
       return {
@@ -506,7 +799,7 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
     IPC_CHANNELS.worldsExportInvite,
     WorldsExportInviteRequestSchema,
     async (req): Promise<IpcExportInviteResult> => {
-      const config = await deps.configStore.load();
+      const config = await loadConfigWithRecovery(deps.configStore);
       const targetWorldId = req.worldId ?? config.activeWorldId;
       if (targetWorldId === null) {
         throw new WorldPassError('WORLD_NOT_CONFIGURED', 'No active world is configured.');

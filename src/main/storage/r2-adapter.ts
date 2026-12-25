@@ -13,7 +13,8 @@ import {
   type _Object,
 } from '@aws-sdk/client-s3';
 import { DEFAULT_STORAGE_TIMEOUT_MS } from '../../shared/constants';
-import { WorldPassError } from '../../shared/errors';
+import { isWorldPassError, ValidationError, WorldPassError } from '../../shared/errors';
+import { R2AccountIdSchema, R2BucketSchema } from '../../shared/schemas';
 import {
   normalizeEtag,
   type DeleteObjectResult,
@@ -53,7 +54,10 @@ interface S3OutputMetadataLike {
 }
 
 interface S3GetObjectOutput extends S3OutputMetadataLike {
-  readonly Body?: { transformToByteArray(): Promise<Uint8Array> };
+  readonly Body?: {
+    transformToByteArray(): Promise<Uint8Array>;
+    destroy?: (error?: Error) => void;
+  };
   readonly ETag?: string;
   readonly ContentType?: string;
 }
@@ -74,6 +78,7 @@ interface S3ListObjectsV2Output extends S3OutputMetadataLike {
   readonly NextContinuationToken?: string;
 }
 
+const MAX_LIST_PAGES = 1000;
 const capturedHttpDates = new WeakMap<object, string>();
 
 function findHeaderCaseInsensitive(
@@ -105,14 +110,32 @@ export function attachDateCaptureMiddleware(client: S3Client): void {
       name: 'worldpassCaptureHttpDate',
       step: 'deserialize',
       priority: 'high',
+      override: true,
     },
   );
 }
 
 function createDefaultR2Client(config: R2StorageAdapterConfig): S3Client {
+  const endpoint = `https://${config.accountId}.r2.cloudflarestorage.com`;
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(endpoint);
+  } catch (error) {
+    throw new ValidationError(`Invalid R2 endpoint derived from accountId: ${config.accountId}`, {
+      cause: error,
+    });
+  }
+
+  const expectedHostname = `${config.accountId.toLowerCase()}.r2.cloudflarestorage.com`;
+  if (parsedUrl.hostname !== expectedHostname) {
+    throw new ValidationError(
+      `R2 endpoint hostname mismatch: expected "${expectedHostname}", got "${parsedUrl.hostname}"`,
+    );
+  }
+
   const client = new S3Client({
     region: 'auto',
-    endpoint: `https://${config.accountId}.r2.cloudflarestorage.com`,
+    endpoint,
     forcePathStyle: false,
     credentials: {
       accessKeyId: config.accessKeyId,
@@ -151,6 +174,14 @@ function extractServerDate(output: unknown): Date {
   }
 
   return parsed;
+}
+
+function extractRequiredEtag(rawEtag: string | undefined): string {
+  const normalized = normalizeEtag(rawEtag ?? '');
+  if (normalized.length === 0) {
+    throw new WorldPassError('STORAGE_ERROR', 'Missing ETag header in R2 response');
+  }
+  return normalized;
 }
 
 function formatConditionalEtag(value: string): string {
@@ -194,6 +225,10 @@ function mapStorageError(error: unknown): WorldPassError {
         ? error.message
         : 'R2 storage request failed';
 
+  if (name === 'NoSuchBucket' || code === 'NoSuchBucket') {
+    return new WorldPassError('STORAGE_ERROR', message, { cause: error });
+  }
+
   if (
     statusCode === 404 ||
     name === 'NoSuchKey' ||
@@ -204,11 +239,27 @@ function mapStorageError(error: unknown): WorldPassError {
     return new WorldPassError('STORAGE_NOT_FOUND', message, { cause: error });
   }
 
-  if (statusCode === 412 || name === 'PreconditionFailed' || code === 'PreconditionFailed') {
+  if (
+    statusCode === 409 ||
+    statusCode === 412 ||
+    name === 'ConditionalRequestConflict' ||
+    code === 'ConditionalRequestConflict' ||
+    name === 'PreconditionFailed' ||
+    code === 'PreconditionFailed'
+  ) {
     return new WorldPassError('STORAGE_PRECONDITION_FAILED', message, { cause: error });
   }
 
   return new WorldPassError('STORAGE_ERROR', message, { cause: error });
+}
+
+function hasMiddlewareStack(client: S3Client | S3ClientLike): client is S3Client {
+  return (
+    typeof client === 'object' &&
+    client !== null &&
+    'middlewareStack' in client &&
+    typeof (client as { middlewareStack?: { add?: unknown } }).middlewareStack?.add === 'function'
+  );
 }
 
 export class R2StorageAdapter implements StorageAdapter {
@@ -217,9 +268,30 @@ export class R2StorageAdapter implements StorageAdapter {
   private readonly defaultTimeoutMs: number;
 
   constructor(config: R2StorageAdapterConfig) {
-    this.bucket = config.bucket;
+    const accountIdResult = R2AccountIdSchema.safeParse(config.accountId);
+    if (!accountIdResult.success) {
+      throw new ValidationError(`Invalid R2 accountId: ${accountIdResult.error.message}`, {
+        cause: accountIdResult.error,
+      });
+    }
+
+    const bucketResult = R2BucketSchema.safeParse(config.bucket);
+    if (!bucketResult.success) {
+      throw new ValidationError(`Invalid R2 bucket: ${bucketResult.error.message}`, {
+        cause: bucketResult.error,
+      });
+    }
+
+    this.bucket = bucketResult.data;
     this.defaultTimeoutMs = config.defaultTimeoutMs ?? DEFAULT_STORAGE_TIMEOUT_MS;
-    this.client = config.client ?? createDefaultR2Client(config);
+    if (config.client !== undefined) {
+      if (hasMiddlewareStack(config.client)) {
+        attachDateCaptureMiddleware(config.client);
+      }
+      this.client = config.client;
+    } else {
+      this.client = createDefaultR2Client(config);
+    }
   }
 
   private async runWithTimeout<T>(
@@ -241,6 +313,13 @@ export class R2StorageAdapter implements StorageAdapter {
       } else {
         callerSignal.addEventListener('abort', onCallerAbort, { once: true });
       }
+    }
+
+    if (controller.signal.aborted) {
+      if (callerSignal !== undefined) {
+        callerSignal.removeEventListener('abort', onCallerAbort);
+      }
+      throw mapStorageError(controller.signal.reason ?? new Error('Storage request aborted'));
     }
 
     let onInternalAbort: (() => void) | undefined;
@@ -306,10 +385,33 @@ export class R2StorageAdapter implements StorageAdapter {
         throw new WorldPassError('STORAGE_ERROR', `Empty response body for key: ${key}`);
       }
 
-      const body = await output.Body.transformToByteArray();
+      const bodyStream = output.Body;
+      const destroyBody = (): void => {
+        if (typeof bodyStream.destroy === 'function') {
+          try {
+            bodyStream.destroy();
+          } catch {
+            // Ignore stream teardown errors during abort.
+          }
+        }
+      };
+
+      if (abortSignal.aborted) {
+        destroyBody();
+        throw abortSignal.reason ?? new Error('Storage request aborted');
+      }
+
+      abortSignal.addEventListener('abort', destroyBody, { once: true });
+      let body: Uint8Array;
+      try {
+        body = await bodyStream.transformToByteArray();
+      } finally {
+        abortSignal.removeEventListener('abort', destroyBody);
+      }
+
       const result: GetObjectResult = {
         body,
-        etag: normalizeEtag(output.ETag ?? ''),
+        etag: extractRequiredEtag(output.ETag),
         serverDate,
         ...(output.ContentType !== undefined ? { contentType: output.ContentType } : {}),
       };
@@ -323,7 +425,7 @@ export class R2StorageAdapter implements StorageAdapter {
     const serverDate = extractServerDate(output);
 
     const result: HeadObjectResult = {
-      etag: normalizeEtag(output.ETag ?? ''),
+      etag: extractRequiredEtag(output.ETag),
       contentLength: output.ContentLength ?? 0,
       serverDate,
       ...(output.ContentType !== undefined ? { contentType: output.ContentType } : {}),
@@ -353,7 +455,7 @@ export class R2StorageAdapter implements StorageAdapter {
     const serverDate = extractServerDate(output);
 
     return {
-      etag: normalizeEtag(output.ETag ?? ''),
+      etag: extractRequiredEtag(output.ETag),
       serverDate,
     };
   }
@@ -367,10 +469,13 @@ export class R2StorageAdapter implements StorageAdapter {
 
   async listObjects(prefix: string, options?: RequestOptions): Promise<ListObjectsResult> {
     const keys: ListedObject[] = [];
+    const seenTokens = new Set<string>();
     let continuationToken: string | undefined;
     let serverDate: Date | undefined;
+    let pageCount = 0;
 
     do {
+      pageCount += 1;
       const command = new ListObjectsV2Command({
         Bucket: this.bucket,
         Prefix: prefix,
@@ -390,7 +495,31 @@ export class R2StorageAdapter implements StorageAdapter {
         });
       }
 
-      continuationToken = output.IsTruncated === true ? output.NextContinuationToken : undefined;
+      if (output.IsTruncated === true) {
+        const nextToken = output.NextContinuationToken;
+        if (nextToken === undefined || nextToken.length === 0) {
+          throw new WorldPassError(
+            'STORAGE_ERROR',
+            'R2 listObjects response was truncated without a NextContinuationToken',
+          );
+        }
+        if (seenTokens.has(nextToken)) {
+          throw new WorldPassError(
+            'STORAGE_ERROR',
+            `R2 listObjects returned a duplicate NextContinuationToken: ${nextToken}`,
+          );
+        }
+        if (pageCount >= MAX_LIST_PAGES) {
+          throw new WorldPassError(
+            'STORAGE_ERROR',
+            `R2 listObjects exceeded maximum page limit (${MAX_LIST_PAGES})`,
+          );
+        }
+        seenTokens.add(nextToken);
+        continuationToken = nextToken;
+      } else {
+        continuationToken = undefined;
+      }
     } while (continuationToken !== undefined);
 
     if (serverDate === undefined) {
@@ -402,7 +531,14 @@ export class R2StorageAdapter implements StorageAdapter {
 
   async getServerTime(options?: RequestOptions): Promise<Date> {
     const command = new HeadBucketCommand({ Bucket: this.bucket });
-    const output = await this.sendWithTimeout<S3OutputMetadataLike>(command, options);
-    return extractServerDate(output);
+    try {
+      const output = await this.sendWithTimeout<S3OutputMetadataLike>(command, options);
+      return extractServerDate(output);
+    } catch (error) {
+      if (isWorldPassError(error) && error.code === 'STORAGE_NOT_FOUND') {
+        throw new WorldPassError('STORAGE_ERROR', error.message, { cause: error });
+      }
+      throw error;
+    }
   }
 }

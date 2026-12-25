@@ -13,11 +13,12 @@ import {
   MAX_CONSOLE_LOG_LINES,
   formatLogTimestamp,
   serializeLogsForDownload,
+  type ConsoleLogEntry,
 } from '../utils/log-buffer';
 import './ConsoleView.css';
 
 export interface ConsoleViewProps {
-  readonly logs: readonly IpcHostLogEntry[];
+  readonly logs: readonly ConsoleLogEntry[];
   readonly hostState: IpcHostState;
   readonly worldName?: string | undefined;
   readonly onClear: () => void;
@@ -46,7 +47,7 @@ function triggerLogDownload(content: string, filename: string): void {
     anchor.click();
   } finally {
     anchor.remove();
-    URL.revokeObjectURL(objectUrl);
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
   }
 }
 
@@ -96,6 +97,19 @@ export function ConsoleView({
     }
     outputRef.current.scrollTop = outputRef.current.scrollHeight;
   }, [autoScroll, logs]);
+
+  const handleOutputScroll = (): void => {
+    const el = outputRef.current;
+    if (!el) {
+      return;
+    }
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom > 24) {
+      setAutoScroll(false);
+    } else {
+      setAutoScroll(true);
+    }
+  };
 
   const handleSaveLog = (): void => {
     if (isLogEmpty) {
@@ -192,14 +206,15 @@ export function ConsoleView({
         aria-label="Console log output"
         aria-live="off"
         tabIndex={0}
+        onScroll={handleOutputScroll}
       >
         {isLogEmpty ? (
           <div className="console-empty">
             No console output yet. Start hosting to stream live server logs.
           </div>
         ) : (
-          logs.map((entry, index) => (
-            <div key={`${entry.timestamp}-${index}`} className={getLogLineClassName(entry)}>
+          logs.map((entry) => (
+            <div key={entry.id} className={getLogLineClassName(entry)}>
               <span className="console-line__time">[{formatLogTimestamp(entry.timestamp)}]</span>
               <span className="console-line__tag">
                 [{entry.source}/{entry.stream}]
