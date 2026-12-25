@@ -7,10 +7,19 @@ import { spawn, type SpawnOptions } from 'node:child_process';
 import type { Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { ValidationError, WorldPassError } from '../../shared/errors';
+import {
+  deriveLifecycleUpdate,
+  extractSocketPathArg,
+  getDefaultPlayitSocketPath,
+  PlayitV2IpcClient,
+  type PlayitSocketConnectFn,
+  type PlayitV2Lifecycle,
+} from './playit-v2-ipc';
 
 const DEFAULT_STOP_TIMEOUT_MS = 10_000;
 const DEFAULT_FORCE_KILL_TIMEOUT_MS = 5_000;
 const DEFAULT_DETECT_TIMEOUT_MS = 5_000;
+const DEFAULT_DAEMON_START_TIMEOUT_MS = 5_000;
 const MAX_VERSION_OUTPUT_BYTES = 64 * 1024;
 const MAX_LINE_BUFFER_CHARS = 65_536;
 const TRUNCATED_LINE_SUFFIX = ' [TRUNCATED]';
@@ -31,7 +40,7 @@ const PLAYIT_INFRA_SUBDOMAINS = new Set([
 
 const ANSI_ESCAPE_PATTERN = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;?]*[A-Za-z]`, 'g');
 const TUNNEL_ADDRESS_PATTERN =
-  /(?:^|[\s(=>"'[`])((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+(?:gl\.joinmc\.link|gl\.at\.ply\.gg|playit\.gg)(?::\d{1,5})?)(?=$|[\s,.)=>"'[\]`])/g;
+  /(?:^|[\s(=>"'[`])((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+(?:gl\.joinmc\.link|gl\.at\.ply\.gg|tun\.ply\.gg|playit\.gg)(?::\d{1,5})?)(?=$|[\s,.)=>"'[\]`])/g;
 const CONNECTED_MARKER_PATTERN = /\btunnels?\s+(?:running|ready|connected|established)\b/i;
 
 export type PlayitStatus = 'stopped' | 'starting' | 'connected' | 'error';
@@ -80,12 +89,15 @@ export interface PlayitManagerOptions {
   readonly spawn?: PlayitSpawnFn | undefined;
   readonly stopTimeoutMs?: number | undefined;
   readonly forceKillTimeoutMs?: number | undefined;
+  readonly connectSocket?: PlayitSocketConnectFn | undefined;
+  readonly ipcHandshakeTimeoutMs?: number | undefined;
 }
 
 export interface PlayitStartOptions {
   readonly playitPath?: string | undefined;
   readonly secretKey?: string | null | undefined;
   readonly extraArgs?: readonly string[] | undefined;
+  readonly socketPath?: string | undefined;
 }
 
 export interface PlayitUnexpectedExitEvent {
@@ -124,8 +136,8 @@ export function redactSecret(text: string, secretKey?: string | null): string {
 }
 
 /**
- * Extracts a playit.gg tunnel domain (e.g. `*.gl.joinmc.link`, `*.gl.at.ply.gg`, or
- * non-infrastructure `*.playit.gg`) from a log line.
+ * Extracts a playit.gg tunnel domain (e.g. `*.gl.joinmc.link`, `*.gl.at.ply.gg`,
+ * `*.tun.ply.gg`, or non-infrastructure `*.playit.gg`) from a log line.
  */
 function extractTunnelAddress(line: string): string | null {
   const cleaned = line.replace(ANSI_ESCAPE_PATTERN, '');
@@ -188,6 +200,28 @@ function toErrorMessage(error: unknown): string {
 
 function isPlayitV2Version(version: string): boolean {
   return /^(?:playit\s+)?v?2\./i.test(version.trim());
+}
+
+function getErrorCode(error: unknown): string | null {
+  if (typeof error !== 'object' || error === null) {
+    return null;
+  }
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' ? code : null;
+}
+
+function isRetryableDaemonSocketError(error: unknown): boolean {
+  const directCode = getErrorCode(error);
+  if (directCode === 'ENOENT' || directCode === 'ECONNREFUSED') {
+    return true;
+  }
+  if (typeof error === 'object' && error !== null && 'cause' in error) {
+    const causeCode = getErrorCode((error as { cause?: unknown }).cause);
+    if (causeCode === 'ENOENT' || causeCode === 'ECONNREFUSED') {
+      return true;
+    }
+  }
+  return false;
 }
 
 function shouldRetryVersionSubcommand(error: unknown): boolean {
@@ -405,6 +439,8 @@ export class PlayitManager {
   private readonly spawnFn: PlayitSpawnFn;
   private readonly stopTimeoutMs: number;
   private readonly forceKillTimeoutMs: number;
+  private readonly connectSocket: PlayitSocketConnectFn | undefined;
+  private readonly ipcHandshakeTimeoutMs: number | undefined;
 
   private readonly lineListeners = new Set<PlayitLineListener>();
   private readonly statusListeners = new Set<PlayitStatusListener>();
@@ -412,6 +448,7 @@ export class PlayitManager {
   private readonly unexpectedExitListeners = new Set<PlayitUnexpectedExitListener>();
 
   private process: PlayitChildProcess | null = null;
+  private v2Client: PlayitV2IpcClient | null = null;
   private status: PlayitStatus = 'stopped';
   private tunnelAddress: string | null = null;
   private activeSecretKey: string | null = null;
@@ -431,13 +468,22 @@ export class PlayitManager {
       throw new ValidationError('forceKillTimeoutMs must be a positive finite number.');
     }
 
+    if (
+      options.ipcHandshakeTimeoutMs !== undefined &&
+      (!Number.isFinite(options.ipcHandshakeTimeoutMs) || options.ipcHandshakeTimeoutMs <= 0)
+    ) {
+      throw new ValidationError('ipcHandshakeTimeoutMs must be a positive finite number.');
+    }
+
     this.spawnFn = options.spawn ?? (spawn as unknown as PlayitSpawnFn);
     this.stopTimeoutMs = stopTimeoutMs;
     this.forceKillTimeoutMs = forceKillTimeoutMs;
+    this.connectSocket = options.connectSocket;
+    this.ipcHandshakeTimeoutMs = options.ipcHandshakeTimeoutMs;
   }
 
   isRunning(): boolean {
-    return this.process !== null || this.startInProgress;
+    return this.process !== null || this.v2Client !== null || this.startInProgress;
   }
 
   getStatus(): PlayitStatus {
@@ -535,12 +581,13 @@ export class PlayitManager {
         return detection;
       }
 
+      if (isPlayitV2Version(detection.version)) {
+        await this.startV2IpcClient(detection, options, secretKey);
+        return detection;
+      }
+
       const extraArgs = options.extraArgs !== undefined ? [...options.extraArgs] : [];
-      const args = isPlayitV2Version(detection.version)
-        ? ['attach', '--stdout', ...extraArgs]
-        : secretKey !== null
-          ? ['--secret', secretKey, ...extraArgs]
-          : extraArgs;
+      const args = secretKey !== null ? ['--secret', secretKey, ...extraArgs] : extraArgs;
 
       let child: PlayitChildProcess;
       try {
@@ -565,7 +612,7 @@ export class PlayitManager {
       this.attachProcessListeners(child);
       return detection;
     } catch (error) {
-      if (this.process === null) {
+      if (this.process === null && this.v2Client === null) {
         this.activeSecretKey = null;
       }
       throw this.redactError(error, secretKey);
@@ -574,9 +621,292 @@ export class PlayitManager {
     }
   }
 
+  private async startV2IpcClient(
+    detection: PlayitDetectionResult,
+    options: PlayitStartOptions,
+    secretKey: string | null,
+  ): Promise<void> {
+    const explicitSocketPath = options.socketPath?.trim();
+    const socketPath =
+      explicitSocketPath !== undefined && explicitSocketPath.length > 0
+        ? explicitSocketPath
+        : (extractSocketPathArg(options.extraArgs) ?? getDefaultPlayitSocketPath());
+
+    const attemptConnect = async (): Promise<void> => {
+      let initialConnectComplete = false;
+      let initialErrorPendingClose = false;
+      let terminated = false;
+
+      const emitUnexpectedV2Termination = (rawMessage: string, closeNow: boolean): void => {
+        if (terminated) {
+          return;
+        }
+        terminated = true;
+
+        const secretForRedaction = this.activeSecretKey;
+        if (this.v2Client === client) {
+          this.v2Client = null;
+        }
+        this.activeSecretKey = null;
+        this.setTunnelAddress(null);
+        this.setStatus('error');
+
+        if (closeNow) {
+          client.close();
+        } else {
+          initialErrorPendingClose = true;
+        }
+
+        if (this.stopRequested) {
+          return;
+        }
+
+        const event: PlayitUnexpectedExitEvent = {
+          code: null,
+          signal: null,
+          message: redactSecret(rawMessage, secretForRedaction),
+        };
+        for (const listener of [...this.unexpectedExitListeners]) {
+          listener(event);
+        }
+      };
+
+      const handleLifecycle = (lifecycle: PlayitV2Lifecycle): void => {
+        if (this.stopRequested || terminated || this.v2Client !== client) {
+          return;
+        }
+
+        const update = deriveLifecycleUpdate(lifecycle);
+        if (update.status === 'error') {
+          emitUnexpectedV2Termination(
+            update.errorMessage ?? 'playit daemon reported an error.',
+            initialConnectComplete,
+          );
+          return;
+        }
+
+        if (update.status === 'stopped') {
+          this.setTunnelAddress(null);
+          this.setStatus('stopped');
+          return;
+        }
+
+        this.setTunnelAddress(update.address);
+        this.setStatus(update.status);
+      };
+
+      const client = new PlayitV2IpcClient({
+        socketPath,
+        connectSocket: this.connectSocket,
+        handshakeTimeoutMs: this.ipcHandshakeTimeoutMs,
+        secretKey,
+        onLifecycle: handleLifecycle,
+        onLog: (line) => {
+          if (this.stopRequested || terminated || this.v2Client !== client) {
+            return;
+          }
+          const redactedLine = redactSecret(line, this.activeSecretKey);
+          for (const listener of [...this.lineListeners]) {
+            listener(redactedLine, 'stdout');
+          }
+        },
+        onDisconnect: (reason) => {
+          if (this.stopRequested || terminated || this.v2Client !== client) {
+            return;
+          }
+          emitUnexpectedV2Termination(reason, true);
+        },
+        onError: (error) => {
+          if (this.stopRequested || terminated || this.v2Client !== client) {
+            return;
+          }
+          emitUnexpectedV2Termination(`playit daemon IPC error: ${error.message}`, true);
+        },
+      });
+
+      this.v2Client = client;
+
+      try {
+        await client.connect();
+      } catch (error) {
+        if (this.v2Client === client) {
+          this.v2Client = null;
+        }
+        client.close();
+        throw error;
+      }
+
+      initialConnectComplete = true;
+
+      if (this.stopRequested) {
+        if (this.v2Client === client) {
+          this.v2Client = null;
+        }
+        client.close();
+        this.activeSecretKey = null;
+        this.setTunnelAddress(null);
+        this.setStatus('stopped');
+        return;
+      }
+
+      if (initialErrorPendingClose) {
+        client.close();
+      }
+    };
+
+    try {
+      await attemptConnect();
+      return;
+    } catch (firstError) {
+      if (this.stopRequested) {
+        this.v2Client = null;
+        this.activeSecretKey = null;
+        this.setTunnelAddress(null);
+        this.setStatus('stopped');
+        return;
+      }
+
+      if (isRetryableDaemonSocketError(firstError)) {
+        const daemonStarted = await this.runPlayitDaemonStart(detection.binaryPath);
+        if (this.stopRequested) {
+          this.v2Client = null;
+          this.activeSecretKey = null;
+          this.setTunnelAddress(null);
+          this.setStatus('stopped');
+          return;
+        }
+
+        if (daemonStarted) {
+          try {
+            await attemptConnect();
+            return;
+          } catch (retryError) {
+            if (this.stopRequested) {
+              this.v2Client = null;
+              this.activeSecretKey = null;
+              this.setTunnelAddress(null);
+              this.setStatus('stopped');
+              return;
+            }
+            this.throwV2StartFailed(socketPath, retryError, secretKey);
+          }
+        }
+      }
+
+      this.throwV2StartFailed(socketPath, firstError, secretKey);
+    }
+  }
+
+  private throwV2StartFailed(socketPath: string, error: unknown, secretKey: string | null): never {
+    this.v2Client = null;
+    this.activeSecretKey = null;
+    this.setTunnelAddress(null);
+    this.setStatus('error');
+
+    const startError = new WorldPassError(
+      'PROCESS_START_FAILED',
+      redactSecret(
+        `Failed to connect to playit v2 daemon at ${socketPath}: ${toErrorMessage(error)}. Ensure the playit daemon is running ("playit start") and accessible.`,
+        secretKey,
+      ),
+    );
+    if (startError.stack !== undefined) {
+      startError.stack = redactSecret(startError.stack, secretKey);
+    }
+    throw startError;
+  }
+
+  private async runPlayitDaemonStart(binaryPath: string): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      let child: PlayitChildProcess;
+      try {
+        child = this.spawnFn(binaryPath, ['start'], {
+          shell: false,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch {
+        resolve(false);
+        return;
+      }
+
+      let settled = false;
+      let stdoutEnded = child.stdout === null;
+      let stderrEnded = child.stderr === null;
+
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        child.removeListener('error', onError);
+        child.removeListener('close', onClose);
+        child.removeListener('exit', onExit);
+        child.stdout?.removeListener('end', onStdoutEnd);
+        child.stderr?.removeListener('end', onStderrEnd);
+      };
+
+      const finish = (success: boolean): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(success);
+      };
+
+      const onStdoutEnd = (): void => {
+        stdoutEnded = true;
+      };
+
+      const onStderrEnd = (): void => {
+        stderrEnded = true;
+      };
+
+      const onClose = (code: number | null, signal: NodeJS.Signals | null): void => {
+        finish(code === 0 && signal === null);
+      };
+
+      const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+        queueMicrotask(() => {
+          if (!settled && stdoutEnded && stderrEnded) {
+            finish(code === 0 && signal === null);
+          }
+        });
+      };
+
+      const onError = (): void => {
+        finish(false);
+      };
+
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Ignore kill errors for already-exited processes.
+        }
+        finish(false);
+      }, DEFAULT_DAEMON_START_TIMEOUT_MS);
+
+      child.stdout?.resume();
+      child.stderr?.resume();
+      child.stdout?.once('end', onStdoutEnd);
+      child.stderr?.once('end', onStderrEnd);
+      child.once('error', onError);
+      child.once('close', onClose);
+      child.once('exit', onExit);
+    });
+  }
+
   private async performStop(): Promise<void> {
     if (this.activeStartPromise !== null) {
       await this.activeStartPromise.catch(() => undefined);
+    }
+
+    if (this.v2Client !== null) {
+      const client = this.v2Client;
+      this.v2Client = null;
+      client.close();
+      this.activeSecretKey = null;
+      this.setTunnelAddress(null);
+      this.setStatus('stopped');
+      return;
     }
 
     const child = this.process;

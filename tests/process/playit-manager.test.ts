@@ -13,6 +13,7 @@ import {
   type PlayitStatus,
   type PlayitUnexpectedExitEvent,
 } from '../../src/main/process/playit-manager';
+import type { PlayitIpcSocket, PlayitSocketConnectFn } from '../../src/main/process/playit-v2-ipc';
 
 class MockChildProcess extends EventEmitter implements PlayitChildProcess {
   readonly stdout = new PassThrough();
@@ -899,5 +900,543 @@ describe('PlayitManager', () => {
       expect(manager.isRunning()).toBe(false);
       expect(manager.getStatus()).toBe('stopped');
     });
+
+    it('extracts *.tun.ply.gg tunnel addresses in legacy stdout parser', async () => {
+      let runProc: MockChildProcess | undefined;
+      const spawnFn: PlayitSpawnFn = (_command, args) => {
+        if (args[0] === '--version') {
+          return createVersionSuccessProc('playit 0.15.26\n');
+        }
+        runProc = new MockChildProcess();
+        return runProc;
+      };
+
+      const manager = new PlayitManager({ spawn: spawnFn });
+      await manager.start();
+
+      runProc?.stdout.write('tunnel ready: lotion-trickster.tun.ply.gg => 127.0.0.1:25565\n');
+      expect(manager.getStatus()).toBe('connected');
+      expect(manager.getTunnelAddress()).toBe('lotion-trickster.tun.ply.gg');
+
+      const stopPromise = manager.stop();
+      runProc?.emitClose(0, 'SIGTERM');
+      await stopPromise;
+    });
+  });
+});
+
+class MockIpcSocket extends EventEmitter implements PlayitIpcSocket {
+  destroyed = false;
+  ended = false;
+  readonly written: string[] = [];
+
+  write(data: string | Uint8Array): boolean {
+    const text = typeof data === 'string' ? data : Buffer.from(data).toString('utf8');
+    this.written.push(text);
+    this.emit('mock:write', text);
+    return true;
+  }
+
+  end(): this {
+    this.ended = true;
+    return this;
+  }
+
+  destroy(): this {
+    this.destroyed = true;
+    return this;
+  }
+
+  sendFrame(frame: Record<string, unknown>): void {
+    this.emit('data', `${JSON.stringify(frame)}\n`);
+  }
+}
+
+function createV2DetectSpawnFn(
+  onExtraSpawn?: (
+    command: string,
+    args: readonly string[],
+    options: SpawnOptions,
+  ) => PlayitChildProcess,
+): PlayitSpawnFn {
+  return (command, args, options) => {
+    if (args[0] === '--version') {
+      const proc = new MockChildProcess();
+      queueMicrotask(() => {
+        proc.stderr.write("error: unexpected argument '--version' found\n");
+        proc.emitClose(2, null);
+      });
+      return proc;
+    }
+    if (args[0] === 'version') {
+      return createVersionSuccessProc('2.1.1\n');
+    }
+    if (onExtraSpawn !== undefined) {
+      return onExtraSpawn(command, args, options);
+    }
+    throw new Error(`Unexpected spawn in v2 test: ${command} ${args.join(' ')}`);
+  };
+}
+
+function wireStandardHandshake(socket: MockIpcSocket, snapshot: Record<string, unknown>): void {
+  socket.on('mock:write', (payload: string) => {
+    const parsed = JSON.parse(payload.trim()) as {
+      request_id?: number;
+      request?: { type?: string };
+    };
+    if (parsed.request?.type === 'subscribe') {
+      queueMicrotask(() => {
+        socket.sendFrame({
+          message_kind: 'response',
+          data: {
+            request_id: parsed.request_id ?? 1,
+            response: {
+              type: 'subscribe',
+              data: { snapshot },
+            },
+          },
+        });
+      });
+    }
+  });
+
+  queueMicrotask(() => {
+    socket.sendFrame({
+      message_kind: 'hello',
+      data: {
+        protocol: { ipc_version: 3 },
+        version: '2.1.1',
+      },
+    });
+  });
+}
+
+describe('PlayitManager (playit v2.x IPC v3)', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('validates ipcHandshakeTimeoutMs in constructor', () => {
+    expect(() => new PlayitManager({ ipcHandshakeTimeoutMs: 0 })).toThrow(ValidationError);
+    expect(() => new PlayitManager({ ipcHandshakeTimeoutMs: -10 })).toThrow(ValidationError);
+    expect(() => new PlayitManager({ ipcHandshakeTimeoutMs: Number.NaN })).toThrow(ValidationError);
+  });
+
+  it('transitions starting -> connected and extracts display_address from subscribe snapshot', async () => {
+    const connectedPaths: string[] = [];
+    let activeSocket: MockIpcSocket | undefined;
+    const connectSocket: PlayitSocketConnectFn = (socketPath) => {
+      connectedPaths.push(socketPath);
+      activeSocket = new MockIpcSocket();
+      wireStandardHandshake(activeSocket, {
+        status: { phase: 'running', has_secret: true, version: '2.1.1' },
+        lifecycle: {
+          state: 'running',
+          data: {
+            tunnels: [
+              {
+                id: 'tun-1',
+                display_address: 'lotion-trickster.tun.ply.gg',
+                destination: '127.0.0.1:25565',
+                is_disabled: false,
+              },
+            ],
+          },
+        },
+      });
+      return activeSocket;
+    };
+
+    const manager = new PlayitManager({
+      spawn: createV2DetectSpawnFn(),
+      connectSocket,
+    });
+    const statuses: PlayitStatus[] = [];
+    const addresses: Array<string | null> = [];
+    manager.onStatusChange((status) => statuses.push(status));
+    manager.onTunnelAddressChange((address) => addresses.push(address));
+
+    const detection = await manager.start({
+      playitPath: '/opt/homebrew/bin/playit',
+      socketPath: '/tmp/test-playitd.sock',
+    });
+
+    expect(detection).toEqual({
+      binaryPath: '/opt/homebrew/bin/playit',
+      version: '2.1.1',
+    });
+    expect(connectedPaths).toEqual(['/tmp/test-playitd.sock']);
+    expect(manager.isRunning()).toBe(true);
+    expect(manager.getStatus()).toBe('connected');
+    expect(manager.getTunnelAddress()).toBe('lotion-trickster.tun.ply.gg');
+    expect(statuses).toEqual(['starting', 'connected']);
+    expect(addresses).toEqual(['lotion-trickster.tun.ply.gg']);
+
+    await manager.stop();
+    expect(activeSocket?.destroyed).toBe(true);
+  });
+
+  it('updates tunnelAddress and fires onTunnelAddressChange on live lifecycle events', async () => {
+    let activeSocket: MockIpcSocket | undefined;
+    const connectSocket: PlayitSocketConnectFn = () => {
+      activeSocket = new MockIpcSocket();
+      wireStandardHandshake(activeSocket, {
+        status: { phase: 'starting', has_secret: true },
+        lifecycle: { state: 'starting' },
+      });
+      return activeSocket;
+    };
+
+    const manager = new PlayitManager({
+      spawn: createV2DetectSpawnFn(),
+      connectSocket,
+    });
+    const addresses: Array<string | null> = [];
+    const statuses: PlayitStatus[] = [];
+    manager.onTunnelAddressChange((address) => addresses.push(address));
+    manager.onStatusChange((status) => statuses.push(status));
+
+    await manager.start({ extraArgs: ['--socket-path', '/tmp/custom-arg.sock'] });
+    expect(manager.getStatus()).toBe('starting');
+    expect(manager.getTunnelAddress()).toBeNull();
+
+    activeSocket?.sendFrame({
+      message_kind: 'event',
+      data: {
+        event: {
+          type: 'lifecycle',
+          data: {
+            state: 'running',
+            data: {
+              tunnels: [
+                {
+                  id: 'tun-1',
+                  display_address: 'lotion-trickster.tun.ply.gg',
+                  destination: '127.0.0.1:25565',
+                  is_disabled: false,
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+
+    expect(manager.getStatus()).toBe('connected');
+    expect(manager.getTunnelAddress()).toBe('lotion-trickster.tun.ply.gg');
+
+    activeSocket?.sendFrame({
+      message_kind: 'event',
+      data: {
+        event: {
+          type: 'lifecycle',
+          data: {
+            state: 'running',
+            data: {
+              tunnels: [
+                {
+                  id: 'tun-2',
+                  display_address: 'new-realm.tun.ply.gg',
+                  destination: '127.0.0.1:25565',
+                  is_disabled: false,
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+
+    expect(manager.getTunnelAddress()).toBe('new-realm.tun.ply.gg');
+    expect(addresses).toEqual(['lotion-trickster.tun.ply.gg', 'new-realm.tun.ply.gg']);
+    expect(statuses).toEqual(['starting', 'connected']);
+
+    await manager.stop();
+  });
+
+  it('relays log events via onLine with secret redaction', async () => {
+    let activeSocket: MockIpcSocket | undefined;
+    const connectSocket: PlayitSocketConnectFn = () => {
+      activeSocket = new MockIpcSocket();
+      wireStandardHandshake(activeSocket, {
+        status: { phase: 'running', has_secret: true },
+        lifecycle: {
+          state: 'running',
+          data: { tunnels: [] },
+        },
+      });
+      return activeSocket;
+    };
+
+    const manager = new PlayitManager({
+      spawn: createV2DetectSpawnFn(),
+      connectSocket,
+    });
+    const received: Array<{ line: string; stream: PlayitLogStream }> = [];
+    manager.onLine((line, stream) => received.push({ line, stream }));
+
+    const secret = 'v2-super-secret-token';
+    await manager.start({ secretKey: secret, socketPath: '/tmp/playitd.sock' });
+
+    activeSocket?.sendFrame({
+      message_kind: 'event',
+      data: {
+        event: {
+          type: 'log',
+          data: {
+            level: 'info',
+            target: 'playit_agent',
+            message: `authenticated with key=${secret}`,
+          },
+        },
+      },
+    });
+
+    expect(received).toEqual([
+      { line: '[INFO] playit_agent: authenticated with key=[REDACTED]', stream: 'stdout' },
+    ]);
+
+    await manager.stop();
+  });
+
+  it('stop() cleanly closes IPC client, clears tunnelAddress, sets stopped, and does not emit onUnexpectedExit', async () => {
+    let activeSocket: MockIpcSocket | undefined;
+    const connectSocket: PlayitSocketConnectFn = () => {
+      activeSocket = new MockIpcSocket();
+      wireStandardHandshake(activeSocket, {
+        status: { phase: 'running', has_secret: true },
+        lifecycle: {
+          state: 'running',
+          data: {
+            tunnels: [
+              {
+                id: 'tun-1',
+                display_address: 'lotion-trickster.tun.ply.gg',
+                destination: '127.0.0.1:25565',
+                is_disabled: false,
+              },
+            ],
+          },
+        },
+      });
+      return activeSocket;
+    };
+
+    const manager = new PlayitManager({
+      spawn: createV2DetectSpawnFn(),
+      connectSocket,
+    });
+    const unexpectedExits: PlayitUnexpectedExitEvent[] = [];
+    const addresses: Array<string | null> = [];
+    manager.onUnexpectedExit((event) => unexpectedExits.push(event));
+    manager.onTunnelAddressChange((address) => addresses.push(address));
+
+    await manager.start({ socketPath: '/tmp/playitd.sock' });
+    expect(manager.isRunning()).toBe(true);
+    expect(manager.getTunnelAddress()).toBe('lotion-trickster.tun.ply.gg');
+
+    await manager.stop();
+    // Even if socket emits close after client.close(), no unexpected exit should fire.
+    activeSocket?.emit('close', false);
+
+    expect(activeSocket?.ended).toBe(true);
+    expect(activeSocket?.destroyed).toBe(true);
+    expect(manager.isRunning()).toBe(false);
+    expect(manager.getStatus()).toBe('stopped');
+    expect(manager.getTunnelAddress()).toBeNull();
+    expect(addresses).toEqual(['lotion-trickster.tun.ply.gg', null]);
+    expect(unexpectedExits).toEqual([]);
+  });
+
+  it('transitions to error and fires redacted onUnexpectedExit on daemon error lifecycle (initial snapshot and live)', async () => {
+    const secret = 'invalid-secret-xyz';
+
+    // Case 1: Initial snapshot already in has_invalid_secret state
+    let initialSocket: MockIpcSocket | undefined;
+    const manager1 = new PlayitManager({
+      spawn: createV2DetectSpawnFn(),
+      connectSocket: () => {
+        initialSocket = new MockIpcSocket();
+        wireStandardHandshake(initialSocket, {
+          status: { phase: 'error', has_secret: true },
+          lifecycle: {
+            state: 'has_invalid_secret',
+            data: { code: 'invalid_secret', message: `rejected secret ${secret}` },
+          },
+        });
+        return initialSocket;
+      },
+    });
+    const exits1: PlayitUnexpectedExitEvent[] = [];
+    manager1.onUnexpectedExit((event) => exits1.push(event));
+
+    await manager1.start({ secretKey: secret, socketPath: '/tmp/playitd.sock' });
+    expect(manager1.isRunning()).toBe(false);
+    expect(manager1.getStatus()).toBe('error');
+    expect(manager1.getTunnelAddress()).toBeNull();
+    expect(initialSocket?.destroyed).toBe(true);
+    expect(exits1).toHaveLength(1);
+    expect(exits1[0]?.code).toBeNull();
+    expect(exits1[0]?.signal).toBeNull();
+    expect(exits1[0]?.message).toContain('[REDACTED]');
+    expect(exits1[0]?.message).not.toContain(secret);
+
+    // Case 2: Live error lifecycle event after connected
+    let liveSocket: MockIpcSocket | undefined;
+    const manager2 = new PlayitManager({
+      spawn: createV2DetectSpawnFn(),
+      connectSocket: () => {
+        liveSocket = new MockIpcSocket();
+        wireStandardHandshake(liveSocket, {
+          status: { phase: 'running', has_secret: true },
+          lifecycle: {
+            state: 'running',
+            data: {
+              tunnels: [
+                {
+                  id: 'tun-1',
+                  display_address: 'lotion-trickster.tun.ply.gg',
+                  destination: '127.0.0.1:25565',
+                  is_disabled: false,
+                },
+              ],
+            },
+          },
+        });
+        return liveSocket;
+      },
+    });
+    const exits2: PlayitUnexpectedExitEvent[] = [];
+    manager2.onUnexpectedExit((event) => exits2.push(event));
+
+    await manager2.start({ secretKey: secret, socketPath: '/tmp/playitd.sock' });
+    expect(manager2.getStatus()).toBe('connected');
+
+    liveSocket?.sendFrame({
+      message_kind: 'event',
+      data: {
+        event: {
+          type: 'lifecycle',
+          data: {
+            state: 'error',
+            data: { code: 'fatal', message: `daemon crashed with ${secret}` },
+          },
+        },
+      },
+    });
+
+    expect(manager2.isRunning()).toBe(false);
+    expect(manager2.getStatus()).toBe('error');
+    expect(manager2.getTunnelAddress()).toBeNull();
+    expect(liveSocket?.destroyed).toBe(true);
+    expect(exits2).toHaveLength(1);
+    expect(exits2[0]?.message).toBe('daemon crashed with [REDACTED]');
+  });
+
+  it('transitions to error and fires onUnexpectedExit on unexpected socket disconnect', async () => {
+    let activeSocket: MockIpcSocket | undefined;
+    const manager = new PlayitManager({
+      spawn: createV2DetectSpawnFn(),
+      connectSocket: () => {
+        activeSocket = new MockIpcSocket();
+        wireStandardHandshake(activeSocket, {
+          status: { phase: 'running', has_secret: true },
+          lifecycle: {
+            state: 'running',
+            data: {
+              tunnels: [
+                {
+                  id: 'tun-1',
+                  display_address: 'lotion-trickster.tun.ply.gg',
+                  destination: '127.0.0.1:25565',
+                  is_disabled: false,
+                },
+              ],
+            },
+          },
+        });
+        return activeSocket;
+      },
+    });
+    const unexpectedExits: PlayitUnexpectedExitEvent[] = [];
+    manager.onUnexpectedExit((event) => unexpectedExits.push(event));
+
+    await manager.start({ socketPath: '/tmp/playitd.sock' });
+    expect(manager.getStatus()).toBe('connected');
+
+    activeSocket?.emit('close', false);
+
+    expect(manager.isRunning()).toBe(false);
+    expect(manager.getStatus()).toBe('error');
+    expect(manager.getTunnelAddress()).toBeNull();
+    expect(unexpectedExits).toHaveLength(1);
+    expect(unexpectedExits[0]?.code).toBeNull();
+    expect(unexpectedExits[0]?.signal).toBeNull();
+    expect(unexpectedExits[0]?.message).toMatch(/closed unexpectedly/i);
+  });
+
+  it('auto-starts daemon via "playit start" on ENOENT and retries socket connection', async () => {
+    const startCalls: Array<{ command: string; args: readonly string[]; options: SpawnOptions }> =
+      [];
+    let connectAttempts = 0;
+
+    const spawnFn = createV2DetectSpawnFn((command, args, options) => {
+      startCalls.push({ command, args, options });
+      const proc = new MockChildProcess();
+      queueMicrotask(() => {
+        proc.stdout.write('playit daemon started\n');
+        proc.emitClose(0, null);
+      });
+      return proc;
+    });
+
+    const connectSocket: PlayitSocketConnectFn = () => {
+      connectAttempts += 1;
+      const socket = new MockIpcSocket();
+      if (connectAttempts === 1) {
+        queueMicrotask(() => {
+          const err = new Error('connect ENOENT /tmp/playitd.sock') as NodeJS.ErrnoException;
+          err.code = 'ENOENT';
+          socket.emit('error', err);
+        });
+        return socket;
+      }
+
+      wireStandardHandshake(socket, {
+        status: { phase: 'running', has_secret: true },
+        lifecycle: {
+          state: 'running',
+          data: {
+            tunnels: [
+              {
+                id: 'tun-1',
+                display_address: 'lotion-trickster.tun.ply.gg',
+                destination: '127.0.0.1:25565',
+                is_disabled: false,
+              },
+            ],
+          },
+        },
+      });
+      return socket;
+    };
+
+    const manager = new PlayitManager({ spawn: spawnFn, connectSocket });
+    await manager.start({
+      playitPath: '/opt/homebrew/bin/playit',
+      socketPath: '/tmp/playitd.sock',
+    });
+
+    expect(connectAttempts).toBe(2);
+    expect(startCalls).toHaveLength(1);
+    expect(startCalls[0]?.command).toBe('/opt/homebrew/bin/playit');
+    expect(startCalls[0]?.args).toEqual(['start']);
+    expect(startCalls[0]?.options.shell).toBe(false);
+    expect(startCalls[0]?.options.stdio).toEqual(['ignore', 'pipe', 'pipe']);
+    expect(manager.isRunning()).toBe(true);
+    expect(manager.getStatus()).toBe('connected');
+    expect(manager.getTunnelAddress()).toBe('lotion-trickster.tun.ply.gg');
+
+    await manager.stop();
   });
 });
