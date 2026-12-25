@@ -48,6 +48,8 @@ export interface MockWorldPassHandle {
     readonly configSaveConfig: Mock;
     readonly configPickDirectory: Mock;
     readonly configPickFile: Mock;
+    readonly updatesCheck: Mock;
+    readonly updatesOpenDownload: Mock;
   };
 }
 
@@ -133,6 +135,22 @@ export function createMockWorldPass(options?: {
   const configPickDirectory = vi.fn().mockResolvedValue({ ok: true, data: null });
   const configPickFile = vi.fn().mockResolvedValue({ ok: true, data: null });
 
+  const updatesCheck = vi.fn().mockResolvedValue({
+    ok: true,
+    data: {
+      currentVersion: '0.1.0',
+      latestVersion: '0.1.0',
+      updateAvailable: false,
+      releaseUrl: 'https://github.com/kaushik/worldpass/releases/tag/v0.1.0',
+      downloadUrl: null,
+      assetName: null,
+      releaseNotes: null,
+      publishedAt: null,
+      checkedAt: '2026-12-25T12:00:00.000Z',
+    },
+  });
+  const updatesOpenDownload = vi.fn().mockResolvedValue({ ok: true, data: undefined });
+
   const api: WorldPassApi = {
     state: {
       get: stateGet,
@@ -186,6 +204,10 @@ export function createMockWorldPass(options?: {
       pickDirectory: configPickDirectory,
       pickFile: configPickFile,
     },
+    updates: {
+      check: updatesCheck,
+      openDownload: updatesOpenDownload,
+    },
   };
 
   Object.defineProperty(window, 'worldpass', {
@@ -236,6 +258,8 @@ export function createMockWorldPass(options?: {
       configSaveConfig,
       configPickDirectory,
       configPickFile,
+      updatesCheck,
+      updatesOpenDownload,
     },
   };
 }

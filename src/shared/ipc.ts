@@ -192,6 +192,18 @@ export interface IpcExportInviteResult {
   readonly inviteCode: string;
 }
 
+export interface IpcUpdateInfo {
+  readonly currentVersion: string;
+  readonly latestVersion: string;
+  readonly updateAvailable: boolean;
+  readonly releaseUrl: string;
+  readonly downloadUrl: string | null;
+  readonly assetName: string | null;
+  readonly releaseNotes: string | null;
+  readonly publishedAt: string | null;
+  readonly checkedAt: string;
+}
+
 // ---------------------------------------------------------------------------
 // Request Payload Zod Schemas
 // ---------------------------------------------------------------------------
@@ -359,6 +371,12 @@ export const DialogPickFileRequestSchema = z
   .strict()
   .optional();
 
+export const UpdatesOpenDownloadRequestSchema = z
+  .object({
+    url: z.string().url().max(2048),
+  })
+  .strict();
+
 // ---------------------------------------------------------------------------
 // Inferred Request Types
 // ---------------------------------------------------------------------------
@@ -385,6 +403,8 @@ export type WorldsExportInviteRequest = z.infer<typeof WorldsExportInviteRequest
 export type DialogFileFilter = z.infer<typeof DialogFileFilterSchema>;
 export type DialogPickDirectoryRequest = z.infer<typeof DialogPickDirectoryRequestSchema>;
 export type DialogPickFileRequest = z.infer<typeof DialogPickFileRequestSchema>;
+
+export type UpdatesOpenDownloadRequest = z.infer<typeof UpdatesOpenDownloadRequestSchema>;
 
 // ---------------------------------------------------------------------------
 // Preload Renderer API Contract (`window.worldpass`)
@@ -433,6 +453,10 @@ export interface WorldPassApi {
     saveConfig(config: LocalConfig): Promise<IpcResult<LocalConfig>>;
     pickDirectory(request?: DialogPickDirectoryRequest): Promise<IpcResult<string | null>>;
     pickFile(request?: DialogPickFileRequest): Promise<IpcResult<string | null>>;
+  };
+  readonly updates: {
+    check(): Promise<IpcResult<IpcUpdateInfo>>;
+    openDownload(request: UpdatesOpenDownloadRequest): Promise<IpcResult<void>>;
   };
 }
 

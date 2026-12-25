@@ -25,6 +25,7 @@ import type {
   IpcImportedWorldResult,
   IpcRestoreSnapshotResult,
   IpcResult,
+  IpcUpdateInfo,
   IpcUploadSnapshotResult,
   LocalConfig,
   SnapshotEntry,
@@ -33,6 +34,7 @@ import type {
   SnapshotsRestoreRequest,
   SnapshotsSetPinnedRequest,
   SnapshotsUpdateNoteRequest,
+  UpdatesOpenDownloadRequest,
   WorldPassApi,
   WorldsExportInviteRequest,
   WorldsImportInviteRequest,
@@ -185,6 +187,17 @@ const worldpassApi: WorldPassApi = {
     pickFile(request?: DialogPickFileRequest): Promise<IpcResult<string | null>> {
       return ipcRenderer.invoke(IPC_CHANNELS.dialogPickFile, request) as Promise<
         IpcResult<string | null>
+      >;
+    },
+  },
+
+  updates: {
+    check(): Promise<IpcResult<IpcUpdateInfo>> {
+      return ipcRenderer.invoke(IPC_CHANNELS.updatesCheck) as Promise<IpcResult<IpcUpdateInfo>>;
+    },
+    openDownload(request: UpdatesOpenDownloadRequest): Promise<IpcResult<void>> {
+      return ipcRenderer.invoke(IPC_CHANNELS.updatesOpenDownload, request) as Promise<
+        IpcResult<void>
       >;
     },
   },

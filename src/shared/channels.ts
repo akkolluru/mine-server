@@ -41,6 +41,10 @@ export const IPC_CHANNELS = {
   worldsExportInvite: 'worlds:exportInvite',
   dialogPickDirectory: 'dialog:pickDirectory',
   dialogPickFile: 'dialog:pickFile',
+
+  // Updates
+  updatesCheck: 'updates:check',
+  updatesOpenDownload: 'updates:openDownload',
 } as const;
 
 export type IpcChannelName = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];
