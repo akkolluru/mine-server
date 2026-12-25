@@ -23,6 +23,9 @@ files:
   - '!electron.vite.config.ts'
   - '!electron-builder.yml'
   - '!README.md'
+  - '!.env*'
+  - '!cloudflare.md'
+  - '!.github/**'
 win:
   target:
     - target: nsis
@@ -50,5 +53,17 @@ linux:
 mac:
   identity: null
   icon: build/icon.png
+  category: public.app-category.utilities
   target:
-    - dir
+    - target: dmg
+      arch:
+        - arm64
+dmg:
+  title: WorldPass
+  contents:
+    - x: 130
+      y: 220
+    - x: 410
+      y: 220
+      type: link
+      path: /Applications
