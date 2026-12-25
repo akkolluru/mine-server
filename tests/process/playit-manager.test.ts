@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isWorldPassError, ValidationError } from '../../src/shared/errors';
 import {
   detectPlayit,
+  getDefaultPlayitFallbackPaths,
   PlayitManager,
   redactSecret,
   type PlayitChildProcess,
@@ -220,6 +221,104 @@ describe('detectPlayit', () => {
     await expectation;
     expect(procs[0]?.killSignals).toContain('SIGKILL');
     vi.useRealTimers();
+  });
+
+  it('falls back to platform install locations when "playit" is missing from PATH (e.g. macOS GUI launch)', async () => {
+    const calls: Array<{ command: string; args: readonly string[] }> = [];
+    const spawnFn: PlayitSpawnFn = (command, args) => {
+      calls.push({ command, args });
+      if (command === '/usr/local/bin/playit') {
+        if (args[0] === '--version') {
+          const proc = new MockChildProcess();
+          queueMicrotask(() => {
+            proc.stderr.write("error: unexpected argument '--version' found\n");
+            proc.emitClose(2, null);
+          });
+          return proc;
+        }
+        return createVersionSuccessProc('2.1.1\n');
+      }
+      return createVersionErrorProc(createEnoentError(command));
+    };
+
+    const result = await detectPlayit(undefined, {
+      spawn: spawnFn,
+      platform: 'darwin',
+      homeDir: '/Users/alice',
+    });
+
+    expect(result).toEqual({
+      binaryPath: '/usr/local/bin/playit',
+      version: '2.1.1',
+    });
+    expect(calls).toEqual([
+      { command: 'playit', args: ['--version'] },
+      { command: '/opt/homebrew/bin/playit', args: ['--version'] },
+      { command: '/usr/local/bin/playit', args: ['--version'] },
+      { command: '/usr/local/bin/playit', args: ['version'] },
+    ]);
+  });
+
+  it('deduplicates configured playitPath against fallback paths when probing', async () => {
+    const calls: string[] = [];
+    const spawnFn: PlayitSpawnFn = (command) => {
+      calls.push(command);
+      return createVersionErrorProc(createEnoentError(command));
+    };
+
+    await expect(
+      detectPlayit('/opt/homebrew/bin/playit', {
+        spawn: spawnFn,
+        platform: 'darwin',
+        homeDir: '/Users/alice',
+      }),
+    ).rejects.toMatchObject({ code: 'PLAYIT_NOT_FOUND' });
+
+    expect(calls).toEqual([
+      '/opt/homebrew/bin/playit',
+      'playit',
+      '/usr/local/bin/playit',
+      '/Users/alice/.local/bin/playit',
+      '/Users/alice/bin/playit',
+    ]);
+  });
+
+  it('returns standard platform fallback paths for darwin, linux, and win32', () => {
+    expect(getDefaultPlayitFallbackPaths('darwin', {}, '/Users/alice')).toEqual([
+      '/opt/homebrew/bin/playit',
+      '/usr/local/bin/playit',
+      '/Users/alice/.local/bin/playit',
+      '/Users/alice/bin/playit',
+    ]);
+
+    expect(getDefaultPlayitFallbackPaths('linux', {}, '/home/alice')).toEqual([
+      '/usr/local/bin/playit',
+      '/usr/bin/playit',
+      '/snap/bin/playit',
+      '/home/alice/.local/bin/playit',
+      '/home/alice/bin/playit',
+    ]);
+
+    expect(
+      getDefaultPlayitFallbackPaths(
+        'win32',
+        {
+          LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local',
+          ProgramFiles: 'C:\\Program Files',
+          'ProgramFiles(x86)': 'C:\\Program Files (x86)',
+          ProgramData: 'C:\\ProgramData',
+          USERPROFILE: 'C:\\Users\\alice',
+        },
+        'C:\\Users\\alice',
+      ),
+    ).toEqual([
+      'C:\\Users\\alice\\AppData\\Local\\Programs\\playit_gg\\bin\\playit.exe',
+      'C:\\Program Files\\playit_gg\\bin\\playit.exe',
+      'C:\\Program Files\\playit_gg\\playit.exe',
+      'C:\\Program Files (x86)\\playit_gg\\bin\\playit.exe',
+      'C:\\ProgramData\\chocolatey\\bin\\playit.exe',
+      'C:\\Users\\alice\\scoop\\shims\\playit.exe',
+    ]);
   });
 });
 

@@ -4,6 +4,8 @@
  */
 
 import { spawn, type SpawnOptions } from 'node:child_process';
+import { homedir } from 'node:os';
+import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { ValidationError, WorldPassError } from '../../shared/errors';
@@ -83,6 +85,11 @@ export interface PlayitDetectionResult {
 export interface DetectPlayitOptions {
   readonly spawn?: PlayitSpawnFn | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly platform?: NodeJS.Platform | undefined;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+  readonly homeDir?: string | undefined;
+  readonly fallbackPaths?: readonly string[] | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface PlayitManagerOptions {
@@ -167,6 +174,80 @@ function buildCandidates(playitPath?: string): string[] {
     return [trimmed, 'playit'];
   }
   return ['playit'];
+}
+
+/**
+ * Returns well-known OS install locations for the `playit` CLI binary.
+ * Used as a fallback when GUI-launched Electron apps have a minimal `PATH`
+ * (e.g. macOS Finder launches omitting `/usr/local/bin` and `/opt/homebrew/bin`).
+ */
+export function getDefaultPlayitFallbackPaths(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = homedir(),
+): string[] {
+  const trimmedHome = homeDir.trim();
+  const candidates: string[] = [];
+
+  const addIfNonEmpty = (candidate: string | undefined): void => {
+    if (candidate === undefined) {
+      return;
+    }
+    const trimmed = candidate.trim();
+    if (trimmed.length === 0 || candidates.includes(trimmed)) {
+      return;
+    }
+    candidates.push(trimmed);
+  };
+
+  if (platform === 'darwin') {
+    addIfNonEmpty('/opt/homebrew/bin/playit');
+    addIfNonEmpty('/usr/local/bin/playit');
+    if (trimmedHome.length > 0) {
+      addIfNonEmpty(path.posix.join(trimmedHome, '.local', 'bin', 'playit'));
+      addIfNonEmpty(path.posix.join(trimmedHome, 'bin', 'playit'));
+    }
+    return candidates;
+  }
+
+  if (platform === 'linux') {
+    addIfNonEmpty('/usr/local/bin/playit');
+    addIfNonEmpty('/usr/bin/playit');
+    addIfNonEmpty('/snap/bin/playit');
+    if (trimmedHome.length > 0) {
+      addIfNonEmpty(path.posix.join(trimmedHome, '.local', 'bin', 'playit'));
+      addIfNonEmpty(path.posix.join(trimmedHome, 'bin', 'playit'));
+    }
+    return candidates;
+  }
+
+  if (platform === 'win32') {
+    const localAppData = env['LOCALAPPDATA']?.trim();
+    const programFiles = env['ProgramFiles']?.trim();
+    const programFilesX86 = env['ProgramFiles(x86)']?.trim();
+    const programData = env['ProgramData']?.trim();
+    const userProfile = env['USERPROFILE']?.trim() || trimmedHome;
+
+    if (localAppData !== undefined && localAppData.length > 0) {
+      addIfNonEmpty(path.win32.join(localAppData, 'Programs', 'playit_gg', 'bin', 'playit.exe'));
+    }
+    if (programFiles !== undefined && programFiles.length > 0) {
+      addIfNonEmpty(path.win32.join(programFiles, 'playit_gg', 'bin', 'playit.exe'));
+      addIfNonEmpty(path.win32.join(programFiles, 'playit_gg', 'playit.exe'));
+    }
+    if (programFilesX86 !== undefined && programFilesX86.length > 0) {
+      addIfNonEmpty(path.win32.join(programFilesX86, 'playit_gg', 'bin', 'playit.exe'));
+    }
+    if (programData !== undefined && programData.length > 0) {
+      addIfNonEmpty(path.win32.join(programData, 'chocolatey', 'bin', 'playit.exe'));
+    }
+    if (userProfile.length > 0) {
+      addIfNonEmpty(path.win32.join(userProfile, 'scoop', 'shims', 'playit.exe'));
+    }
+    return candidates;
+  }
+
+  return candidates;
 }
 
 function normalizeSecretKey(secretKey?: string | null): string | null {
@@ -389,9 +470,25 @@ async function probeBinary(
   });
 }
 
+async function probeCandidateWithVersionFallback(
+  candidate: string,
+  spawnFn: PlayitSpawnFn,
+  timeoutMs: number,
+): Promise<PlayitDetectionResult> {
+  try {
+    return await probeBinary(candidate, spawnFn, timeoutMs, '--version');
+  } catch (error) {
+    if (!shouldRetryVersionSubcommand(error)) {
+      throw error;
+    }
+    return await probeBinary(candidate, spawnFn, timeoutMs, 'version');
+  }
+}
+
 /**
  * Resolves and verifies a user-installed `playit` CLI binary without auto-downloading.
- * Checks `playitPath` first (if provided), then `'playit'` on `PATH`.
+ * Checks `playitPath` first (if provided), then `'playit'` on `PATH`, and finally
+ * well-known OS install locations when `'playit'` is not found on `PATH`.
  */
 export async function detectPlayit(
   playitPath?: string,
@@ -406,20 +503,49 @@ export async function detectPlayit(
     throw new ValidationError('timeoutMs must be a positive finite number.');
   }
 
-  const candidates = buildCandidates(playitPath);
+  const primaryCandidates = buildCandidates(playitPath);
+  const signal = resolvedOptions.signal;
+  const tried = new Set<string>();
   let lastError: unknown;
+  let pathLookupMissed = false;
 
-  for (const candidate of candidates) {
+  for (const candidate of primaryCandidates) {
+    if (signal?.aborted) {
+      break;
+    }
+    tried.add(candidate);
     try {
-      return await probeBinary(candidate, spawnFn, timeoutMs, '--version');
+      return await probeCandidateWithVersionFallback(candidate, spawnFn, timeoutMs);
     } catch (error) {
       lastError = error;
-      if (shouldRetryVersionSubcommand(error)) {
-        try {
-          return await probeBinary(candidate, spawnFn, timeoutMs, 'version');
-        } catch (fallbackError) {
-          lastError = fallbackError;
-        }
+      if (candidate === 'playit' && getErrorCode(error) === 'ENOENT') {
+        pathLookupMissed = true;
+      }
+    }
+  }
+
+  if (pathLookupMissed && !signal?.aborted) {
+    const fallbackCandidates =
+      resolvedOptions.fallbackPaths ??
+      getDefaultPlayitFallbackPaths(
+        resolvedOptions.platform,
+        resolvedOptions.env,
+        resolvedOptions.homeDir,
+      );
+
+    for (const candidate of fallbackCandidates) {
+      if (signal?.aborted) {
+        break;
+      }
+      const trimmed = candidate.trim();
+      if (trimmed.length === 0 || tried.has(trimmed)) {
+        continue;
+      }
+      tried.add(trimmed);
+      try {
+        return await probeCandidateWithVersionFallback(trimmed, spawnFn, timeoutMs);
+      } catch (error) {
+        lastError = error;
       }
     }
   }
@@ -454,6 +580,7 @@ export class PlayitManager {
   private activeSecretKey: string | null = null;
   private startInProgress = false;
   private stopRequested = false;
+  private detectAbortController: AbortController | null = null;
   private activeStartPromise: Promise<PlayitDetectionResult> | null = null;
   private activeStopPromise: Promise<void> | null = null;
 
@@ -547,6 +674,7 @@ export class PlayitManager {
     }
 
     this.stopRequested = true;
+    this.detectAbortController?.abort();
 
     this.activeStopPromise = this.performStop().finally(() => {
       this.activeStopPromise = null;
@@ -566,12 +694,21 @@ export class PlayitManager {
       this.setStatus('starting');
 
       let detection: PlayitDetectionResult;
+      const detectAbortController = new AbortController();
+      this.detectAbortController = detectAbortController;
       try {
-        detection = await detectPlayit(options.playitPath, this.spawnFn);
+        detection = await detectPlayit(options.playitPath, {
+          spawn: this.spawnFn,
+          signal: detectAbortController.signal,
+        });
       } catch (error) {
         this.activeSecretKey = null;
         this.setStatus(this.stopRequested ? 'stopped' : 'error');
         throw this.redactError(error, secretKey);
+      } finally {
+        if (this.detectAbortController === detectAbortController) {
+          this.detectAbortController = null;
+        }
       }
 
       if (this.stopRequested) {
