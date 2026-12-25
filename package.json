@@ -22,6 +22,9 @@
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1196.0",
+    "@fontsource/inter": "^6.0.0",
+    "@fontsource/jetbrains-mono": "^6.0.0",
+    "@fontsource/press-start-2p": "^6.0.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "tar": "^8.1.12",
