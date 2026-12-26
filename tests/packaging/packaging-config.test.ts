@@ -236,7 +236,7 @@ describe('GitHub Actions release workflow', () => {
     const workflow = readFileSync(workflowPath, 'utf8');
 
     expect(workflow).toContain('build-mac:');
-    expect(workflow).toContain('macos-latest');
+    expect(workflow).toContain('macos-15');
     expect(workflow).toContain('npm run dist:mac');
     expect(workflow).toContain('dist/*.zip');
 
