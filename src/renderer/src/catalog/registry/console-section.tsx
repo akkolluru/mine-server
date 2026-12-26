@@ -1,11 +1,20 @@
 /// <reference types="vite/client" />
-import { useId, useState, type FormEvent, type KeyboardEvent, type ReactElement } from 'react';
+import { useId, useMemo, useState, type FormEvent, type KeyboardEvent, type ReactElement } from 'react';
 import type { IpcHostLogEntry, IpcHostState, IpcResult } from '../../../../shared';
 import { formatLogTimestamp, type ConsoleLogEntry } from '../../utils/log-buffer';
-import { ConsoleView } from '../../views/ConsoleView';
+import { ConsoleView, type ConsoleSourceFilter } from '../../views/ConsoleView';
 import '../../views/ConsoleView.css';
 import type { CatalogGroup } from '../catalog-types';
 import { CATALOG_LOGS } from '../mock-bridge';
+
+const SECTION_SOURCE_FILTERS: readonly { readonly id: ConsoleSourceFilter; readonly label: string }[] =
+  [
+    { id: 'all', label: 'ALL' },
+    { id: 'minecraft', label: 'MC' },
+    { id: 'playit', label: 'PLAYIT' },
+    { id: 'system', label: 'SYS' },
+    { id: 'stderr', label: 'ERR' },
+  ];
 
 function getLogLineClassName(entry: IpcHostLogEntry): string {
   const classes = ['console-line', `console-line--${entry.source}`];
@@ -89,6 +98,7 @@ function ConsoleStreamCommandPreview({
     isIdle ? [] : [...CATALOG_LOGS],
   );
   const [autoScroll, setAutoScroll] = useState(true);
+  const [activeFilter, setActiveFilter] = useState<ConsoleSourceFilter>('all');
   const [command, setCommand] = useState('');
   const [commandError, setCommandError] = useState<string | null>(
     presetId === 'command_error' ? 'Server stdin is not writable.' : null,
@@ -99,6 +109,15 @@ function ConsoleStreamCommandPreview({
 
   const isLogEmpty = logs.length === 0;
   const visibleError = isIdle ? null : commandError;
+  const filteredLogs = useMemo(
+    () =>
+      activeFilter === 'all'
+        ? logs
+        : logs.filter((entry) =>
+            activeFilter === 'stderr' ? entry.stream === 'stderr' : entry.source === activeFilter,
+          ),
+    [activeFilter, logs],
+  );
 
   const handleToggleAutoScroll = (): void => {
     setAutoScroll((prev) => {
@@ -158,90 +177,124 @@ function ConsoleStreamCommandPreview({
 
   return (
     <div className="console-view">
-      <div className="console-toolbar" role="toolbar" aria-label="Console actions">
-        <button
-          type="button"
-          className="console-btn console-btn--toggle"
-          aria-pressed={autoScroll}
-          onClick={handleToggleAutoScroll}
-        >
-          <span className="console-toggle-dot" aria-hidden="true" />
-          Auto-scroll
-        </button>
-        <button type="button" className="console-btn" disabled={isLogEmpty} onClick={handleSaveLog}>
-          Save Log
-        </button>
-        <button type="button" className="console-btn" disabled={isLogEmpty} onClick={handleClear}>
-          Clear
-        </button>
-      </div>
-
-      <div
-        className="console-output"
-        role="log"
-        aria-label="Console log output"
-        aria-live="off"
-        tabIndex={0}
-      >
-        {isLogEmpty ? (
-          <div className="console-empty">
-            No console output yet. Start hosting to stream live server logs.
+      <div className="console-monitor">
+        <div className="console-bezel">
+          <div className="console-filter-tabs" role="group" aria-label="Filter stream by source">
+            {SECTION_SOURCE_FILTERS.map((filter) => (
+              <button
+                key={filter.id}
+                type="button"
+                className="console-filter-tab"
+                data-filter={filter.id}
+                aria-pressed={activeFilter === filter.id}
+                onClick={() => setActiveFilter(filter.id)}
+              >
+                {filter.label}
+              </button>
+            ))}
           </div>
-        ) : (
-          logs.map((entry) => (
-            <div key={entry.id} className={getLogLineClassName(entry)}>
-              <span className="console-line__time">[{formatLogTimestamp(entry.timestamp)}]</span>
-              <span className="console-line__tag">
-                [{entry.source}/{entry.stream}]
-              </span>
-              <span className="console-line__text">{entry.line}</span>
+
+          <div className="console-toolbar" role="toolbar" aria-label="Console actions">
+            <button
+              type="button"
+              className="console-btn console-btn--toggle"
+              aria-pressed={autoScroll}
+              onClick={handleToggleAutoScroll}
+            >
+              <span className="console-toggle-dot" aria-hidden="true" />
+              Auto-scroll
+            </button>
+            <button
+              type="button"
+              className="console-btn"
+              disabled={isLogEmpty}
+              onClick={handleSaveLog}
+            >
+              Save Log
+            </button>
+            <button
+              type="button"
+              className="console-btn"
+              disabled={isLogEmpty}
+              onClick={handleClear}
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+
+        <div
+          className="console-output"
+          role="log"
+          aria-label="Console log output"
+          aria-live="off"
+          tabIndex={0}
+        >
+          {isLogEmpty ? (
+            <div className="console-empty">
+              No console output yet. Start hosting to stream live server logs.
             </div>
-          ))
-        )}
-      </div>
+          ) : filteredLogs.length === 0 ? (
+            <div className="console-empty">No console lines match the selected filter.</div>
+          ) : (
+            filteredLogs.map((entry) => (
+              <div key={entry.id} className={getLogLineClassName(entry)}>
+                <span className="console-line__time">[{formatLogTimestamp(entry.timestamp)}]</span>
+                <span className="console-line__tag">
+                  [{entry.source}/{entry.stream}]
+                </span>
+                <span className="console-line__text">{entry.line}</span>
+              </div>
+            ))
+          )}
+        </div>
 
-      <div className="console-command-area">
-        <form className="console-form" onSubmit={handleSubmit}>
-          <label htmlFor={inputId} className="visually-hidden">
-            Server command
-          </label>
-          <input
-            id={inputId}
-            name="command"
-            type="text"
-            className="console-input"
-            value={command}
-            onChange={(event) => {
-              setCommand(event.target.value);
-              if (commandError !== null) {
-                setCommandError(null);
+        <div className="console-command-area">
+          <form className="console-form" onSubmit={handleSubmit}>
+            <span className="console-cmd-prefix" aria-hidden="true">
+              /
+            </span>
+            <label htmlFor={inputId} className="visually-hidden">
+              Server command
+            </label>
+            <input
+              id={inputId}
+              name="command"
+              type="text"
+              className="console-input"
+              value={command}
+              onChange={(event) => {
+                setCommand(event.target.value);
+                if (commandError !== null) {
+                  setCommandError(null);
+                }
+              }}
+              onKeyDown={handleInputKeyDown}
+              disabled={isIdle}
+              placeholder={
+                isIdle
+                  ? 'Server must be hosting to send commands'
+                  : 'Enter server command (e.g. list, save-all, say hello)...'
               }
-            }}
-            onKeyDown={handleInputKeyDown}
-            disabled={isIdle}
-            placeholder={
-              isIdle
-                ? 'Server must be hosting to send commands'
-                : 'Enter server command (e.g. list, save-all, say hello)...'
-            }
-            autoComplete="off"
-            autoCorrect="off"
-            autoCapitalize="none"
-            spellCheck={false}
-            enterKeyHint="send"
-            aria-invalid={visibleError !== null ? 'true' : undefined}
-            aria-describedby={visibleError !== null ? errorId : undefined}
-          />
-          <button type="submit" className="console-btn console-btn--primary" disabled={isIdle}>
-            Send
-          </button>
-        </form>
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              enterKeyHint="send"
+              aria-invalid={visibleError !== null ? 'true' : undefined}
+              aria-describedby={visibleError !== null ? errorId : undefined}
+            />
+            <button type="submit" className="console-btn console-btn--primary" disabled={isIdle}>
+              Send
+            </button>
+          </form>
 
-        {visibleError !== null ? (
-          <p id={errorId} className="console-error" role="alert">
-            {visibleError}
-          </p>
-        ) : null}
+          {visibleError !== null ? (
+            <p id={errorId} className="console-error" role="alert">
+              {visibleError}
+            </p>
+          ) : null}
+        </div>
       </div>
     </div>
   );
