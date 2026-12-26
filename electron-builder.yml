@@ -5,6 +5,7 @@ directories:
   output: dist
 asar: true
 publish: null
+afterPack: build/after-pack.cjs
 extraResources:
   - from: build/icon.png
     to: tray-icon.png

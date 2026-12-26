@@ -67,3 +67,8 @@ jobs:
         with:
           files: release-artifacts/*
           generate_release_notes: true
+          body: |
+            ### macOS First-Launch Note
+            This build is ad-hoc signed (not Apple-notarized). After dragging **WorldPass** to **Applications**, if macOS blocks the first launch:
+            1. Open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to WorldPass.
+            2. Or run once in Terminal: `xattr -cr /Applications/WorldPass.app`

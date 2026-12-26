@@ -167,6 +167,14 @@ describe('electron-builder.yml configuration', () => {
     expect(extraResourcesSection).toContain('from: build/icon.png');
     expect(extraResourcesSection).toContain('to: tray-icon.png');
   });
+
+  it('configures afterPack ad-hoc signing hook and ensures the script exists', () => {
+    const yaml = readFileSync(configPath, 'utf8');
+    const afterPackPath = resolve(ROOT_DIR, 'build/after-pack.cjs');
+
+    expect(yaml).toMatch(/^afterPack:\s*build\/after-pack\.cjs$/m);
+    expect(existsSync(afterPackPath)).toBe(true);
+  });
 });
 
 describe('application icon assets', () => {
