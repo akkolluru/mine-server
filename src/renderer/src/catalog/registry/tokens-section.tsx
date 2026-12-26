@@ -12,26 +12,26 @@ interface ColorTokenDef {
 
 const SURFACE_TOKENS: readonly ColorTokenDef[] = [
   { token: '--bg', value: '#141312', role: 'Root window backdrop' },
-  { token: '--window', value: '#1d1b18', role: 'App shell window surface' },
+  { token: '--window', value: '#161412', role: 'App shell window surface' },
   { token: '--sidebar', value: '#171513', role: 'Sidebar rail background' },
-  { token: '--card', value: '#272420', role: 'Primary card surface' },
-  { token: '--card-2', value: '#34302b', role: 'Elevated control / button surface' },
-  { token: '--surface-well', value: '#100f0d', role: 'Recessed inputs, console & metric wells' },
-  { token: '--border', value: '#4c463e', role: 'Stone borders & dividers', isBorder: true },
-  { token: '--border-dark', value: '#090807', role: 'Outer crisp pixel outline', isBorder: true },
+  { token: '--card', value: '#22201c', role: 'Primary card surface' },
+  { token: '--card-2', value: '#302c27', role: 'Elevated control / button surface' },
+  { token: '--surface-well', value: '#12110f', role: 'Recessed inputs, console & metric wells' },
+  { token: '--border', value: '#3f3a33', role: 'Stone borders & dividers', isBorder: true },
+  { token: '--border-dark', value: '#0a0908', role: 'Outer crisp pixel outline', isBorder: true },
 ];
 
 const INK_AND_ACCENT_TOKENS: readonly ColorTokenDef[] = [
-  { token: '--text', value: '#f5f2eb', role: 'Primary foreground text' },
-  { token: '--muted', value: '#b0a798', role: 'Secondary & helper text' },
+  { token: '--text', value: '#f2ede4', role: 'Primary foreground text' },
+  { token: '--muted', value: '#b8afa0', role: 'Secondary & helper text' },
   { token: '--emerald', value: '#17dd62', role: 'Primary action & active host' },
-  { token: '--emerald-dim', value: 'rgba(23, 221, 98, 0.16)', role: 'Emerald subtle tint' },
+  { token: '--emerald-dim', value: 'rgba(23, 221, 98, 0.14)', role: 'Emerald subtle tint' },
   { token: '--sky', value: '#4aedd9', role: 'Friend hosting & sync progress' },
-  { token: '--sky-dim', value: 'rgba(74, 237, 217, 0.15)', role: 'Diamond / sky subtle tint' },
+  { token: '--sky-dim', value: 'rgba(74, 237, 217, 0.13)', role: 'Diamond / sky subtle tint' },
   { token: '--amber', value: '#fcee4b', role: 'Warnings & retry states' },
-  { token: '--amber-dim', value: 'rgba(252, 238, 75, 0.15)', role: 'Gold / amber subtle tint' },
+  { token: '--amber-dim', value: 'rgba(252, 238, 75, 0.13)', role: 'Gold / amber subtle tint' },
   { token: '--rose', value: '#ff3b30', role: 'Danger & error states' },
-  { token: '--rose-dim', value: 'rgba(255, 59, 48, 0.16)', role: 'Redstone / rose subtle tint' },
+  { token: '--rose-dim', value: 'rgba(255, 59, 48, 0.14)', role: 'Redstone / rose subtle tint' },
 ];
 
 const STATUS_PILL_DEFS: ReadonlyArray<{
