@@ -23,6 +23,7 @@ export interface UpdateCheckResult {
   readonly currentVersion: string;
   readonly latestVersion: string;
   readonly updateAvailable: boolean;
+  readonly noReleaseFound: boolean;
   readonly releaseUrl: string;
   readonly downloadUrl: string | null;
   readonly assetName: string | null;
@@ -327,6 +328,7 @@ export async function checkForGitHubUpdate(
       currentVersion: normalizedCurrent,
       latestVersion: normalizedCurrent,
       updateAvailable: false,
+      noReleaseFound: true,
       releaseUrl: fallbackReleaseUrl,
       downloadUrl: null,
       assetName: null,
@@ -338,6 +340,15 @@ export async function checkForGitHubUpdate(
 
   if (!response.ok) {
     const statusLabel = `${response.status} ${response.statusText}`.trim();
+    if (
+      response.status === 429 ||
+      (response.status === 403 && response.headers.get('x-ratelimit-remaining') === '0')
+    ) {
+      throw new WorldPassError(
+        'UPDATE_CHECK_FAILED',
+        `GitHub API rate limit reached (HTTP ${statusLabel}). Try again later.`,
+      );
+    }
     throw new WorldPassError(
       'UPDATE_CHECK_FAILED',
       `GitHub Releases API request failed with HTTP ${statusLabel}`,
@@ -383,6 +394,7 @@ export async function checkForGitHubUpdate(
     currentVersion: normalizedCurrent,
     latestVersion,
     updateAvailable: compareSemver(normalizedCurrent, latestVersion) < 0,
+    noReleaseFound: false,
     releaseUrl,
     downloadUrl: selectedAsset?.browser_download_url ?? null,
     assetName: selectedAsset?.name ?? null,

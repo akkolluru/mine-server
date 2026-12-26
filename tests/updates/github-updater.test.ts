@@ -235,6 +235,7 @@ describe('checkForGitHubUpdate', () => {
       currentVersion: '0.1.0',
       latestVersion: '0.2.0',
       updateAvailable: true,
+      noReleaseFound: false,
       releaseUrl: 'https://github.com/akkolluru/mine-server/releases/tag/v0.2.0',
       downloadUrl:
         'https://github.com/akkolluru/mine-server/releases/download/v0.2.0/WorldPass-0.2.0-arm64.dmg',
@@ -291,6 +292,7 @@ describe('checkForGitHubUpdate', () => {
       currentVersion: '0.1.0',
       latestVersion: '0.1.0',
       updateAvailable: false,
+      noReleaseFound: true,
       releaseUrl: 'https://github.com/custom-owner/custom-repo/releases',
       downloadUrl: null,
       assetName: null,
@@ -316,6 +318,41 @@ describe('checkForGitHubUpdate', () => {
           error instanceof WorldPassError &&
           (error.code as string) === 'UPDATE_CHECK_FAILED' &&
           error.message.includes(String(status))
+        );
+      });
+    }
+  });
+
+  it('throws rate limit WorldPassError on 429 and 403 with x-ratelimit-remaining: 0', async () => {
+    const cases: Array<{ status: number; statusText: string; headers: Record<string, string> }> = [
+      { status: 429, statusText: 'Too Many Requests', headers: {} },
+      {
+        status: 403,
+        statusText: 'Forbidden',
+        headers: { 'x-ratelimit-remaining': '0' },
+      },
+    ];
+
+    for (const testCase of cases) {
+      const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response('Rate limit exceeded', {
+          status: testCase.status,
+          statusText: testCase.statusText,
+          headers: testCase.headers,
+        }),
+      );
+
+      await expect(
+        checkForGitHubUpdate({
+          currentVersion: '0.1.0',
+          fetchImpl: fetchMock,
+        }),
+      ).rejects.toSatisfy((error: unknown) => {
+        return (
+          error instanceof WorldPassError &&
+          (error.code as string) === 'UPDATE_CHECK_FAILED' &&
+          /rate limit/i.test(error.message) &&
+          error.message.includes(String(testCase.status))
         );
       });
     }

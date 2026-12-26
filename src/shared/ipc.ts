@@ -196,6 +196,7 @@ export interface IpcUpdateInfo {
   readonly currentVersion: string;
   readonly latestVersion: string;
   readonly updateAvailable: boolean;
+  readonly noReleaseFound?: boolean;
   readonly releaseUrl: string;
   readonly downloadUrl: string | null;
   readonly assetName: string | null;

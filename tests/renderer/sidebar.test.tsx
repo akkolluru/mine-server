@@ -275,6 +275,40 @@ describe('Sidebar', () => {
     expect(screen.queryByRole('button', { name: 'Download Update' })).not.toBeInTheDocument();
   });
 
+  it('renders no-releases-published message when updateAvailable is false and noReleaseFound is true', async () => {
+    const user = userEvent.setup();
+    const noReleaseInfo: IpcUpdateInfo = {
+      currentVersion: '0.2.0',
+      latestVersion: '0.2.0',
+      updateAvailable: false,
+      noReleaseFound: true,
+      releaseUrl: 'https://github.com/kaushik/worldpass/releases',
+      downloadUrl: null,
+      assetName: null,
+      releaseNotes: null,
+      publishedAt: null,
+      checkedAt: '2026-12-25T12:00:00.000Z',
+    };
+
+    render(
+      <Sidebar
+        worlds={TWO_WORLDS}
+        activeWorldId="survival-smp"
+        activeView="dashboard"
+        status={{ label: 'Idle', variant: 'idle' }}
+        displayName="Kaushik"
+        onSelectWorld={vi.fn()}
+        onSelectView={vi.fn()}
+        updateInfo={noReleaseInfo}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /Kaushik/i }));
+
+    expect(screen.getByText('No releases published yet (v0.2.0)')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Download Update' })).not.toBeInTheDocument();
+  });
+
   it('renders available update, invokes onDownloadUpdate with downloadUrl or releaseUrl fallback, and warns when sessionActive', async () => {
     const user = userEvent.setup();
     const onDownloadUpdate = vi.fn();

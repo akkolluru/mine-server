@@ -439,7 +439,9 @@ export function Sidebar({
 
                   {updateInfo !== null && !updateInfo.updateAvailable && (
                     <span className="shell-update-status">
-                      {`Up to date (v${updateInfo.currentVersion})`}
+                      {updateInfo.noReleaseFound === true
+                        ? `No releases published yet (v${updateInfo.currentVersion})`
+                        : `Up to date (v${updateInfo.currentVersion})`}
                     </span>
                   )}
 
