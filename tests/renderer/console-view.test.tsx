@@ -345,4 +345,84 @@ describe('ConsoleView', () => {
     fireEvent.scroll(viewport);
     expect(autoScrollBtn).toHaveAttribute('aria-pressed', 'true');
   });
+
+  it('filters log entries by source and stderr without mutating buffer count', async () => {
+    const user = userEvent.setup();
+    const logs: ConsoleLogEntry[] = [
+      makeLogEntry(1, { source: 'minecraft', stream: 'stdout', line: 'MC stdout line' }),
+      makeLogEntry(2, { source: 'playit', stream: 'info', line: 'Playit info line' }),
+      makeLogEntry(3, { source: 'system', stream: 'info', line: 'System info line' }),
+      makeLogEntry(4, { source: 'minecraft', stream: 'stderr', line: 'MC stderr warning' }),
+    ];
+
+    render(<ConsoleView logs={logs} hostState="hosting" onClear={vi.fn()} />);
+
+    const allBtn = screen.getByRole('button', { name: 'ALL' });
+    const mcBtn = screen.getByRole('button', { name: 'MC' });
+    const playitBtn = screen.getByRole('button', { name: 'PLAYIT' });
+    const sysBtn = screen.getByRole('button', { name: 'SYS' });
+    const errBtn = screen.getByRole('button', { name: 'ERR' });
+
+    expect(allBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('MC stdout line')).toBeInTheDocument();
+    expect(screen.getByText('Playit info line')).toBeInTheDocument();
+    expect(screen.getByText('System info line')).toBeInTheDocument();
+    expect(screen.getByText('MC stderr warning')).toBeInTheDocument();
+
+    // Filter to MC
+    await user.click(mcBtn);
+    expect(mcBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(allBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByText('MC stdout line')).toBeInTheDocument();
+    expect(screen.getByText('MC stderr warning')).toBeInTheDocument();
+    expect(screen.queryByText('Playit info line')).not.toBeInTheDocument();
+    expect(screen.queryByText('System info line')).not.toBeInTheDocument();
+    // Total buffer count remains unchanged
+    expect(screen.getByLabelText('Console line count')).toHaveTextContent('4 / 1,000 lines');
+
+    // Filter to PLAYIT
+    await user.click(playitBtn);
+    expect(playitBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('Playit info line')).toBeInTheDocument();
+    expect(screen.queryByText('MC stdout line')).not.toBeInTheDocument();
+
+    // Filter to SYS
+    await user.click(sysBtn);
+    expect(sysBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('System info line')).toBeInTheDocument();
+    expect(screen.queryByText('Playit info line')).not.toBeInTheDocument();
+
+    // Filter to ERR (stderr only)
+    await user.click(errBtn);
+    expect(errBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('MC stderr warning')).toBeInTheDocument();
+    expect(screen.queryByText('MC stdout line')).not.toBeInTheDocument();
+    expect(screen.queryByText('System info line')).not.toBeInTheDocument();
+
+    // Back to ALL restores full stream
+    await user.click(allBtn);
+    expect(allBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('MC stdout line')).toBeInTheDocument();
+    expect(screen.getByText('Playit info line')).toBeInTheDocument();
+    expect(screen.getByText('System info line')).toBeInTheDocument();
+    expect(screen.getByText('MC stderr warning')).toBeInTheDocument();
+  });
+
+  it('shows filtered empty state when buffer is non-empty but no lines match the selected filter', async () => {
+    const user = userEvent.setup();
+    const logs: ConsoleLogEntry[] = [
+      makeLogEntry(1, { source: 'minecraft', stream: 'stdout', line: 'Only minecraft stdout' }),
+    ];
+
+    render(<ConsoleView logs={logs} hostState="hosting" onClear={vi.fn()} />);
+
+    await user.click(screen.getByRole('button', { name: 'ERR' }));
+
+    expect(screen.queryByText('Only minecraft stdout')).not.toBeInTheDocument();
+    expect(screen.getByText('No console lines match the selected filter.')).toBeInTheDocument();
+    expect(screen.getByLabelText('Console line count')).toHaveTextContent('1 / 1,000 lines');
+    // Save Log and Clear remain enabled because underlying buffer is non-empty
+    expect(screen.getByRole('button', { name: 'Save Log' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Clear' })).toBeEnabled();
+  });
 });

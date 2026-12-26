@@ -90,7 +90,7 @@ describe('DashboardView', () => {
     expect(screen.getByTestId('lock-owner')).toHaveTextContent('Unlocked / None');
     expect(screen.getByTestId('lease-countdown')).toHaveTextContent('No active lease');
     expect(screen.getByText('No snapshots yet')).toBeInTheDocument();
-    expect(screen.getByTestId('drift-status-badge')).toHaveTextContent('Not Checked');
+    expect(screen.queryByTestId('drift-status-badge')).not.toBeInTheDocument();
 
     const startBtn = screen.getByRole('button', { name: 'Start Hosting' });
     expect(startBtn).toBeEnabled();
@@ -135,9 +135,11 @@ describe('DashboardView', () => {
     expect(screen.getByTestId('dashboard-status-badge')).toHaveTextContent('Hosting');
     expect(screen.getByTestId('lock-owner')).toHaveTextContent('Kaushik');
     expect(screen.getByTestId('lock-epoch')).toHaveTextContent('Epoch #7');
+    expect(screen.getAllByText('Epoch #7')).toHaveLength(1);
     expect(screen.getByTestId('lease-countdown')).toHaveTextContent('2m 00s');
     expect(screen.getByTestId('latest-snapshot-id')).toHaveTextContent('snap-007');
     expect(screen.getByTestId('tunnel-status-badge')).toHaveTextContent('Connected');
+    expect(screen.getByTestId('tunnel-address')).toHaveTextContent('smp-friends.gl.joinmc.link');
 
     const stopBtn = screen.getByRole('button', { name: 'Stop & Upload' });
     fireEvent.click(stopBtn);
@@ -267,20 +269,43 @@ describe('DashboardView', () => {
     expect(screen.getByRole('button', { name: expectedLabel })).toBeDisabled();
   });
 
-  it('renders Matched and Drift Detected states and triggers onOpenDrift', () => {
+  it('omits drift badge when drift is null or matched, and renders conditional drift banner when drift is detected', () => {
     const { rerender, callbacks } = renderDashboard({
       snapshot: buildSnapshot({
-        drift: {
-          matches: true,
-          jarChanged: false,
-          addedMods: [],
-          removedMods: [],
-          changedMods: [],
-        },
+        drift: null,
       }),
     });
 
-    expect(screen.getByTestId('drift-status-badge')).toHaveTextContent('Matched');
+    expect(screen.queryByTestId('drift-status-badge')).not.toBeInTheDocument();
+    expect(screen.queryByRole('status', { name: 'Drift Detected' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Inspect Drift' })).not.toBeInTheDocument();
+
+    rerender(
+      <DashboardView
+        snapshot={buildSnapshot({
+          drift: {
+            matches: true,
+            jarChanged: false,
+            addedMods: [],
+            removedMods: [],
+            changedMods: [],
+          },
+        })}
+        activeWorld={ACTIVE_WORLD}
+        clientId={LOCAL_CLIENT_ID}
+        lastSnapshotAtMs={Date.now()}
+        onStartHosting={callbacks.onStartHosting}
+        onStopHosting={callbacks.onStopHosting}
+        onRetryUpload={callbacks.onRetryUpload}
+        onRequestForceTakeover={callbacks.onRequestForceTakeover}
+        onOpenConflict={callbacks.onOpenConflict}
+        onOpenDrift={callbacks.onOpenDrift}
+        onCopyAddress={callbacks.onCopyAddress}
+      />,
+    );
+
+    expect(screen.queryByTestId('drift-status-badge')).not.toBeInTheDocument();
+    expect(screen.queryByRole('status', { name: 'Drift Detected' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Inspect Drift' })).not.toBeInTheDocument();
 
     rerender(
@@ -307,6 +332,8 @@ describe('DashboardView', () => {
       />,
     );
 
+    const driftBanner = screen.getByRole('status', { name: 'Drift Detected' });
+    expect(driftBanner).toBeInTheDocument();
     expect(screen.getByTestId('drift-status-badge')).toHaveTextContent('Drift Detected');
     expect(
       screen.getByText(/server\.jar changed, 1 added mod, 1 changed mod/i),
@@ -315,6 +342,53 @@ describe('DashboardView', () => {
     const inspectBtn = screen.getByRole('button', { name: 'Inspect Drift' });
     fireEvent.click(inspectBtn);
     expect(callbacks.onOpenDrift).toHaveBeenCalledTimes(1);
+  });
+
+  it('updates the main heading dynamically when activeWorld changes', () => {
+    const { rerender, callbacks } = renderDashboard({ activeWorld: ACTIVE_WORLD });
+
+    expect(screen.getByRole('heading', { level: 1, name: 'Survival SMP' })).toBeInTheDocument();
+
+    const secondWorld: LocalWorldEntry = {
+      ...ACTIVE_WORLD,
+      worldId: 'skyblock-co-op',
+      displayName: 'Skyblock Co-op',
+    };
+
+    rerender(
+      <DashboardView
+        snapshot={buildSnapshot({ worldId: secondWorld.worldId })}
+        activeWorld={secondWorld}
+        clientId={LOCAL_CLIENT_ID}
+        lastSnapshotAtMs={Date.now()}
+        onStartHosting={callbacks.onStartHosting}
+        onStopHosting={callbacks.onStopHosting}
+        onRetryUpload={callbacks.onRetryUpload}
+        onRequestForceTakeover={callbacks.onRequestForceTakeover}
+      />,
+    );
+
+    expect(screen.getByRole('heading', { level: 1, name: 'Skyblock Co-op' })).toBeInTheDocument();
+
+    const unnamedWorld: LocalWorldEntry = {
+      ...secondWorld,
+      displayName: undefined,
+    };
+
+    rerender(
+      <DashboardView
+        snapshot={buildSnapshot({ worldId: unnamedWorld.worldId })}
+        activeWorld={unnamedWorld}
+        clientId={LOCAL_CLIENT_ID}
+        lastSnapshotAtMs={Date.now()}
+        onStartHosting={callbacks.onStartHosting}
+        onStopHosting={callbacks.onStopHosting}
+        onRetryUpload={callbacks.onRetryUpload}
+        onRequestForceTakeover={callbacks.onRequestForceTakeover}
+      />,
+    );
+
+    expect(screen.getByRole('heading', { level: 1, name: 'skyblock-co-op' })).toBeInTheDocument();
   });
 
   it('copies tunnel address via onCopyAddress or navigator.clipboard fallback and handles clipboard failure', async () => {
