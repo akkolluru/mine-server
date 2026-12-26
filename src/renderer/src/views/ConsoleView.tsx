@@ -119,7 +119,10 @@ export function ConsoleView({
   const visibleError = isHosting ? commandError : null;
 
   const filteredLogs = useMemo(
-    () => (activeFilter === 'all' ? logs : logs.filter((entry) => matchesSourceFilter(entry, activeFilter))),
+    () =>
+      activeFilter === 'all'
+        ? logs
+        : logs.filter((entry) => matchesSourceFilter(entry, activeFilter)),
     [activeFilter, logs],
   );
 
@@ -270,9 +273,7 @@ export function ConsoleView({
               No console output yet. Start hosting to stream live server logs.
             </div>
           ) : filteredLogs.length === 0 ? (
-            <div className="console-empty">
-              No console lines match the selected filter.
-            </div>
+            <div className="console-empty">No console lines match the selected filter.</div>
           ) : (
             filteredLogs.map((entry) => (
               <div key={entry.id} className={getLogLineClassName(entry)}>

@@ -1,5 +1,12 @@
 /// <reference types="vite/client" />
-import { useId, useMemo, useState, type FormEvent, type KeyboardEvent, type ReactElement } from 'react';
+import {
+  useId,
+  useMemo,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactElement,
+} from 'react';
 import type { IpcHostLogEntry, IpcHostState, IpcResult } from '../../../../shared';
 import { formatLogTimestamp, type ConsoleLogEntry } from '../../utils/log-buffer';
 import { ConsoleView, type ConsoleSourceFilter } from '../../views/ConsoleView';
@@ -7,14 +14,16 @@ import '../../views/ConsoleView.css';
 import type { CatalogGroup } from '../catalog-types';
 import { CATALOG_LOGS } from '../mock-bridge';
 
-const SECTION_SOURCE_FILTERS: readonly { readonly id: ConsoleSourceFilter; readonly label: string }[] =
-  [
-    { id: 'all', label: 'ALL' },
-    { id: 'minecraft', label: 'MC' },
-    { id: 'playit', label: 'PLAYIT' },
-    { id: 'system', label: 'SYS' },
-    { id: 'stderr', label: 'ERR' },
-  ];
+const SECTION_SOURCE_FILTERS: readonly {
+  readonly id: ConsoleSourceFilter;
+  readonly label: string;
+}[] = [
+  { id: 'all', label: 'ALL' },
+  { id: 'minecraft', label: 'MC' },
+  { id: 'playit', label: 'PLAYIT' },
+  { id: 'system', label: 'SYS' },
+  { id: 'stderr', label: 'ERR' },
+];
 
 function getLogLineClassName(entry: IpcHostLogEntry): string {
   const classes = ['console-line', `console-line--${entry.source}`];

@@ -7,11 +7,7 @@ import {
   type LocalConfig,
   type LocalWorldEntry,
 } from '../../../../shared';
-import {
-  SettingsView,
-  WorldSpecsGrid,
-  WorldThumbIcon,
-} from '../../views/SettingsView';
+import { SettingsView, WorldSpecsGrid, WorldThumbIcon } from '../../views/SettingsView';
 import '../../views/SettingsView.css';
 import type { CatalogGroup, CatalogRenderContext } from '../catalog-types';
 import {
@@ -424,212 +420,212 @@ function SettingsProfileWorldsPreview({ presetId, notify }: CatalogRenderContext
 
                         <WorldSpecsGrid world={world} />
 
-                      {isEditing ? (
-                        <form
-                          className="wp-form-grid wp-world-edit-form"
-                          aria-label={`Edit world ${world.worldId}`}
-                          onSubmit={handleSaveEdit}
-                        >
-                          <label
-                            className="wp-field"
-                            htmlFor={`${baseId}-edit-display-name-${world.worldId}`}
+                        {isEditing ? (
+                          <form
+                            className="wp-form-grid wp-world-edit-form"
+                            aria-label={`Edit world ${world.worldId}`}
+                            onSubmit={handleSaveEdit}
                           >
-                            <span className="wp-field-label">Edit Display Name</span>
-                            <input
-                              id={`${baseId}-edit-display-name-${world.worldId}`}
-                              className="wp-input"
-                              type="text"
-                              value={editDisplayName}
-                              onChange={(event) => setEditDisplayName(event.target.value)}
-                              placeholder="e.g. Create Modded"
-                            />
-                          </label>
-
-                          <label
-                            className="wp-field wp-field--full"
-                            htmlFor={`${baseId}-edit-server-dir-${world.worldId}`}
-                          >
-                            <span className="wp-field-label">Edit Server Directory</span>
-                            <div className="wp-input-row">
+                            <label
+                              className="wp-field"
+                              htmlFor={`${baseId}-edit-display-name-${world.worldId}`}
+                            >
+                              <span className="wp-field-label">Edit Display Name</span>
                               <input
-                                id={`${baseId}-edit-server-dir-${world.worldId}`}
+                                id={`${baseId}-edit-display-name-${world.worldId}`}
                                 className="wp-input"
                                 type="text"
-                                value={editServerDir}
-                                onChange={(event) => setEditServerDir(event.target.value)}
-                                placeholder="/path/to/minecraft-server"
+                                value={editDisplayName}
+                                onChange={(event) => setEditDisplayName(event.target.value)}
+                                placeholder="e.g. Create Modded"
                               />
-                              <button
-                                type="button"
-                                className="wp-btn"
-                                onClick={() => {
-                                  setEditServerDir('/Users/alex/minecraft/selected-world');
-                                  notify('Selected Minecraft server directory.');
-                                }}
-                              >
-                                Browse Folder
-                              </button>
-                            </div>
-                          </label>
+                            </label>
 
-                          <label
-                            className="wp-field"
-                            htmlFor={`${baseId}-edit-java-path-${world.worldId}`}
-                          >
-                            <span className="wp-field-label">Edit Java Path</span>
-                            <div className="wp-input-row">
+                            <label
+                              className="wp-field wp-field--full"
+                              htmlFor={`${baseId}-edit-server-dir-${world.worldId}`}
+                            >
+                              <span className="wp-field-label">Edit Server Directory</span>
+                              <div className="wp-input-row">
+                                <input
+                                  id={`${baseId}-edit-server-dir-${world.worldId}`}
+                                  className="wp-input"
+                                  type="text"
+                                  value={editServerDir}
+                                  onChange={(event) => setEditServerDir(event.target.value)}
+                                  placeholder="/path/to/minecraft-server"
+                                />
+                                <button
+                                  type="button"
+                                  className="wp-btn"
+                                  onClick={() => {
+                                    setEditServerDir('/Users/alex/minecraft/selected-world');
+                                    notify('Selected Minecraft server directory.');
+                                  }}
+                                >
+                                  Browse Folder
+                                </button>
+                              </div>
+                            </label>
+
+                            <label
+                              className="wp-field"
+                              htmlFor={`${baseId}-edit-java-path-${world.worldId}`}
+                            >
+                              <span className="wp-field-label">Edit Java Path</span>
+                              <div className="wp-input-row">
+                                <input
+                                  id={`${baseId}-edit-java-path-${world.worldId}`}
+                                  className="wp-input"
+                                  type="text"
+                                  value={editJavaPath}
+                                  onChange={(event) => setEditJavaPath(event.target.value)}
+                                  placeholder="Auto-detect java"
+                                />
+                                <button
+                                  type="button"
+                                  className="wp-btn"
+                                  onClick={() => {
+                                    setEditJavaPath(
+                                      '/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home/bin/java',
+                                    );
+                                    notify('Selected Java binary.');
+                                  }}
+                                >
+                                  Browse Java
+                                </button>
+                              </div>
+                            </label>
+
+                            <label
+                              className="wp-field"
+                              htmlFor={`${baseId}-edit-playit-path-${world.worldId}`}
+                            >
+                              <span className="wp-field-label">Edit playit.gg Path</span>
+                              <div className="wp-input-row">
+                                <input
+                                  id={`${baseId}-edit-playit-path-${world.worldId}`}
+                                  className="wp-input"
+                                  type="text"
+                                  value={editPlayitPath}
+                                  onChange={(event) => setEditPlayitPath(event.target.value)}
+                                  placeholder="Auto-detect playit"
+                                />
+                                <button
+                                  type="button"
+                                  className="wp-btn"
+                                  onClick={() => {
+                                    setEditPlayitPath('/usr/local/bin/playit');
+                                    notify('Selected playit.gg binary.');
+                                  }}
+                                >
+                                  Browse playit
+                                </button>
+                              </div>
+                            </label>
+
+                            <label
+                              className="wp-field"
+                              htmlFor={`${baseId}-edit-heap-min-${world.worldId}`}
+                            >
+                              <span className="wp-field-label">Edit Heap Min MB</span>
                               <input
-                                id={`${baseId}-edit-java-path-${world.worldId}`}
+                                id={`${baseId}-edit-heap-min-${world.worldId}`}
+                                className="wp-input"
+                                type="number"
+                                min={128}
+                                max={131072}
+                                step={1}
+                                value={editHeapMinMb}
+                                onChange={(event) => setEditHeapMinMb(event.target.value)}
+                                placeholder="e.g. 2048"
+                              />
+                            </label>
+
+                            <label
+                              className="wp-field"
+                              htmlFor={`${baseId}-edit-heap-max-${world.worldId}`}
+                            >
+                              <span className="wp-field-label">Edit Heap Max MB</span>
+                              <input
+                                id={`${baseId}-edit-heap-max-${world.worldId}`}
+                                className="wp-input"
+                                type="number"
+                                min={256}
+                                max={131072}
+                                step={1}
+                                value={editHeapMaxMb}
+                                onChange={(event) => setEditHeapMaxMb(event.target.value)}
+                                placeholder="e.g. 4096"
+                              />
+                            </label>
+
+                            <label
+                              className="wp-field"
+                              htmlFor={`${baseId}-edit-r2-account-${world.worldId}`}
+                            >
+                              <span className="wp-field-label">Edit R2 Account ID</span>
+                              <input
+                                id={`${baseId}-edit-r2-account-${world.worldId}`}
                                 className="wp-input"
                                 type="text"
-                                value={editJavaPath}
-                                onChange={(event) => setEditJavaPath(event.target.value)}
-                                placeholder="Auto-detect java"
+                                value={editR2AccountId}
+                                onChange={(event) => setEditR2AccountId(event.target.value)}
+                                placeholder="Cloudflare account ID"
                               />
-                              <button
-                                type="button"
-                                className="wp-btn"
-                                onClick={() => {
-                                  setEditJavaPath(
-                                    '/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home/bin/java',
-                                  );
-                                  notify('Selected Java binary.');
-                                }}
-                              >
-                                Browse Java
-                              </button>
-                            </div>
-                          </label>
+                            </label>
 
-                          <label
-                            className="wp-field"
-                            htmlFor={`${baseId}-edit-playit-path-${world.worldId}`}
-                          >
-                            <span className="wp-field-label">Edit playit.gg Path</span>
-                            <div className="wp-input-row">
+                            <label
+                              className="wp-field"
+                              htmlFor={`${baseId}-edit-r2-bucket-${world.worldId}`}
+                            >
+                              <span className="wp-field-label">Edit R2 Bucket</span>
                               <input
-                                id={`${baseId}-edit-playit-path-${world.worldId}`}
+                                id={`${baseId}-edit-r2-bucket-${world.worldId}`}
                                 className="wp-input"
                                 type="text"
-                                value={editPlayitPath}
-                                onChange={(event) => setEditPlayitPath(event.target.value)}
-                                placeholder="Auto-detect playit"
+                                value={editR2Bucket}
+                                onChange={(event) => setEditR2Bucket(event.target.value)}
+                                placeholder="worldpass-smp-bucket"
                               />
-                              <button
-                                type="button"
-                                className="wp-btn"
-                                onClick={() => {
-                                  setEditPlayitPath('/usr/local/bin/playit');
-                                  notify('Selected playit.gg binary.');
-                                }}
-                              >
-                                Browse playit
-                              </button>
+                            </label>
+
+                            <div className="wp-field wp-field--full">
+                              <div className="wp-actions-row">
+                                <button type="submit" className="wp-btn wp-btn--primary">
+                                  Save Changes
+                                </button>
+                                <button
+                                  type="button"
+                                  className="wp-btn"
+                                  onClick={() => setEditingWorldId(null)}
+                                >
+                                  Cancel
+                                </button>
+                              </div>
                             </div>
-                          </label>
+                          </form>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                <p className="wp-worlds-empty">
+                  No worlds configured yet. Add a world below or import a <code>.worldpass</code>{' '}
+                  invite.
+                </p>
+              )}
 
-                          <label
-                            className="wp-field"
-                            htmlFor={`${baseId}-edit-heap-min-${world.worldId}`}
-                          >
-                            <span className="wp-field-label">Edit Heap Min MB</span>
-                            <input
-                              id={`${baseId}-edit-heap-min-${world.worldId}`}
-                              className="wp-input"
-                              type="number"
-                              min={128}
-                              max={131072}
-                              step={1}
-                              value={editHeapMinMb}
-                              onChange={(event) => setEditHeapMinMb(event.target.value)}
-                              placeholder="e.g. 2048"
-                            />
-                          </label>
-
-                          <label
-                            className="wp-field"
-                            htmlFor={`${baseId}-edit-heap-max-${world.worldId}`}
-                          >
-                            <span className="wp-field-label">Edit Heap Max MB</span>
-                            <input
-                              id={`${baseId}-edit-heap-max-${world.worldId}`}
-                              className="wp-input"
-                              type="number"
-                              min={256}
-                              max={131072}
-                              step={1}
-                              value={editHeapMaxMb}
-                              onChange={(event) => setEditHeapMaxMb(event.target.value)}
-                              placeholder="e.g. 4096"
-                            />
-                          </label>
-
-                          <label
-                            className="wp-field"
-                            htmlFor={`${baseId}-edit-r2-account-${world.worldId}`}
-                          >
-                            <span className="wp-field-label">Edit R2 Account ID</span>
-                            <input
-                              id={`${baseId}-edit-r2-account-${world.worldId}`}
-                              className="wp-input"
-                              type="text"
-                              value={editR2AccountId}
-                              onChange={(event) => setEditR2AccountId(event.target.value)}
-                              placeholder="Cloudflare account ID"
-                            />
-                          </label>
-
-                          <label
-                            className="wp-field"
-                            htmlFor={`${baseId}-edit-r2-bucket-${world.worldId}`}
-                          >
-                            <span className="wp-field-label">Edit R2 Bucket</span>
-                            <input
-                              id={`${baseId}-edit-r2-bucket-${world.worldId}`}
-                              className="wp-input"
-                              type="text"
-                              value={editR2Bucket}
-                              onChange={(event) => setEditR2Bucket(event.target.value)}
-                              placeholder="worldpass-smp-bucket"
-                            />
-                          </label>
-
-                          <div className="wp-field wp-field--full">
-                            <div className="wp-actions-row">
-                              <button type="submit" className="wp-btn wp-btn--primary">
-                                Save Changes
-                              </button>
-                              <button
-                                type="button"
-                                className="wp-btn"
-                                onClick={() => setEditingWorldId(null)}
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          </div>
-                        </form>
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ul>
-            ) : (
-              <p className="wp-worlds-empty">
-                No worlds configured yet. Add a world below or import a <code>.worldpass</code>{' '}
-                invite.
-              </p>
-            )}
-
-            {worldFeedback !== null ? (
-              <div
-                className={`wp-feedback wp-feedback--${worldFeedback.kind}`}
-                role={worldFeedback.kind === 'error' ? 'alert' : 'status'}
-              >
-                {worldFeedback.message}
-              </div>
-            ) : null}
-          </section>
+              {worldFeedback !== null ? (
+                <div
+                  className={`wp-feedback wp-feedback--${worldFeedback.kind}`}
+                  role={worldFeedback.kind === 'error' ? 'alert' : 'status'}
+                >
+                  {worldFeedback.message}
+                </div>
+              ) : null}
+            </section>
           </div>
         </div>
       </div>
@@ -838,8 +834,8 @@ function SettingsCredentialsAddPreview({ notify }: CatalogRenderContext): ReactE
             <div>
               <h2>Configure / Update Credentials</h2>
               <p className="wp-settings-section-sub">
-                Store or rotate Cloudflare R2 API credentials and your playit.gg secret key in the OS
-                keyring. Secrets are never saved in plaintext config files.
+                Store or rotate Cloudflare R2 API credentials and your playit.gg secret key in the
+                OS keyring. Secrets are never saved in plaintext config files.
               </p>
             </div>
 

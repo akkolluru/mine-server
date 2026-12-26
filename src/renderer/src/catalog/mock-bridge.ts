@@ -216,7 +216,7 @@ export const CATALOG_LOGS: readonly ConsoleLogEntry[] = [
     id: 7,
     source: 'minecraft',
     stream: 'stderr',
-    line: '[18:58:16] [Server thread/WARN]: Can\'t keep up! Is the server overloaded? Running 2140ms behind.',
+    line: "[18:58:16] [Server thread/WARN]: Can't keep up! Is the server overloaded? Running 2140ms behind.",
     timestamp: '2026-04-12T18:58:16.905Z',
   },
   {
@@ -247,9 +247,11 @@ export const CATALOG_UPDATE_AVAILABLE: IpcUpdateInfo = {
   latestVersion: '0.2.0',
   updateAvailable: true,
   releaseUrl: 'https://github.com/worldpass-app/worldpass/releases/tag/v0.2.0',
-  downloadUrl: 'https://github.com/worldpass-app/worldpass/releases/download/v0.2.0/WorldPass-0.2.0.dmg',
+  downloadUrl:
+    'https://github.com/worldpass-app/worldpass/releases/download/v0.2.0/WorldPass-0.2.0.dmg',
   assetName: 'WorldPass-0.2.0.dmg',
-  releaseNotes: 'Faster R2 multipart uploads, improved playit.gg reconnects, and snapshot note editing.',
+  releaseNotes:
+    'Faster R2 multipart uploads, improved playit.gg reconnects, and snapshot note editing.',
   publishedAt: '2026-04-11T15:00:00.000Z',
   checkedAt: '2026-04-12T19:00:00.000Z',
 };
@@ -429,7 +431,8 @@ export const CATALOG_HOST_SNAPSHOTS: Readonly<
     lock: CATALOG_LOCK_FRIEND,
     lastError: {
       code: 'LOCK_FENCED',
-      message: 'Lock lease was taken over by Maya (epoch 16). Server stopped to prevent world corruption.',
+      message:
+        'Lock lease was taken over by Maya (epoch 16). Server stopped to prevent world corruption.',
     },
   },
   error: {

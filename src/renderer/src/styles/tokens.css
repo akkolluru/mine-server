@@ -47,20 +47,16 @@
   --bevel-w: 2px;
   --bevel-panel:
     inset var(--bevel-w) var(--bevel-w) 0 #3f3a33,
-    inset calc(var(--bevel-w) * -1) calc(var(--bevel-w) * -1) 0 #0e0d0c,
-    0 0 0 1px #0a0908;
+    inset calc(var(--bevel-w) * -1) calc(var(--bevel-w) * -1) 0 #0e0d0c, 0 0 0 1px #0a0908;
   --bevel-raised:
     inset var(--bevel-w) var(--bevel-w) 0 #524b42,
-    inset calc(var(--bevel-w) * -1) calc(var(--bevel-w) * -1) 0 #141210,
-    0 0 0 1px #0a0908;
+    inset calc(var(--bevel-w) * -1) calc(var(--bevel-w) * -1) 0 #141210, 0 0 0 1px #0a0908;
   --bevel-pressed:
     inset var(--bevel-w) var(--bevel-w) 0 #141210,
-    inset calc(var(--bevel-w) * -1) calc(var(--bevel-w) * -1) 0 #524b42,
-    0 0 0 1px #0a0908;
+    inset calc(var(--bevel-w) * -1) calc(var(--bevel-w) * -1) 0 #524b42, 0 0 0 1px #0a0908;
   --bevel-inset:
     inset var(--bevel-w) var(--bevel-w) 0 #080707,
-    inset calc(var(--bevel-w) * -1) calc(var(--bevel-w) * -1) 0 #474139,
-    0 0 0 1px #0a0908;
+    inset calc(var(--bevel-w) * -1) calc(var(--bevel-w) * -1) 0 #474139, 0 0 0 1px #0a0908;
   --btn-bg: #302c27;
   --btn-bg-hover: #3a352f;
 

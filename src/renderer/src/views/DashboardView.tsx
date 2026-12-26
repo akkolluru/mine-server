@@ -437,10 +437,7 @@ export function DashboardView({
 
       <div className={stageClass} aria-label="Host and lock status">
         <div className="dashboard-stage-utility">
-          <span
-            className={`status-pill ${badge.variant}`}
-            data-testid="dashboard-status-badge"
-          >
+          <span className={`status-pill ${badge.variant}`} data-testid="dashboard-status-badge">
             {badge.label}
           </span>
           {showRefreshStatus && (

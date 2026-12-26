@@ -79,7 +79,15 @@ function SettingsTabIcon({ tabId }: { readonly tabId: SettingsTabId }): ReactEle
         fill="currentColor"
         aria-hidden="true"
       >
-        <rect x="2" y="2" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="2" />
+        <rect
+          x="2"
+          y="2"
+          width="12"
+          height="12"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+        />
         <rect x="5" y="4" width="6" height="4" />
         <rect x="4" y="9" width="8" height="3" />
       </svg>
@@ -123,13 +131,7 @@ function SettingsTabIcon({ tabId }: { readonly tabId: SettingsTabId }): ReactEle
 
 export function WorldThumbIcon({ active }: { readonly active: boolean }): ReactElement {
   return (
-    <svg
-      width="20"
-      height="20"
-      viewBox="0 0 16 16"
-      shapeRendering="crispEdges"
-      aria-hidden="true"
-    >
+    <svg width="20" height="20" viewBox="0 0 16 16" shapeRendering="crispEdges" aria-hidden="true">
       <rect x="1" y="1" width="14" height="14" fill="#5c3c24" />
       <rect x="1" y="1" width="14" height="5" fill={active ? '#17dd62' : '#7b8a76'} />
       <rect x="1" y="1" width="14" height="2" fill={active ? '#58f38f' : '#9aa894'} />
@@ -1231,9 +1233,7 @@ export function SettingsView({
             </div>
           </div>
 
-          <div
-            className={`wp-settings-banner${disabled ? ' wp-settings-banner--locked' : ''}`}
-          >
+          <div className={`wp-settings-banner${disabled ? ' wp-settings-banner--locked' : ''}`}>
             <strong>Security Reminder:</strong> Always scope your Cloudflare R2 API token to a
             single bucket. Secrets are stored encrypted in your OS keyring.
             {disabled ? ' Destructive world changes are disabled while hosting.' : ''}
@@ -1726,448 +1726,450 @@ export function SettingsView({
                   </span>
                 </div>
                 <form className="wp-form-grid" onSubmit={handleAddWorld}>
-                <label className="wp-field" htmlFor={`${baseId}-world-id`}>
-                  <span className="wp-field-label">World ID (slug)</span>
-                  <input
-                    id={`${baseId}-world-id`}
-                    className="wp-input"
-                    type="text"
-                    value={newWorldId}
-                    onChange={(event) => setNewWorldId(event.target.value)}
-                    placeholder="e.g. create-modded"
-                    disabled={disabled || config === null || worldBusy}
-                  />
-                </label>
-
-                <label className="wp-field" htmlFor={`${baseId}-world-display-name`}>
-                  <span className="wp-field-label">World Display Name</span>
-                  <input
-                    id={`${baseId}-world-display-name`}
-                    className="wp-input"
-                    type="text"
-                    value={newDisplayName}
-                    onChange={(event) => setNewDisplayName(event.target.value)}
-                    placeholder="e.g. Create Modded"
-                    disabled={disabled || config === null || worldBusy}
-                  />
-                </label>
-
-                <label className="wp-field wp-field--full" htmlFor={`${baseId}-server-dir`}>
-                  <span className="wp-field-label">Server Directory</span>
-                  <div className="wp-input-row">
+                  <label className="wp-field" htmlFor={`${baseId}-world-id`}>
+                    <span className="wp-field-label">World ID (slug)</span>
                     <input
-                      id={`${baseId}-server-dir`}
+                      id={`${baseId}-world-id`}
                       className="wp-input"
                       type="text"
-                      value={newServerDir}
-                      onChange={(event) => setNewServerDir(event.target.value)}
-                      placeholder="/path/to/minecraft-server"
+                      value={newWorldId}
+                      onChange={(event) => setNewWorldId(event.target.value)}
+                      placeholder="e.g. create-modded"
                       disabled={disabled || config === null || worldBusy}
-                    />
-                    <button
-                      type="button"
-                      className="wp-btn"
-                      onClick={() => void handlePickAddServerDir()}
-                      disabled={disabled || config === null || worldBusy}
-                    >
-                      Browse Folder
-                    </button>
-                  </div>
-                </label>
-
-                <label className="wp-field" htmlFor={`${baseId}-java-path`}>
-                  <span className="wp-field-label">Java Path (optional)</span>
-                  <div className="wp-input-row">
-                    <input
-                      id={`${baseId}-java-path`}
-                      className="wp-input"
-                      type="text"
-                      value={newJavaPath}
-                      onChange={(event) => setNewJavaPath(event.target.value)}
-                      placeholder="Auto-detect java"
-                      disabled={disabled || config === null || worldBusy}
-                    />
-                    <button
-                      type="button"
-                      className="wp-btn"
-                      onClick={() => void handlePickJavaPath()}
-                      disabled={disabled || config === null || worldBusy}
-                    >
-                      Browse Java
-                    </button>
-                  </div>
-                </label>
-
-                <label className="wp-field" htmlFor={`${baseId}-playit-path`}>
-                  <span className="wp-field-label">playit.gg Path (optional)</span>
-                  <div className="wp-input-row">
-                    <input
-                      id={`${baseId}-playit-path`}
-                      className="wp-input"
-                      type="text"
-                      value={newPlayitPath}
-                      onChange={(event) => setNewPlayitPath(event.target.value)}
-                      placeholder="Auto-detect playit"
-                      disabled={disabled || config === null || worldBusy}
-                    />
-                    <button
-                      type="button"
-                      className="wp-btn"
-                      onClick={() => void handlePickPlayitPath()}
-                      disabled={disabled || config === null || worldBusy}
-                    >
-                      Browse playit
-                    </button>
-                  </div>
-                </label>
-
-                <label className="wp-field" htmlFor={`${baseId}-heap-min`}>
-                  <span className="wp-field-label">Heap Min MB (optional)</span>
-                  <input
-                    id={`${baseId}-heap-min`}
-                    className="wp-input"
-                    type="number"
-                    min={128}
-                    max={131072}
-                    step={1}
-                    value={newHeapMinMb}
-                    onChange={(event) => setNewHeapMinMb(event.target.value)}
-                    placeholder="e.g. 2048"
-                    disabled={disabled || config === null || worldBusy}
-                  />
-                </label>
-
-                <label className="wp-field" htmlFor={`${baseId}-heap-max`}>
-                  <span className="wp-field-label">Heap Max MB (optional)</span>
-                  <input
-                    id={`${baseId}-heap-max`}
-                    className="wp-input"
-                    type="number"
-                    min={256}
-                    max={131072}
-                    step={1}
-                    value={newHeapMaxMb}
-                    onChange={(event) => setNewHeapMaxMb(event.target.value)}
-                    placeholder="e.g. 4096"
-                    disabled={disabled || config === null || worldBusy}
-                  />
-                </label>
-
-                <label className="wp-field" htmlFor={`${baseId}-r2-account`}>
-                  <span className="wp-field-label">R2 Account ID (optional)</span>
-                  <input
-                    id={`${baseId}-r2-account`}
-                    className="wp-input"
-                    type="text"
-                    value={newR2AccountId}
-                    onChange={(event) => setNewR2AccountId(event.target.value)}
-                    placeholder="Cloudflare account ID"
-                    disabled={disabled || config === null || worldBusy}
-                  />
-                </label>
-
-                <label className="wp-field" htmlFor={`${baseId}-r2-bucket`}>
-                  <span className="wp-field-label">R2 Bucket (optional)</span>
-                  <input
-                    id={`${baseId}-r2-bucket`}
-                    className="wp-input"
-                    type="text"
-                    value={newR2Bucket}
-                    onChange={(event) => setNewR2Bucket(event.target.value)}
-                    placeholder="worldpass-smp-bucket"
-                    disabled={disabled || config === null || worldBusy}
-                  />
-                </label>
-
-                <label className="wp-field" htmlFor={`${baseId}-new-r2-access-key`}>
-                  <span className="wp-field-label">R2 Access Key ID (optional)</span>
-                  <input
-                    id={`${baseId}-new-r2-access-key`}
-                    className="wp-input"
-                    type="password"
-                    autoComplete="off"
-                    value={newR2AccessKeyId}
-                    onChange={(event) => setNewR2AccessKeyId(event.target.value)}
-                    placeholder="Stored in OS keyring"
-                    disabled={disabled || config === null || worldBusy}
-                  />
-                </label>
-
-                <label className="wp-field" htmlFor={`${baseId}-new-r2-secret-key`}>
-                  <span className="wp-field-label">R2 Secret Access Key (optional)</span>
-                  <input
-                    id={`${baseId}-new-r2-secret-key`}
-                    className="wp-input"
-                    type="password"
-                    autoComplete="off"
-                    value={newR2SecretAccessKey}
-                    onChange={(event) => setNewR2SecretAccessKey(event.target.value)}
-                    placeholder="Stored in OS keyring"
-                    disabled={disabled || config === null || worldBusy}
-                  />
-                </label>
-
-                <label
-                  className="wp-field wp-field--full"
-                  htmlFor={`${baseId}-new-playit-secret-key`}
-                >
-                  <span className="wp-field-label">New World playit.gg Secret Key (optional)</span>
-                  <input
-                    id={`${baseId}-new-playit-secret-key`}
-                    className="wp-input"
-                    type="password"
-                    autoComplete="off"
-                    value={newPlayitSecretKey}
-                    onChange={(event) => setNewPlayitSecretKey(event.target.value)}
-                    placeholder="Stored in OS keyring"
-                    disabled={disabled || config === null || worldBusy}
-                  />
-                </label>
-
-                <div className="wp-field wp-field--full">
-                  <div className="wp-actions-row">
-                    <button
-                      type="submit"
-                      className="wp-btn wp-btn--primary"
-                      disabled={disabled || config === null || worldBusy}
-                    >
-                      {worldBusy ? 'Adding…' : 'Add World'}
-                    </button>
-                  </div>
-                </div>
-              </form>
-
-              {worldFeedback !== null ? (
-                <div
-                  className={`wp-feedback wp-feedback--${worldFeedback.kind}`}
-                  role={worldFeedback.kind === 'error' ? 'alert' : 'status'}
-                >
-                  {worldFeedback.message}
-                </div>
-              ) : null}
-            </section>
-          </div>
-        </div>
-
-        {/* Tab 2: .worldpass Invite Import */}
-        <div
-          role="tabpanel"
-          aria-labelledby={`${baseId}-tab-import`}
-          hidden={activeTab !== 'import'}
-        >
-          <div className="wp-settings-panel-inner">
-            <section className="wp-settings-section" aria-label="Import .worldpass invite">
-              <h2>Import .worldpass Invite</h2>
-              <p className="wp-settings-section-sub">
-                Paste a <code>{INVITE_CODE_PREFIX}&lt;code&gt;</code> string or pick a{' '}
-                <code>.worldpass</code> file, enter the shared passphrase, and choose your local
-                Minecraft server folder.
-              </p>
-
-              <form className="wp-form-grid" onSubmit={handleImportInvite}>
-                <label className="wp-field wp-field--full" htmlFor={`${baseId}-import-invite`}>
-                  <span className="wp-field-label">Invite Code or .worldpass File</span>
-                  <div className="wp-input-row">
-                    <textarea
-                      id={`${baseId}-import-invite`}
-                      className="wp-textarea"
-                      value={importInviteValue}
-                      onChange={(event) => setImportInviteValue(event.target.value)}
-                      placeholder={`${INVITE_CODE_PREFIX}... or pick a .worldpass file`}
-                      disabled={disabled || importBusy}
-                    />
-                  </div>
-                  <div className="wp-actions-row">
-                    <button
-                      type="button"
-                      className="wp-btn"
-                      onClick={() => void handlePickInviteFile()}
-                      disabled={disabled || importBusy}
-                    >
-                      Pick .worldpass File
-                    </button>
-                  </div>
-                </label>
-
-                <label className="wp-field" htmlFor={`${baseId}-import-passphrase`}>
-                  <span className="wp-field-label">Invite Passphrase</span>
-                  <input
-                    id={`${baseId}-import-passphrase`}
-                    className="wp-input"
-                    type="password"
-                    value={importPassphrase}
-                    onChange={(event) => setImportPassphrase(event.target.value)}
-                    placeholder="Enter shared passphrase"
-                    disabled={disabled || importBusy}
-                  />
-                </label>
-
-                <label className="wp-field" htmlFor={`${baseId}-import-server-dir`}>
-                  <span className="wp-field-label">Destination Server Directory</span>
-                  <div className="wp-input-row">
-                    <input
-                      id={`${baseId}-import-server-dir`}
-                      className="wp-input"
-                      type="text"
-                      value={importServerDir}
-                      onChange={(event) => setImportServerDir(event.target.value)}
-                      placeholder="/path/to/minecraft-server"
-                      disabled={disabled || importBusy}
-                    />
-                    <button
-                      type="button"
-                      className="wp-btn"
-                      onClick={() => void handlePickImportServerDir()}
-                      disabled={disabled || importBusy}
-                    >
-                      Browse Destination
-                    </button>
-                  </div>
-                </label>
-
-                <div className="wp-field wp-field--full">
-                  <div className="wp-actions-row">
-                    <button
-                      type="submit"
-                      className="wp-btn wp-btn--primary"
-                      disabled={disabled || importBusy}
-                    >
-                      {importBusy ? 'Importing…' : 'Import Invite'}
-                    </button>
-                  </div>
-                </div>
-              </form>
-
-              {importFeedback !== null ? (
-                <div
-                  className={`wp-feedback wp-feedback--${importFeedback.kind}`}
-                  role={importFeedback.kind === 'error' ? 'alert' : 'status'}
-                >
-                  {importFeedback.message}
-                </div>
-              ) : null}
-            </section>
-          </div>
-        </div>
-
-        {/* Tab 3: .worldpass Invite Export */}
-        <div
-          role="tabpanel"
-          aria-labelledby={`${baseId}-tab-export`}
-          hidden={activeTab !== 'export'}
-        >
-          <div className="wp-settings-panel-inner">
-            <section className="wp-settings-section" aria-label="Export .worldpass invite">
-              <h2>Export .worldpass Invite</h2>
-              <p className="wp-settings-section-sub">
-                Encrypt your world&apos;s R2 credentials and shared tunnel configuration into a
-                password-protected <code>{INVITE_CODE_PREFIX}</code> invite code or{' '}
-                <code>.worldpass</code> file.
-              </p>
-
-              <form className="wp-form-grid" onSubmit={handleExportInvite}>
-                <label className="wp-field" htmlFor={`${baseId}-export-world`}>
-                  <span className="wp-field-label">World to Export</span>
-                  <div className="wp-select-wrap">
-                    <select
-                      id={`${baseId}-export-world`}
-                      className="wp-select"
-                      value={effectiveExportWorldId}
-                      onChange={(event) => setExportWorldSelection(event.target.value)}
-                      disabled={!config || config.worlds.length === 0 || exportBusy}
-                    >
-                      {config && config.worlds.length > 0 ? (
-                        config.worlds.map((world) => (
-                          <option key={world.worldId} value={world.worldId}>
-                            {world.displayName ?? world.worldId} ({world.worldId})
-                          </option>
-                        ))
-                      ) : (
-                        <option value="">No worlds available</option>
-                      )}
-                    </select>
-                  </div>
-                </label>
-
-                <label className="wp-field" htmlFor={`${baseId}-export-passphrase`}>
-                  <span className="wp-field-label">
-                    Encryption Passphrase (min {INVITE_MIN_PASSPHRASE_LENGTH} chars)
-                  </span>
-                  <input
-                    id={`${baseId}-export-passphrase`}
-                    className="wp-input"
-                    type="password"
-                    value={exportPassphrase}
-                    onChange={(event) => setExportPassphrase(event.target.value)}
-                    placeholder={`At least ${INVITE_MIN_PASSPHRASE_LENGTH} characters`}
-                    disabled={!config || config.worlds.length === 0 || exportBusy}
-                  />
-                  {exportPassphraseTooShort ? (
-                    <span className="wp-hint wp-hint--error" role="alert">
-                      Passphrase must be at least {INVITE_MIN_PASSPHRASE_LENGTH} characters.
-                    </span>
-                  ) : (
-                    <span className="wp-hint">
-                      Encrypted with AES-256-GCM + scrypt. Share the passphrase separately.
-                    </span>
-                  )}
-                </label>
-
-                <div className="wp-field wp-field--full">
-                  <div className="wp-actions-row">
-                    <button
-                      type="submit"
-                      className="wp-btn wp-btn--primary"
-                      disabled={
-                        !config ||
-                        config.worlds.length === 0 ||
-                        exportBusy ||
-                        exportPassphrase.length < INVITE_MIN_PASSPHRASE_LENGTH
-                      }
-                    >
-                      {exportBusy ? 'Generating…' : 'Generate Invite'}
-                    </button>
-                  </div>
-                </div>
-              </form>
-
-              {exportedInviteCode !== null ? (
-                <div className="wp-export-box">
-                  <label className="wp-field" htmlFor={`${baseId}-exported-code`}>
-                    <span className="wp-field-label">Generated Invite Code</span>
-                    <textarea
-                      id={`${baseId}-exported-code`}
-                      className="wp-textarea"
-                      readOnly
-                      value={exportedInviteCode}
                     />
                   </label>
-                  <div className="wp-actions-row">
-                    <button
-                      type="button"
-                      className="wp-btn wp-btn--primary"
-                      onClick={() => void handleCopyInviteCode()}
-                    >
-                      Copy Invite Code
-                    </button>
-                    <button type="button" className="wp-btn" onClick={handleSaveInviteFile}>
-                      Save .worldpass File
-                    </button>
-                  </div>
-                </div>
-              ) : null}
 
-              {exportFeedback !== null ? (
-                <div
-                  className={`wp-feedback wp-feedback--${exportFeedback.kind}`}
-                  role={exportFeedback.kind === 'error' ? 'alert' : 'status'}
-                >
-                  {exportFeedback.message}
-                </div>
-              ) : null}
-            </section>
+                  <label className="wp-field" htmlFor={`${baseId}-world-display-name`}>
+                    <span className="wp-field-label">World Display Name</span>
+                    <input
+                      id={`${baseId}-world-display-name`}
+                      className="wp-input"
+                      type="text"
+                      value={newDisplayName}
+                      onChange={(event) => setNewDisplayName(event.target.value)}
+                      placeholder="e.g. Create Modded"
+                      disabled={disabled || config === null || worldBusy}
+                    />
+                  </label>
+
+                  <label className="wp-field wp-field--full" htmlFor={`${baseId}-server-dir`}>
+                    <span className="wp-field-label">Server Directory</span>
+                    <div className="wp-input-row">
+                      <input
+                        id={`${baseId}-server-dir`}
+                        className="wp-input"
+                        type="text"
+                        value={newServerDir}
+                        onChange={(event) => setNewServerDir(event.target.value)}
+                        placeholder="/path/to/minecraft-server"
+                        disabled={disabled || config === null || worldBusy}
+                      />
+                      <button
+                        type="button"
+                        className="wp-btn"
+                        onClick={() => void handlePickAddServerDir()}
+                        disabled={disabled || config === null || worldBusy}
+                      >
+                        Browse Folder
+                      </button>
+                    </div>
+                  </label>
+
+                  <label className="wp-field" htmlFor={`${baseId}-java-path`}>
+                    <span className="wp-field-label">Java Path (optional)</span>
+                    <div className="wp-input-row">
+                      <input
+                        id={`${baseId}-java-path`}
+                        className="wp-input"
+                        type="text"
+                        value={newJavaPath}
+                        onChange={(event) => setNewJavaPath(event.target.value)}
+                        placeholder="Auto-detect java"
+                        disabled={disabled || config === null || worldBusy}
+                      />
+                      <button
+                        type="button"
+                        className="wp-btn"
+                        onClick={() => void handlePickJavaPath()}
+                        disabled={disabled || config === null || worldBusy}
+                      >
+                        Browse Java
+                      </button>
+                    </div>
+                  </label>
+
+                  <label className="wp-field" htmlFor={`${baseId}-playit-path`}>
+                    <span className="wp-field-label">playit.gg Path (optional)</span>
+                    <div className="wp-input-row">
+                      <input
+                        id={`${baseId}-playit-path`}
+                        className="wp-input"
+                        type="text"
+                        value={newPlayitPath}
+                        onChange={(event) => setNewPlayitPath(event.target.value)}
+                        placeholder="Auto-detect playit"
+                        disabled={disabled || config === null || worldBusy}
+                      />
+                      <button
+                        type="button"
+                        className="wp-btn"
+                        onClick={() => void handlePickPlayitPath()}
+                        disabled={disabled || config === null || worldBusy}
+                      >
+                        Browse playit
+                      </button>
+                    </div>
+                  </label>
+
+                  <label className="wp-field" htmlFor={`${baseId}-heap-min`}>
+                    <span className="wp-field-label">Heap Min MB (optional)</span>
+                    <input
+                      id={`${baseId}-heap-min`}
+                      className="wp-input"
+                      type="number"
+                      min={128}
+                      max={131072}
+                      step={1}
+                      value={newHeapMinMb}
+                      onChange={(event) => setNewHeapMinMb(event.target.value)}
+                      placeholder="e.g. 2048"
+                      disabled={disabled || config === null || worldBusy}
+                    />
+                  </label>
+
+                  <label className="wp-field" htmlFor={`${baseId}-heap-max`}>
+                    <span className="wp-field-label">Heap Max MB (optional)</span>
+                    <input
+                      id={`${baseId}-heap-max`}
+                      className="wp-input"
+                      type="number"
+                      min={256}
+                      max={131072}
+                      step={1}
+                      value={newHeapMaxMb}
+                      onChange={(event) => setNewHeapMaxMb(event.target.value)}
+                      placeholder="e.g. 4096"
+                      disabled={disabled || config === null || worldBusy}
+                    />
+                  </label>
+
+                  <label className="wp-field" htmlFor={`${baseId}-r2-account`}>
+                    <span className="wp-field-label">R2 Account ID (optional)</span>
+                    <input
+                      id={`${baseId}-r2-account`}
+                      className="wp-input"
+                      type="text"
+                      value={newR2AccountId}
+                      onChange={(event) => setNewR2AccountId(event.target.value)}
+                      placeholder="Cloudflare account ID"
+                      disabled={disabled || config === null || worldBusy}
+                    />
+                  </label>
+
+                  <label className="wp-field" htmlFor={`${baseId}-r2-bucket`}>
+                    <span className="wp-field-label">R2 Bucket (optional)</span>
+                    <input
+                      id={`${baseId}-r2-bucket`}
+                      className="wp-input"
+                      type="text"
+                      value={newR2Bucket}
+                      onChange={(event) => setNewR2Bucket(event.target.value)}
+                      placeholder="worldpass-smp-bucket"
+                      disabled={disabled || config === null || worldBusy}
+                    />
+                  </label>
+
+                  <label className="wp-field" htmlFor={`${baseId}-new-r2-access-key`}>
+                    <span className="wp-field-label">R2 Access Key ID (optional)</span>
+                    <input
+                      id={`${baseId}-new-r2-access-key`}
+                      className="wp-input"
+                      type="password"
+                      autoComplete="off"
+                      value={newR2AccessKeyId}
+                      onChange={(event) => setNewR2AccessKeyId(event.target.value)}
+                      placeholder="Stored in OS keyring"
+                      disabled={disabled || config === null || worldBusy}
+                    />
+                  </label>
+
+                  <label className="wp-field" htmlFor={`${baseId}-new-r2-secret-key`}>
+                    <span className="wp-field-label">R2 Secret Access Key (optional)</span>
+                    <input
+                      id={`${baseId}-new-r2-secret-key`}
+                      className="wp-input"
+                      type="password"
+                      autoComplete="off"
+                      value={newR2SecretAccessKey}
+                      onChange={(event) => setNewR2SecretAccessKey(event.target.value)}
+                      placeholder="Stored in OS keyring"
+                      disabled={disabled || config === null || worldBusy}
+                    />
+                  </label>
+
+                  <label
+                    className="wp-field wp-field--full"
+                    htmlFor={`${baseId}-new-playit-secret-key`}
+                  >
+                    <span className="wp-field-label">
+                      New World playit.gg Secret Key (optional)
+                    </span>
+                    <input
+                      id={`${baseId}-new-playit-secret-key`}
+                      className="wp-input"
+                      type="password"
+                      autoComplete="off"
+                      value={newPlayitSecretKey}
+                      onChange={(event) => setNewPlayitSecretKey(event.target.value)}
+                      placeholder="Stored in OS keyring"
+                      disabled={disabled || config === null || worldBusy}
+                    />
+                  </label>
+
+                  <div className="wp-field wp-field--full">
+                    <div className="wp-actions-row">
+                      <button
+                        type="submit"
+                        className="wp-btn wp-btn--primary"
+                        disabled={disabled || config === null || worldBusy}
+                      >
+                        {worldBusy ? 'Adding…' : 'Add World'}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+
+                {worldFeedback !== null ? (
+                  <div
+                    className={`wp-feedback wp-feedback--${worldFeedback.kind}`}
+                    role={worldFeedback.kind === 'error' ? 'alert' : 'status'}
+                  >
+                    {worldFeedback.message}
+                  </div>
+                ) : null}
+              </section>
+            </div>
           </div>
-        </div>
+
+          {/* Tab 2: .worldpass Invite Import */}
+          <div
+            role="tabpanel"
+            aria-labelledby={`${baseId}-tab-import`}
+            hidden={activeTab !== 'import'}
+          >
+            <div className="wp-settings-panel-inner">
+              <section className="wp-settings-section" aria-label="Import .worldpass invite">
+                <h2>Import .worldpass Invite</h2>
+                <p className="wp-settings-section-sub">
+                  Paste a <code>{INVITE_CODE_PREFIX}&lt;code&gt;</code> string or pick a{' '}
+                  <code>.worldpass</code> file, enter the shared passphrase, and choose your local
+                  Minecraft server folder.
+                </p>
+
+                <form className="wp-form-grid" onSubmit={handleImportInvite}>
+                  <label className="wp-field wp-field--full" htmlFor={`${baseId}-import-invite`}>
+                    <span className="wp-field-label">Invite Code or .worldpass File</span>
+                    <div className="wp-input-row">
+                      <textarea
+                        id={`${baseId}-import-invite`}
+                        className="wp-textarea"
+                        value={importInviteValue}
+                        onChange={(event) => setImportInviteValue(event.target.value)}
+                        placeholder={`${INVITE_CODE_PREFIX}... or pick a .worldpass file`}
+                        disabled={disabled || importBusy}
+                      />
+                    </div>
+                    <div className="wp-actions-row">
+                      <button
+                        type="button"
+                        className="wp-btn"
+                        onClick={() => void handlePickInviteFile()}
+                        disabled={disabled || importBusy}
+                      >
+                        Pick .worldpass File
+                      </button>
+                    </div>
+                  </label>
+
+                  <label className="wp-field" htmlFor={`${baseId}-import-passphrase`}>
+                    <span className="wp-field-label">Invite Passphrase</span>
+                    <input
+                      id={`${baseId}-import-passphrase`}
+                      className="wp-input"
+                      type="password"
+                      value={importPassphrase}
+                      onChange={(event) => setImportPassphrase(event.target.value)}
+                      placeholder="Enter shared passphrase"
+                      disabled={disabled || importBusy}
+                    />
+                  </label>
+
+                  <label className="wp-field" htmlFor={`${baseId}-import-server-dir`}>
+                    <span className="wp-field-label">Destination Server Directory</span>
+                    <div className="wp-input-row">
+                      <input
+                        id={`${baseId}-import-server-dir`}
+                        className="wp-input"
+                        type="text"
+                        value={importServerDir}
+                        onChange={(event) => setImportServerDir(event.target.value)}
+                        placeholder="/path/to/minecraft-server"
+                        disabled={disabled || importBusy}
+                      />
+                      <button
+                        type="button"
+                        className="wp-btn"
+                        onClick={() => void handlePickImportServerDir()}
+                        disabled={disabled || importBusy}
+                      >
+                        Browse Destination
+                      </button>
+                    </div>
+                  </label>
+
+                  <div className="wp-field wp-field--full">
+                    <div className="wp-actions-row">
+                      <button
+                        type="submit"
+                        className="wp-btn wp-btn--primary"
+                        disabled={disabled || importBusy}
+                      >
+                        {importBusy ? 'Importing…' : 'Import Invite'}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+
+                {importFeedback !== null ? (
+                  <div
+                    className={`wp-feedback wp-feedback--${importFeedback.kind}`}
+                    role={importFeedback.kind === 'error' ? 'alert' : 'status'}
+                  >
+                    {importFeedback.message}
+                  </div>
+                ) : null}
+              </section>
+            </div>
+          </div>
+
+          {/* Tab 3: .worldpass Invite Export */}
+          <div
+            role="tabpanel"
+            aria-labelledby={`${baseId}-tab-export`}
+            hidden={activeTab !== 'export'}
+          >
+            <div className="wp-settings-panel-inner">
+              <section className="wp-settings-section" aria-label="Export .worldpass invite">
+                <h2>Export .worldpass Invite</h2>
+                <p className="wp-settings-section-sub">
+                  Encrypt your world&apos;s R2 credentials and shared tunnel configuration into a
+                  password-protected <code>{INVITE_CODE_PREFIX}</code> invite code or{' '}
+                  <code>.worldpass</code> file.
+                </p>
+
+                <form className="wp-form-grid" onSubmit={handleExportInvite}>
+                  <label className="wp-field" htmlFor={`${baseId}-export-world`}>
+                    <span className="wp-field-label">World to Export</span>
+                    <div className="wp-select-wrap">
+                      <select
+                        id={`${baseId}-export-world`}
+                        className="wp-select"
+                        value={effectiveExportWorldId}
+                        onChange={(event) => setExportWorldSelection(event.target.value)}
+                        disabled={!config || config.worlds.length === 0 || exportBusy}
+                      >
+                        {config && config.worlds.length > 0 ? (
+                          config.worlds.map((world) => (
+                            <option key={world.worldId} value={world.worldId}>
+                              {world.displayName ?? world.worldId} ({world.worldId})
+                            </option>
+                          ))
+                        ) : (
+                          <option value="">No worlds available</option>
+                        )}
+                      </select>
+                    </div>
+                  </label>
+
+                  <label className="wp-field" htmlFor={`${baseId}-export-passphrase`}>
+                    <span className="wp-field-label">
+                      Encryption Passphrase (min {INVITE_MIN_PASSPHRASE_LENGTH} chars)
+                    </span>
+                    <input
+                      id={`${baseId}-export-passphrase`}
+                      className="wp-input"
+                      type="password"
+                      value={exportPassphrase}
+                      onChange={(event) => setExportPassphrase(event.target.value)}
+                      placeholder={`At least ${INVITE_MIN_PASSPHRASE_LENGTH} characters`}
+                      disabled={!config || config.worlds.length === 0 || exportBusy}
+                    />
+                    {exportPassphraseTooShort ? (
+                      <span className="wp-hint wp-hint--error" role="alert">
+                        Passphrase must be at least {INVITE_MIN_PASSPHRASE_LENGTH} characters.
+                      </span>
+                    ) : (
+                      <span className="wp-hint">
+                        Encrypted with AES-256-GCM + scrypt. Share the passphrase separately.
+                      </span>
+                    )}
+                  </label>
+
+                  <div className="wp-field wp-field--full">
+                    <div className="wp-actions-row">
+                      <button
+                        type="submit"
+                        className="wp-btn wp-btn--primary"
+                        disabled={
+                          !config ||
+                          config.worlds.length === 0 ||
+                          exportBusy ||
+                          exportPassphrase.length < INVITE_MIN_PASSPHRASE_LENGTH
+                        }
+                      >
+                        {exportBusy ? 'Generating…' : 'Generate Invite'}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+
+                {exportedInviteCode !== null ? (
+                  <div className="wp-export-box">
+                    <label className="wp-field" htmlFor={`${baseId}-exported-code`}>
+                      <span className="wp-field-label">Generated Invite Code</span>
+                      <textarea
+                        id={`${baseId}-exported-code`}
+                        className="wp-textarea"
+                        readOnly
+                        value={exportedInviteCode}
+                      />
+                    </label>
+                    <div className="wp-actions-row">
+                      <button
+                        type="button"
+                        className="wp-btn wp-btn--primary"
+                        onClick={() => void handleCopyInviteCode()}
+                      >
+                        Copy Invite Code
+                      </button>
+                      <button type="button" className="wp-btn" onClick={handleSaveInviteFile}>
+                        Save .worldpass File
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {exportFeedback !== null ? (
+                  <div
+                    className={`wp-feedback wp-feedback--${exportFeedback.kind}`}
+                    role={exportFeedback.kind === 'error' ? 'alert' : 'status'}
+                  >
+                    {exportFeedback.message}
+                  </div>
+                ) : null}
+              </section>
+            </div>
+          </div>
         </div>
       </div>
     </section>
