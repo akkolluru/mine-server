@@ -1,0 +1,14 @@
+# Enforce consistent LF line endings across macOS, Linux, and Windows checkouts
+* text=auto eol=lf
+
+# Binary assets
+*.png binary
+*.ico binary
+*.icns binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.exe binary
+*.dmg binary
