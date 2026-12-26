@@ -193,11 +193,28 @@ export function DashboardView({
     }, 2000);
   };
 
-  let heroCardClass = 'dashboard-card';
+  let stageClass = 'dashboard-stage';
   if (snapshot.state === 'upload_failed' || (snapshot.state === 'error' && !friendHosting)) {
-    heroCardClass = 'dashboard-card dashboard-card--danger';
+    stageClass = 'dashboard-stage dashboard-stage--danger';
   } else if (snapshot.state === 'fenced' || snapshot.state === 'conflict') {
-    heroCardClass = 'dashboard-card dashboard-card--warn';
+    stageClass = 'dashboard-stage dashboard-stage--warn';
+  } else if (snapshot.state === 'hosting') {
+    stageClass = 'dashboard-stage dashboard-stage--hosting';
+  } else if (friendHosting || snapshot.state === 'uploading') {
+    stageClass = 'dashboard-stage dashboard-stage--sky';
+  }
+
+  let leaseValueClass: string;
+  if (leaseRemainingMs === null) {
+    leaseValueClass = 'dashboard-metric-value dashboard-metric-value--muted';
+  } else if (leaseCountdown === 'Expired') {
+    leaseValueClass = 'dashboard-metric-value dashboard-metric-value--expired';
+  } else if (snapshot.state === 'hosting') {
+    leaseValueClass = 'dashboard-metric-value dashboard-metric-value--emerald';
+  } else if (friendHosting || snapshot.state === 'uploading') {
+    leaseValueClass = 'dashboard-metric-value dashboard-metric-value--sky';
+  } else {
+    leaseValueClass = 'dashboard-metric-value dashboard-metric-value--amber';
   }
 
   let heroTitle = 'World is unlocked and ready';
@@ -209,9 +226,9 @@ export function DashboardView({
     heroDescription =
       'Start Hosting is disabled while another host holds the lock. Join using the server address below or use Force Takeover if their lease is stale.';
   } else if (activeWorld === null && snapshot.state === 'idle') {
-    heroTitle = 'No World Selected';
+    heroTitle = 'Configure a world to begin';
     heroDescription =
-      'Configure a local server folder or import a .worldpass invite in Settings to get started.';
+      'Open Settings to configure a world or import a .worldpass invite to get started.';
   } else if (snapshot.state === 'hosting') {
     heroTitle = `You are hosting ${worldDisplayName}`;
     heroDescription = snapshot.serverReady
@@ -241,12 +258,12 @@ export function DashboardView({
     if (friendHosting && snapshot.lock !== null) {
       return (
         <>
-          <button type="button" className="dashboard-btn" disabled>
+          <button type="button" className="dashboard-btn dashboard-btn--hero" disabled>
             Locked by {snapshot.lock.ownerName}
           </button>
           <button
             type="button"
-            className="dashboard-btn dashboard-btn--amber"
+            className="dashboard-btn dashboard-btn--hero dashboard-btn--amber"
             disabled={busy}
             onClick={onRequestForceTakeover}
           >
@@ -260,7 +277,7 @@ export function DashboardView({
       return (
         <button
           type="button"
-          className="dashboard-btn dashboard-btn--danger"
+          className="dashboard-btn dashboard-btn--hero dashboard-btn--danger"
           disabled={busy}
           onClick={() => {
             void onStopHosting();
@@ -275,7 +292,7 @@ export function DashboardView({
       return (
         <button
           type="button"
-          className="dashboard-btn dashboard-btn--primary"
+          className="dashboard-btn dashboard-btn--hero dashboard-btn--primary"
           disabled={busy}
           onClick={() => {
             void onRetryUpload();
@@ -290,7 +307,7 @@ export function DashboardView({
       return (
         <button
           type="button"
-          className="dashboard-btn dashboard-btn--amber"
+          className="dashboard-btn dashboard-btn--hero dashboard-btn--amber"
           disabled={busy || onOpenConflict === undefined}
           onClick={onOpenConflict}
         >
@@ -303,7 +320,7 @@ export function DashboardView({
       return (
         <button
           type="button"
-          className="dashboard-btn dashboard-btn--amber"
+          className="dashboard-btn dashboard-btn--hero dashboard-btn--amber"
           disabled={busy || onResetSession === undefined}
           onClick={() => {
             void onResetSession?.();
@@ -317,12 +334,12 @@ export function DashboardView({
     if (snapshot.state === 'stopping' && snapshot.stopTimedOut) {
       return (
         <>
-          <button type="button" className="dashboard-btn" disabled>
+          <button type="button" className="dashboard-btn dashboard-btn--hero" disabled>
             {TRANSITIONAL_LABELS.stopping}
           </button>
           <button
             type="button"
-            className="dashboard-btn dashboard-btn--danger"
+            className="dashboard-btn dashboard-btn--hero dashboard-btn--danger"
             disabled={busy || onOpenForceKill === undefined}
             onClick={onOpenForceKill}
           >
@@ -334,7 +351,7 @@ export function DashboardView({
 
     if (isTransitionalState(snapshot.state)) {
       return (
-        <button type="button" className="dashboard-btn" disabled>
+        <button type="button" className="dashboard-btn dashboard-btn--hero" disabled>
           {TRANSITIONAL_LABELS[snapshot.state]}
         </button>
       );
@@ -343,7 +360,7 @@ export function DashboardView({
     return (
       <button
         type="button"
-        className="dashboard-btn dashboard-btn--primary"
+        className="dashboard-btn dashboard-btn--hero dashboard-btn--primary"
         disabled={busy || activeWorld === null}
         onClick={() => {
           void onStartHosting();
@@ -354,221 +371,163 @@ export function DashboardView({
     );
   };
 
+  const showRefreshStatus =
+    onRefreshStatus !== undefined &&
+    activeWorld !== null &&
+    (snapshot.state === 'idle' || snapshot.state === 'error');
+
+  const driftDetected = snapshot.drift !== null && !snapshot.drift.matches ? snapshot.drift : null;
+  const hasBanners =
+    snapshot.lastError !== null || snapshot.state === 'upload_failed' || driftDetected !== null;
+
   const latestMetadata = snapshot.latestMetadata;
   const hasLatestSnapshot = latestMetadata !== null && latestMetadata.latestSnapshotId !== null;
 
   return (
     <section className="dashboard-view" aria-label="Dashboard">
-      <header className="dashboard-header">
-        <div>
-          <h1 className="dashboard-title">{worldDisplayName}</h1>
-          <p className="dashboard-subtitle">
-            {activeWorld !== null
-              ? 'Zero-overlap hosting via Cloudflare R2 atomic lease locks & shared playit.gg tunnel.'
-              : 'No world selected. Open Settings to configure a world or import a .worldpass invite.'}
-          </p>
-        </div>
-        <div className="dashboard-header-actions">
-          {onRefreshStatus !== undefined &&
-            activeWorld !== null &&
-            (snapshot.state === 'idle' || snapshot.state === 'error') && (
+      {hasBanners && (
+        <div className="dashboard-banners">
+          {snapshot.lastError !== null && (
+            <div className="dashboard-banner dashboard-banner--error" role="alert">
+              <div className="dashboard-banner-head">
+                <span className="dashboard-banner-code">{snapshot.lastError.code}</span>
+                <span>Action required</span>
+              </div>
+              <div>{snapshot.lastError.message}</div>
+            </div>
+          )}
+
+          {snapshot.state === 'upload_failed' && (
+            <div className="dashboard-banner dashboard-banner--warn" role="status">
+              <div className="dashboard-banner-head">Lock Safely Held</div>
+              <div>
+                Your local world changes are preserved and WorldPass is still holding the lock so no
+                one else boots a stale snapshot. Click Retry Upload when ready.
+              </div>
+            </div>
+          )}
+
+          {driftDetected !== null && (
+            <div
+              className="dashboard-banner dashboard-banner--warn dashboard-drift-banner"
+              role="status"
+              aria-label="Drift Detected"
+            >
+              <div className="dashboard-drift-banner-copy">
+                <span
+                  className="dashboard-drift-badge dashboard-drift-badge--drift"
+                  data-testid="drift-status-badge"
+                >
+                  Drift Detected
+                </span>
+                <span className="dashboard-drift-summary">{formatDriftSummary(driftDetected)}</span>
+              </div>
               <button
                 type="button"
-                className="dashboard-btn dashboard-btn--compact"
-                disabled={busy}
-                onClick={() => {
-                  void onRefreshStatus();
-                }}
+                className="dashboard-btn dashboard-btn--amber dashboard-btn--compact"
+                disabled={onOpenDrift === undefined}
+                onClick={onOpenDrift}
               >
-                Refresh Status
+                Inspect Drift
               </button>
-            )}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className={stageClass} aria-label="Host and lock status">
+        <div className="dashboard-stage-utility">
           <span
-            className={`dashboard-pill dashboard-pill--${badge.variant}`}
+            className={`status-pill ${badge.variant}`}
             data-testid="dashboard-status-badge"
           >
             {badge.label}
           </span>
-        </div>
-      </header>
-
-      {snapshot.lastError !== null && (
-        <div className="dashboard-banner dashboard-banner--error" role="alert">
-          <div className="dashboard-banner-head">
-            <span className="dashboard-banner-code">{snapshot.lastError.code}</span>
-            <span>Action required</span>
-          </div>
-          <div>{snapshot.lastError.message}</div>
-        </div>
-      )}
-
-      {snapshot.state === 'upload_failed' && (
-        <div className="dashboard-banner dashboard-banner--warn" role="status">
-          <div className="dashboard-banner-head">Lock Safely Held</div>
-          <div>
-            Your local world changes are preserved and WorldPass is still holding the lock so no one
-            else boots a stale snapshot. Click Retry Upload when ready.
-          </div>
-        </div>
-      )}
-
-      <div className={heroCardClass} aria-label="Host and lock status">
-        <div className="dashboard-hero-top">
-          <div className="dashboard-hero-copy">
-            <div className="dashboard-hero-title-row">
-              <h2 className="dashboard-hero-title">{heroTitle}</h2>
-              {displayEpoch !== null && (
-                <span className="dashboard-epoch-badge">Epoch #{displayEpoch}</span>
-              )}
-            </div>
-            <p className="dashboard-hero-desc">{heroDescription}</p>
-          </div>
-          <div className="dashboard-hero-actions">{renderPrimaryActions()}</div>
-        </div>
-
-        <div className="dashboard-lock-metrics">
-          <div className="dashboard-metric">
-            <span className="dashboard-metric-label">Lock Owner</span>
-            <span className="dashboard-metric-value" data-testid="lock-owner">
-              {ownerLabel}
-            </span>
-          </div>
-          <div className="dashboard-metric">
-            <span className="dashboard-metric-label">Lease Countdown (R2)</span>
-            <span
-              className={`dashboard-metric-value${leaseCountdown === 'Expired' ? ' dashboard-metric-value--expired' : ''}`}
-              data-testid="lease-countdown"
-            >
-              {leaseCountdown}
-            </span>
-          </div>
-          <div className="dashboard-metric">
-            <span className="dashboard-metric-label">Fencing Epoch</span>
-            <span className="dashboard-metric-value" data-testid="lock-epoch">
-              {displayEpoch !== null ? `Epoch #${displayEpoch}` : '—'}
-            </span>
-          </div>
-        </div>
-      </div>
-
-      <div className="dashboard-summary-grid">
-        {/* 1. Latest Snapshot Card */}
-        <article className="dashboard-summary-card" aria-label="Latest Snapshot">
-          <div className="dashboard-summary-head">
-            <h3 className="dashboard-summary-title">Latest Snapshot</h3>
-            {hasLatestSnapshot && latestMetadata.latestEpoch > 0 && (
-              <span className="dashboard-epoch-badge">Epoch #{latestMetadata.latestEpoch}</span>
-            )}
-          </div>
-          {hasLatestSnapshot ? (
-            <>
-              <div className="dashboard-summary-main" data-testid="latest-snapshot-id">
-                {latestMetadata.latestSnapshotId}
-              </div>
-              <p className="dashboard-summary-meta">
-                Updated {formatUpdatedAt(latestMetadata.updatedAt)}
-              </p>
-            </>
-          ) : (
-            <>
-              <div className="dashboard-summary-main">No snapshots yet</div>
-              <p className="dashboard-summary-meta">
-                A snapshot will be uploaded to R2 after your first hosting session.
-              </p>
-            </>
-          )}
-        </article>
-
-        {/* 2. Server Address & Tunnel Status Card */}
-        <article className="dashboard-summary-card" aria-label="Server Address and Tunnel Status">
-          <div className="dashboard-summary-head">
-            <h3 className="dashboard-summary-title">Server Address &amp; Tunnel</h3>
-            <span
-              className={`dashboard-tunnel-badge dashboard-tunnel-badge--${snapshot.tunnelStatus}`}
-              data-testid="tunnel-status-badge"
-            >
-              {TUNNEL_STATUS_LABELS[snapshot.tunnelStatus]}
-            </span>
-          </div>
-          <div className="dashboard-address-row">
-            <span
-              className={`dashboard-summary-main${snapshot.tunnelAddress !== null ? ' dashboard-summary-main--address' : ''}`}
-              data-testid="tunnel-address"
-            >
-              {snapshot.tunnelAddress ?? 'Not connected'}
-            </span>
+          {showRefreshStatus && (
             <button
               type="button"
               className="dashboard-btn dashboard-btn--compact"
-              disabled={snapshot.tunnelAddress === null}
+              disabled={busy}
               onClick={() => {
-                void handleCopyAddress();
+                void onRefreshStatus();
               }}
             >
-              {copied ? 'Copied' : 'Copy Address'}
+              Refresh Status
             </button>
-          </div>
-          <p className="dashboard-summary-meta">
-            Shared playit.gg endpoint for friends to join the active host.
-          </p>
-        </article>
-
-        {/* 3. Drift Status Card */}
-        <article
-          className={`dashboard-summary-card${snapshot.drift !== null && !snapshot.drift.matches ? ' dashboard-summary-card--warn' : ''}`}
-          aria-label="Drift Status"
-        >
-          <div className="dashboard-summary-head">
-            <h3 className="dashboard-summary-title">Drift Status</h3>
-            {snapshot.drift === null ? (
-              <span
-                className="dashboard-drift-badge dashboard-drift-badge--unchecked"
-                data-testid="drift-status-badge"
-              >
-                Not Checked
-              </span>
-            ) : snapshot.drift.matches ? (
-              <span
-                className="dashboard-drift-badge dashboard-drift-badge--matched"
-                data-testid="drift-status-badge"
-              >
-                Matched
-              </span>
-            ) : (
-              <span
-                className="dashboard-drift-badge dashboard-drift-badge--drift"
-                data-testid="drift-status-badge"
-              >
-                Drift Detected
-              </span>
-            )}
-          </div>
-
-          {snapshot.drift === null ? (
-            <p className="dashboard-summary-meta">
-              Server JAR and mod hashes will be compared with R2 metadata on start.
-            </p>
-          ) : snapshot.drift.matches ? (
-            <p className="dashboard-summary-meta">
-              Local server.jar and mods match the latest cloud snapshot.
-            </p>
-          ) : (
-            <>
-              <p className="dashboard-summary-meta">{formatDriftSummary(snapshot.drift)}</p>
-              <div>
-                <button
-                  type="button"
-                  className="dashboard-btn dashboard-btn--amber dashboard-btn--compact"
-                  disabled={onOpenDrift === undefined}
-                  onClick={onOpenDrift}
-                >
-                  Inspect Drift
-                </button>
-              </div>
-            </>
           )}
-        </article>
+        </div>
+
+        <h1 className="dashboard-world-title">{worldDisplayName}</h1>
+
+        <h2 className="dashboard-hero-title">{heroTitle}</h2>
+        <p className="dashboard-hero-desc">{heroDescription}</p>
+
+        <div className="dashboard-cta-row">{renderPrimaryActions()}</div>
+
+        <div className="dashboard-address-bar" aria-label="Server Address and Tunnel Status">
+          <span className="dashboard-address-label">Server</span>
+          <div
+            className={`dashboard-address-well${snapshot.tunnelAddress === null ? ' dashboard-address-well--empty' : ''}`}
+            data-testid="tunnel-address"
+          >
+            {snapshot.tunnelAddress ?? 'Not connected'}
+          </div>
+          <span
+            className={`dashboard-tunnel-badge dashboard-tunnel-badge--${snapshot.tunnelStatus}`}
+            data-testid="tunnel-status-badge"
+          >
+            {TUNNEL_STATUS_LABELS[snapshot.tunnelStatus]}
+          </span>
+          <button
+            type="button"
+            className="dashboard-btn dashboard-btn--compact"
+            disabled={snapshot.tunnelAddress === null}
+            onClick={() => {
+              void handleCopyAddress();
+            }}
+          >
+            {copied ? 'Copied' : 'Copy Address'}
+          </button>
+        </div>
       </div>
+
+      <div className="dashboard-telemetry-strip" aria-label="R2 Lock and Lease Telemetry">
+        <div className="dashboard-telemetry-cell">
+          <span className="dashboard-metric-label">Lock Owner</span>
+          <span className="dashboard-metric-value" data-testid="lock-owner">
+            {ownerLabel}
+          </span>
+        </div>
+        <div className="dashboard-telemetry-cell">
+          <span className="dashboard-metric-label">Lease Countdown (R2)</span>
+          <span className={leaseValueClass} data-testid="lease-countdown">
+            {leaseCountdown}
+          </span>
+        </div>
+        <div className="dashboard-telemetry-cell">
+          <span className="dashboard-metric-label">Fencing Epoch</span>
+          <span className="dashboard-metric-value" data-testid="lock-epoch">
+            {displayEpoch !== null ? `Epoch #${displayEpoch}` : '—'}
+          </span>
+        </div>
+      </div>
+
+      <article className="dashboard-snapshot-strip" aria-label="Latest Snapshot">
+        <div className="dashboard-snapshot-left">
+          <h3 className="dashboard-snapshot-title">Latest Snapshot</h3>
+          <div
+            className={`dashboard-snapshot-id${hasLatestSnapshot ? '' : ' dashboard-snapshot-id--empty'}`}
+            data-testid="latest-snapshot-id"
+          >
+            {hasLatestSnapshot ? latestMetadata.latestSnapshotId : 'No snapshots yet'}
+          </div>
+        </div>
+        <p className="dashboard-snapshot-meta">
+          {hasLatestSnapshot
+            ? `Updated ${formatUpdatedAt(latestMetadata.updatedAt)}`
+            : 'A snapshot will be uploaded to R2 after your first hosting session.'}
+        </p>
+      </article>
     </section>
   );
 }
