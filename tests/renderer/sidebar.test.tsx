@@ -217,6 +217,8 @@ describe('Sidebar', () => {
       />,
     );
 
+    await user.click(screen.getByRole('button', { name: /Kaushik/i }));
+
     const checkBtn = screen.getByRole('button', { name: 'Check for Updates' });
     expect(checkBtn).toBeEnabled();
     await user.click(checkBtn);
@@ -240,7 +242,8 @@ describe('Sidebar', () => {
     expect(checkingBtn).toBeDisabled();
   });
 
-  it('renders up-to-date message when updateAvailable is false', () => {
+  it('renders up-to-date message when updateAvailable is false', async () => {
+    const user = userEvent.setup();
     const upToDateInfo: IpcUpdateInfo = {
       currentVersion: '0.1.0',
       latestVersion: '0.1.0',
@@ -265,6 +268,8 @@ describe('Sidebar', () => {
         updateInfo={upToDateInfo}
       />,
     );
+
+    await user.click(screen.getByRole('button', { name: /Kaushik/i }));
 
     expect(screen.getByText('Up to date (v0.1.0)')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Download Update' })).not.toBeInTheDocument();
@@ -301,6 +306,8 @@ describe('Sidebar', () => {
       />,
     );
 
+    await user.click(screen.getByRole('button', { name: /Kaushik/i }));
+
     expect(screen.getByText('Update available: v0.2.0')).toBeInTheDocument();
     expect(screen.getByText('Stop & Upload before installing.')).toBeInTheDocument();
 
@@ -336,7 +343,9 @@ describe('Sidebar', () => {
     );
   });
 
-  it('renders inline alert when updateError is set', () => {
+  it('renders inline alert when updateError is set', async () => {
+    const user = userEvent.setup();
+
     render(
       <Sidebar
         worlds={TWO_WORLDS}
@@ -350,7 +359,132 @@ describe('Sidebar', () => {
       />,
     );
 
+    await user.click(screen.getByRole('button', { name: /Kaushik/i }));
+
     expect(screen.getByRole('alert')).toHaveTextContent('GitHub API rate limit exceeded');
+  });
+
+  it('opens and closes the utility popover via toggle, Escape key, and outside click', async () => {
+    const user = userEvent.setup();
+
+    render(
+      <div>
+        <button type="button">Outside target</button>
+        <Sidebar
+          worlds={TWO_WORLDS}
+          activeWorldId="survival-smp"
+          activeView="dashboard"
+          status={{ label: 'Idle', variant: 'idle' }}
+          displayName="Kaushik"
+          onSelectWorld={vi.fn()}
+          onSelectView={vi.fn()}
+        />
+      </div>,
+    );
+
+    const trigger = screen.getByRole('button', { name: /Kaushik/i });
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('button', { name: 'Check for Updates' })).not.toBeInTheDocument();
+
+    // Open popover
+    await user.click(trigger);
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText('Local Profile')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Check for Updates' })).toBeInTheDocument();
+
+    // Dismiss via Escape key
+    await user.keyboard('{Escape}');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('button', { name: 'Check for Updates' })).not.toBeInTheDocument();
+
+    // Reopen and dismiss via outside click
+    await user.click(trigger);
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    await user.click(screen.getByRole('button', { name: 'Outside target' }));
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('button', { name: 'Check for Updates' })).not.toBeInTheDocument();
+  });
+
+  it('switches views with 1-4 keyboard shortcuts and ignores editable inputs/selects', async () => {
+    const user = userEvent.setup();
+    const onSelectView = vi.fn();
+
+    render(
+      <div>
+        <input aria-label="Sample input" />
+        <Sidebar
+          worlds={TWO_WORLDS}
+          activeWorldId="survival-smp"
+          activeView="dashboard"
+          status={{ label: 'Idle', variant: 'idle' }}
+          displayName="Kaushik"
+          onSelectWorld={vi.fn()}
+          onSelectView={onSelectView}
+        />
+      </div>,
+    );
+
+    await user.keyboard('2');
+    expect(onSelectView).toHaveBeenLastCalledWith('console');
+
+    await user.keyboard('3');
+    expect(onSelectView).toHaveBeenLastCalledWith('snapshots');
+
+    await user.keyboard('4');
+    expect(onSelectView).toHaveBeenLastCalledWith('settings');
+
+    await user.keyboard('1');
+    expect(onSelectView).toHaveBeenLastCalledWith('dashboard');
+    expect(onSelectView).toHaveBeenCalledTimes(4);
+
+    // Typing digits inside an <input> must not trigger navigation
+    onSelectView.mockClear();
+    const input = screen.getByLabelText('Sample input');
+    await user.click(input);
+    await user.keyboard('1234');
+    expect(onSelectView).not.toHaveBeenCalled();
+
+    // Pressing digits while <select> has focus must not trigger navigation
+    const worldSelect = screen.getByRole('combobox', { name: 'Active World' });
+    worldSelect.focus();
+    await user.keyboard('2');
+    expect(onSelectView).not.toHaveBeenCalled();
+  });
+
+  it('renders the segmented XP status bar without any LVL text label', () => {
+    const { container, rerender } = render(
+      <Sidebar
+        worlds={TWO_WORLDS}
+        activeWorldId="survival-smp"
+        activeView="dashboard"
+        status={{ label: 'Hosting', variant: 'hosting' }}
+        displayName="Kaushik"
+        onSelectWorld={vi.fn()}
+        onSelectView={vi.fn()}
+      />,
+    );
+
+    const xpBar = container.querySelector('.xp-bar');
+    expect(xpBar).not.toBeNull();
+    expect(xpBar).toHaveAttribute('aria-hidden', 'true');
+    expect(xpBar).toHaveAttribute('data-xp-variant', 'hosting');
+    expect(container.querySelector('.xp-lvl-tag')).toBeNull();
+    expect(screen.queryByText(/LVL/i)).not.toBeInTheDocument();
+
+    rerender(
+      <Sidebar
+        worlds={TWO_WORLDS}
+        activeWorldId="survival-smp"
+        activeView="dashboard"
+        status={{ label: 'Uploading', variant: 'uploading' }}
+        displayName="Kaushik"
+        onSelectWorld={vi.fn()}
+        onSelectView={vi.fn()}
+      />,
+    );
+
+    expect(container.querySelector('.xp-bar')).toHaveAttribute('data-xp-variant', 'diamond');
+    expect(screen.queryByText(/LVL/i)).not.toBeInTheDocument();
   });
 });
 
