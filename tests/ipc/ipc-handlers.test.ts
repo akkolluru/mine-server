@@ -30,6 +30,7 @@ import {
   type IpcMainLike,
   type MainWindowLike,
 } from '../../src/main/ipc';
+import { assertPlatformValidServerDir } from '../../src/main/ipc/handlers';
 import type { PutObjectOptions, PutObjectResult } from '../../src/main/storage/adapter';
 import { InMemoryStorageAdapter } from '../../src/main/storage/memory-adapter';
 import {
@@ -1561,5 +1562,40 @@ describe('registerIpcHandlers', () => {
       expect(unconfiguredOpen.error.code).toBe('UPDATE_CHECK_FAILED');
     }
     regUnconfigured.dispose();
+  });
+});
+
+describe('assertPlatformValidServerDir', () => {
+  it('validates paths using win32 rules regardless of host OS', () => {
+    for (const invalidPath of [
+      '/unix/only/path',
+      '\\drive-relative',
+      'relative\\server',
+      'C:\\',
+      'C:/',
+      '\\\\server\\share',
+      '\\\\server\\share\\',
+      '',
+    ]) {
+      expect(() => assertPlatformValidServerDir(invalidPath, 'win32')).toThrow(ValidationError);
+    }
+
+    for (const validPath of ['C:\\mc-server', 'D:/worlds/main', '\\\\server\\share\\world']) {
+      expect(() => assertPlatformValidServerDir(validPath, 'win32')).not.toThrow();
+    }
+  });
+
+  it('validates paths using darwin (POSIX) rules regardless of host OS', () => {
+    for (const invalidPath of [
+      'C:\\fake\\windows\\path',
+      '\\\\server\\share\\world',
+      'relative/server',
+      '/',
+      '',
+    ]) {
+      expect(() => assertPlatformValidServerDir(invalidPath, 'darwin')).toThrow(ValidationError);
+    }
+
+    expect(() => assertPlatformValidServerDir('/Users/alice/mc-server', 'darwin')).not.toThrow();
   });
 });

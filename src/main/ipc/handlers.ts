@@ -138,15 +138,41 @@ async function loadConfigWithRecovery(configStore: ConfigStore): Promise<LocalCo
   return await configStore.load();
 }
 
-function assertPlatformValidServerDir(serverDir: string): void {
+const WINDOWS_DRIVE_ABS_PATTERN = /^[a-zA-Z]:[\\/]/;
+const WINDOWS_UNC_PREFIX_PATTERN = /^\\\\[^\\/]+\\[^\\/]+/;
+
+export function assertPlatformValidServerDir(
+  serverDir: string,
+  platform: NodeJS.Platform = process.platform,
+): void {
   const trimmed = serverDir.trim();
-  if (trimmed.length === 0 || !path.isAbsolute(trimmed)) {
+
+  if (platform === 'win32') {
+    if (
+      trimmed.length === 0 ||
+      (!WINDOWS_DRIVE_ABS_PATTERN.test(trimmed) && !WINDOWS_UNC_PREFIX_PATTERN.test(trimmed))
+    ) {
+      throw new ValidationError(
+        `serverDir must be an absolute path on this platform: "${serverDir}".`,
+      );
+    }
+    const resolved = path.win32.resolve(trimmed);
+    const root = path.win32.parse(resolved).root;
+    if (root.replace(/[\\/]+$/, '') === resolved.replace(/[\\/]+$/, '')) {
+      throw new ValidationError(
+        `serverDir must not be a filesystem root directory: "${serverDir}".`,
+      );
+    }
+    return;
+  }
+
+  if (trimmed.length === 0 || !path.posix.isAbsolute(trimmed)) {
     throw new ValidationError(
       `serverDir must be an absolute path on this platform: "${serverDir}".`,
     );
   }
-  const resolved = path.resolve(trimmed);
-  if (path.parse(resolved).root === resolved) {
+  const resolved = path.posix.resolve(trimmed);
+  if (path.posix.parse(resolved).root === resolved) {
     throw new ValidationError(`serverDir must not be a filesystem root directory: "${serverDir}".`);
   }
 }
