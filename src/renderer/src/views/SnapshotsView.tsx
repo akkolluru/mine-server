@@ -22,6 +22,8 @@ import './SnapshotsView.css';
 
 const NOTE_MAX_LENGTH = 280;
 
+type SnapshotFilter = 'all' | 'pinned' | 'rolling';
+
 const RESTORE_DISABLED_STATES: ReadonlySet<IpcHostState> = new Set<IpcHostState>([
   'checking',
   'conflict',
@@ -101,6 +103,82 @@ function formatTimestamp(isoTimestamp: string): string {
   return new Date(parsed).toLocaleString();
 }
 
+function ChestIcon({ pinned }: { readonly pinned: boolean }): ReactElement {
+  if (pinned) {
+    return (
+      <svg
+        width="24"
+        height="24"
+        viewBox="0 0 16 16"
+        shapeRendering="crispEdges"
+        aria-hidden="true"
+      >
+        <rect x="2" y="3" width="12" height="11" fill="#8f6333" />
+        <rect x="2" y="3" width="12" height="4" fill="#b47e43" />
+        <rect x="1" y="2" width="14" height="2" fill="#fcee4b" />
+        <rect x="1" y="6" width="14" height="2" fill="#c7ae1c" />
+        <rect x="1" y="13" width="14" height="1" fill="#9c8f10" />
+        <rect x="6" y="6" width="4" height="4" fill="#fff68a" />
+        <rect x="7" y="7" width="2" height="2" fill="#1b1815" />
+      </svg>
+    );
+  }
+
+  return (
+    <svg width="24" height="24" viewBox="0 0 16 16" shapeRendering="crispEdges" aria-hidden="true">
+      <rect x="2" y="3" width="12" height="11" fill="#59534a" />
+      <rect x="2" y="3" width="12" height="4" fill="#787064" />
+      <rect x="1" y="2" width="14" height="2" fill="#948b7d" />
+      <rect x="1" y="6" width="14" height="2" fill="#3f3a33" />
+      <rect x="1" y="13" width="14" height="1" fill="#292521" />
+      <rect x="6" y="6" width="4" height="4" fill="#cfc7b8" />
+      <rect x="7" y="7" width="2" height="2" fill="#1b1815" />
+    </svg>
+  );
+}
+
+function RedstoneWarningIcon({ size }: { readonly size: number }): ReactElement {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      shapeRendering="crispEdges"
+      aria-hidden="true"
+    >
+      <rect x="7" y="1" width="2" height="2" fill="#ff3b30" />
+      <rect x="5" y="3" width="6" height="2" fill="#ff3b30" />
+      <rect x="3" y="5" width="10" height="3" fill="#cc2e25" />
+      <rect x="2" y="8" width="12" height="4" fill="#cc2e25" />
+      <rect x="1" y="12" width="14" height="3" fill="#941912" />
+      <rect x="7" y="5" width="2" height="5" fill="#fff68a" />
+      <rect x="7" y="11" width="2" height="2" fill="#fff68a" />
+    </svg>
+  );
+}
+
+function RefreshIcon(): ReactElement {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 16 16"
+      shapeRendering="crispEdges"
+      fill="currentColor"
+      aria-hidden="true"
+    >
+      <rect x="4" y="2" width="8" height="2" />
+      <rect x="10" y="1" width="2" height="4" />
+      <rect x="12" y="3" width="2" height="2" />
+      <rect x="2" y="4" width="2" height="4" />
+      <rect x="12" y="8" width="2" height="4" />
+      <rect x="4" y="12" width="8" height="2" />
+      <rect x="4" y="11" width="2" height="4" />
+      <rect x="2" y="11" width="2" height="2" />
+    </svg>
+  );
+}
+
 export function SnapshotsView({
   worldId,
   hostState,
@@ -116,6 +194,7 @@ export function SnapshotsView({
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [actionError, setActionError] = useState<ScopedActionError | null>(null);
   const [busySnapshotId, setBusySnapshotId] = useState<string | null>(null);
+  const [filter, setFilter] = useState<SnapshotFilter>('all');
 
   const [editingNote, setEditingNote] = useState<ScopedEditingNote | null>(null);
   const [savingNote, setSavingNote] = useState<boolean>(false);
@@ -129,13 +208,14 @@ export function SnapshotsView({
     setRefreshing(false);
     setBusySnapshotId(null);
     setSavingNote(false);
+    setFilter('all');
   }
 
   const currentWorldIdRef = useRef<string | null>(worldId);
   const listRequestIdRef = useRef<number>(0);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
 
-  const tableCaptionId = useId();
+  const headingId = useId();
   const noteInputId = useId();
   const restoreDialogTitleId = useId();
 
@@ -257,6 +337,17 @@ export function SnapshotsView({
     };
   }, [activeSnapshots]);
 
+  const filteredSnapshots = useMemo(() => {
+    if (filter === 'pinned') {
+      return activeSnapshots.filter((entry) => entry.pinned);
+    }
+    if (filter === 'rolling') {
+      return activeSnapshots.filter((entry) => !entry.pinned);
+    }
+    return activeSnapshots;
+  }, [activeSnapshots, filter]);
+
+  const isRetentionFull = unpinnedCount >= MAX_UNPINNED_SNAPSHOTS;
   const isRestoreDisabled = RESTORE_DISABLED_STATES.has(hostState);
 
   const setError = (message: string | null): void => {
@@ -523,10 +614,10 @@ export function SnapshotsView({
   };
 
   return (
-    <section className="snapshots-view" aria-labelledby={tableCaptionId}>
+    <section className="snapshots-view" aria-labelledby={headingId}>
       <header className="snapshots-header">
         <div>
-          <h1 className="snapshots-title" id={tableCaptionId}>
+          <h1 className="snapshots-title" id={headingId}>
             Snapshots &amp; Rollback
           </h1>
           <p className="snapshots-subtitle">
@@ -535,13 +626,34 @@ export function SnapshotsView({
           </p>
         </div>
 
-        <div className="snapshots-header-controls">
-          <div
-            className={`snapshots-retention${
-              unpinnedCount >= MAX_UNPINNED_SNAPSHOTS ? ' snapshots-retention--full' : ''
-            }`}
-            aria-label="Snapshot retention count"
-          >
+        <button
+          type="button"
+          className="snapshots-btn"
+          onClick={() => void handleRefresh()}
+          disabled={loading || worldId === null}
+        >
+          <RefreshIcon />
+          <span>{loading ? 'Refreshing...' : 'Refresh'}</span>
+        </button>
+      </header>
+
+      <div className="snapshots-control-bar">
+        <div
+          className={`snapshots-retention${isRetentionFull ? ' snapshots-retention--full' : ''}`}
+          aria-label="Snapshot retention count"
+        >
+          <div className="snapshots-pip-grid" aria-hidden="true">
+            {Array.from({ length: MAX_UNPINNED_SNAPSHOTS }, (_, index) => {
+              const isLit = index < unpinnedCount;
+              const pipVariant = isLit
+                ? isRetentionFull
+                  ? ' snapshots-pip--amber'
+                  : ' snapshots-pip--emerald'
+                : '';
+              return <span key={index} className={`snapshots-pip${pipVariant}`} />;
+            })}
+          </div>
+          <div className="snapshots-retention-text">
             <span>
               {unpinnedCount} / {MAX_UNPINNED_SNAPSHOTS} unpinned
             </span>
@@ -550,198 +662,234 @@ export function SnapshotsView({
             </span>
             <span>{pinnedCount} pinned</span>
           </div>
+        </div>
 
+        <div className="snapshots-filter-tabs" role="group" aria-label="Filter snapshots">
           <button
             type="button"
-            className="snapshots-btn"
-            onClick={() => void handleRefresh()}
-            disabled={loading || worldId === null}
+            className="snapshots-filter-btn"
+            aria-pressed={filter === 'all'}
+            onClick={() => setFilter('all')}
           >
-            {loading ? 'Refreshing...' : 'Refresh'}
+            All ({activeSnapshots.length})
+          </button>
+          <button
+            type="button"
+            className="snapshots-filter-btn"
+            aria-pressed={filter === 'pinned'}
+            onClick={() => setFilter('pinned')}
+          >
+            Pinned ({pinnedCount})
+          </button>
+          <button
+            type="button"
+            className="snapshots-filter-btn"
+            aria-pressed={filter === 'rolling'}
+            onClick={() => setFilter('rolling')}
+          >
+            Rolling ({unpinnedCount})
           </button>
         </div>
-      </header>
+      </div>
 
       {errorMessage !== null && (
         <div className="snapshots-alert" role="alert">
-          <span className="snapshots-alert-message">{errorMessage}</span>
+          <div className="snapshots-alert-left">
+            <RedstoneWarningIcon size={18} />
+            <span className="snapshots-alert-message">{errorMessage}</span>
+          </div>
           <button type="button" className="snapshots-btn" onClick={() => setError(null)}>
             Dismiss
           </button>
         </div>
       )}
 
-      <div className="snapshots-card">
-        {loading && activeSnapshots.length === 0 ? (
-          <div className="snapshots-state" role="status">
-            Loading snapshots...
+      {loading && activeSnapshots.length === 0 ? (
+        <div className="snapshots-state" role="status">
+          Loading snapshots...
+        </div>
+      ) : activeSnapshots.length === 0 ? (
+        <div className="snapshots-state">
+          <div className="snapshots-state-icon">
+            <ChestIcon pinned={false} />
           </div>
-        ) : activeSnapshots.length === 0 ? (
-          <div className="snapshots-state">No snapshots found</div>
-        ) : (
-          <div
-            className="snapshots-table-wrapper"
-            tabIndex={0}
-            role="region"
-            aria-labelledby={tableCaptionId}
-          >
-            <table className="snapshots-table">
-              <thead>
-                <tr>
-                  <th scope="col">Snapshot</th>
-                  <th scope="col">Author</th>
-                  <th scope="col">Size</th>
-                  <th scope="col">Epoch</th>
-                  <th scope="col">Drift</th>
-                  <th scope="col">Protection</th>
-                  <th scope="col">Note</th>
-                  <th scope="col">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {activeSnapshots.map((entry) => {
-                  const isEditing = editingSnapshotId === entry.snapshotId;
-                  const isBusy = busySnapshotId !== null || restoring;
-                  const snapshotLabelId = `snapshot-id-${entry.snapshotId}`;
+          <div className="snapshots-state-title">No snapshots found</div>
+          <p className="snapshots-state-desc">
+            WorldPass automatically captures a snapshot when you finish hosting or before any
+            rollback.
+          </p>
+        </div>
+      ) : filteredSnapshots.length === 0 ? (
+        <div className="snapshots-state">
+          <div className="snapshots-state-icon">
+            <ChestIcon pinned={filter === 'pinned'} />
+          </div>
+          <div className="snapshots-state-title">No {filter} snapshots in this view</div>
+          <p className="snapshots-state-desc">
+            Switch filter tabs back to All to inspect all {activeSnapshots.length} stored snapshots.
+          </p>
+          <button type="button" className="snapshots-btn" onClick={() => setFilter('all')}>
+            Show All Snapshots
+          </button>
+        </div>
+      ) : (
+        <div className="snapshots-slot-list" role="list" aria-labelledby={headingId}>
+          {filteredSnapshots.map((entry) => {
+            const isEditing = editingSnapshotId === entry.snapshotId;
+            const isBusy = busySnapshotId !== null || restoring;
+            const snapshotLabelId = `snapshot-id-${entry.snapshotId}`;
 
-                  return (
-                    <tr key={entry.snapshotId}>
-                      <th scope="row" className="snapshots-id-cell">
-                        <code className="snapshots-id" id={snapshotLabelId}>
-                          {entry.snapshotId}
-                        </code>
-                        <time className="snapshots-timestamp" dateTime={entry.createdAt}>
-                          {formatTimestamp(entry.createdAt)}
-                        </time>
-                      </th>
-                      <td data-label="Author">{entry.createdBy}</td>
-                      <td data-label="Size" className="snapshots-mono">
-                        {formatBytes(entry.sizeBytes)}
-                      </td>
-                      <td data-label="Epoch">
-                        <span className="snapshots-badge snapshots-badge--epoch">
-                          #{entry.epoch}
-                        </span>
-                      </td>
-                      <td data-label="Drift">
-                        <span
-                          className={`snapshots-badge ${
-                            entry.driftFingerprint !== null
-                              ? 'snapshots-badge--drift'
-                              : 'snapshots-badge--drift-empty'
-                          }`}
-                        >
-                          {formatDriftSummary(entry.driftFingerprint)}
-                        </span>
-                      </td>
-                      <td data-label="Protection">
-                        <span
-                          className={`snapshots-badge ${
-                            entry.pinned ? 'snapshots-badge--pinned' : 'snapshots-badge--rolling'
-                          }`}
-                        >
-                          {entry.pinned ? 'Pinned' : 'Rolling'}
-                        </span>
-                      </td>
-                      <td data-label="Note" className="snapshots-note-cell">
-                        {isEditing ? (
-                          <form
-                            className="snapshots-note-form"
-                            onSubmit={(event) => void handleSaveNote(event, entry)}
-                          >
-                            <label htmlFor={noteInputId} className="snapshots-sr-only">
-                              Note for {entry.snapshotId}
-                            </label>
-                            <input
-                              id={noteInputId}
-                              type="text"
-                              className="snapshots-note-input"
-                              maxLength={NOTE_MAX_LENGTH}
-                              value={noteDraft}
-                              onChange={(event) =>
-                                setEditingNote({
-                                  worldId,
-                                  snapshotId: entry.snapshotId,
-                                  draft: event.target.value,
-                                })
-                              }
-                              onKeyDown={handleNoteInputKeyDown}
-                              placeholder="Add a note (leave blank to clear)"
-                              disabled={savingNote}
-                              autoFocus
-                            />
-                            <div className="snapshots-note-form-footer">
-                              <span className="snapshots-note-count">
-                                {noteDraft.length}/{NOTE_MAX_LENGTH}
-                              </span>
-                              <div className="snapshots-note-actions">
-                                <button
-                                  type="submit"
-                                  className="snapshots-btn snapshots-btn--primary"
-                                  disabled={savingNote}
-                                >
-                                  {savingNote ? 'Saving...' : 'Save'}
-                                </button>
-                                <button
-                                  type="button"
-                                  className="snapshots-btn"
-                                  onClick={handleCancelEditNote}
-                                  disabled={savingNote}
-                                >
-                                  Cancel
-                                </button>
-                              </div>
-                            </div>
-                          </form>
-                        ) : entry.note ? (
-                          <p className="snapshots-note-text">{entry.note}</p>
-                        ) : (
-                          <span className="snapshots-note-empty">No note</span>
-                        )}
-                      </td>
-                      <td data-label="Actions">
-                        <div className="snapshots-actions">
-                          <button
-                            type="button"
-                            className={`snapshots-btn${
-                              entry.pinned ? ' snapshots-btn--active-pin' : ''
+            return (
+              <article
+                key={entry.snapshotId}
+                className={`snapshots-slot${entry.pinned ? ' snapshots-slot--pinned' : ''}`}
+                role="listitem"
+              >
+                <div className="snapshots-chest-box">
+                  <ChestIcon pinned={entry.pinned} />
+                </div>
+
+                <div className="snapshots-slot-identity">
+                  <div className="snapshots-slot-id-row">
+                    <code className="snapshots-id" id={snapshotLabelId}>
+                      {entry.snapshotId}
+                    </code>
+                    <span
+                      className={`snapshots-badge ${
+                        entry.pinned ? 'snapshots-badge--pinned' : 'snapshots-badge--rolling'
+                      }`}
+                    >
+                      {entry.pinned ? 'Pinned' : 'Rolling'}
+                    </span>
+                  </div>
+
+                  <div className="snapshots-slot-submeta">
+                    <time className="snapshots-timestamp" dateTime={entry.createdAt}>
+                      {formatTimestamp(entry.createdAt)}
+                    </time>
+                    <span className="snapshots-meta-sep" aria-hidden="true">
+                      &middot;
+                    </span>
+                    <span>{entry.createdBy}</span>
+                    <span className="snapshots-meta-sep" aria-hidden="true">
+                      &middot;
+                    </span>
+                    <span className="snapshots-mono">{formatBytes(entry.sizeBytes)}</span>
+                  </div>
+                </div>
+
+                <div className="snapshots-slot-center">
+                  <div className="snapshots-slot-tags">
+                    <span className="snapshots-badge snapshots-badge--epoch">#{entry.epoch}</span>
+                    <span
+                      className={`snapshots-badge ${
+                        entry.driftFingerprint !== null
+                          ? 'snapshots-badge--drift'
+                          : 'snapshots-badge--drift-empty'
+                      }`}
+                    >
+                      {formatDriftSummary(entry.driftFingerprint)}
+                    </span>
+                  </div>
+
+                  <div className="snapshots-note-cell">
+                    {isEditing ? (
+                      <form
+                        className="snapshots-note-form"
+                        onSubmit={(event) => void handleSaveNote(event, entry)}
+                      >
+                        <label htmlFor={noteInputId} className="snapshots-sr-only">
+                          Note for {entry.snapshotId}
+                        </label>
+                        <input
+                          id={noteInputId}
+                          type="text"
+                          className="snapshots-note-input"
+                          maxLength={NOTE_MAX_LENGTH}
+                          value={noteDraft}
+                          onChange={(event) =>
+                            setEditingNote({
+                              worldId,
+                              snapshotId: entry.snapshotId,
+                              draft: event.target.value,
+                            })
+                          }
+                          onKeyDown={handleNoteInputKeyDown}
+                          placeholder="Add a note (leave blank to clear)"
+                          disabled={savingNote}
+                          autoFocus
+                        />
+                        <div className="snapshots-note-form-footer">
+                          <span
+                            className={`snapshots-note-count${
+                              noteDraft.length >= 250 ? ' snapshots-note-count--warn' : ''
                             }`}
-                            aria-describedby={snapshotLabelId}
-                            onClick={() => void handleTogglePin(entry)}
-                            disabled={isBusy}
                           >
-                            {entry.pinned ? 'Unpin' : 'Pin'}
-                          </button>
-
-                          <button
-                            type="button"
-                            className="snapshots-btn"
-                            aria-describedby={snapshotLabelId}
-                            onClick={() => handleStartEditNote(entry)}
-                            disabled={isBusy}
-                          >
-                            Edit Note
-                          </button>
-
-                          <button
-                            type="button"
-                            className="snapshots-btn snapshots-btn--danger"
-                            aria-describedby={snapshotLabelId}
-                            onClick={() => handleOpenRestoreConfirm(entry)}
-                            disabled={isRestoreDisabled || isBusy}
-                          >
-                            Restore
-                          </button>
+                            {noteDraft.length}/{NOTE_MAX_LENGTH}
+                          </span>
+                          <div className="snapshots-note-actions">
+                            <button
+                              type="submit"
+                              className="snapshots-btn snapshots-btn--primary"
+                              disabled={savingNote}
+                            >
+                              {savingNote ? 'Saving...' : 'Save'}
+                            </button>
+                            <button
+                              type="button"
+                              className="snapshots-btn"
+                              onClick={handleCancelEditNote}
+                              disabled={savingNote}
+                            >
+                              Cancel
+                            </button>
+                          </div>
                         </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+                      </form>
+                    ) : entry.note ? (
+                      <p className="snapshots-note-text">{entry.note}</p>
+                    ) : (
+                      <span className="snapshots-note-empty">No note</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="snapshots-actions">
+                  <button
+                    type="button"
+                    className={`snapshots-btn${entry.pinned ? ' snapshots-btn--active-pin' : ''}`}
+                    aria-describedby={snapshotLabelId}
+                    onClick={() => void handleTogglePin(entry)}
+                    disabled={isBusy}
+                  >
+                    {entry.pinned ? 'Unpin' : 'Pin'}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="snapshots-btn"
+                    aria-describedby={snapshotLabelId}
+                    onClick={() => handleStartEditNote(entry)}
+                    disabled={isBusy}
+                  >
+                    Edit Note
+                  </button>
+
+                  <button
+                    type="button"
+                    className="snapshots-btn snapshots-btn--danger-subtle"
+                    aria-describedby={snapshotLabelId}
+                    onClick={() => handleOpenRestoreConfirm(entry)}
+                    disabled={isRestoreDisabled || isBusy}
+                  >
+                    Restore
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
 
       {restoreTarget !== null && (
         <dialog
@@ -751,18 +899,53 @@ export function SnapshotsView({
           onCancel={handleDialogCancel}
           onKeyDown={handleDialogKeyDown}
         >
-          <h1 id={restoreDialogTitleId}>Restore Snapshot {restoreTarget.snapshotId}?</h1>
-          <p>
-            Restoring this snapshot will overwrite your local world files. Existing local files will
-            be backed up to <code>.bak</code> before extracting the archive.
-          </p>
-          <div className="snapshots-dialog-meta">
-            <div>Snapshot: {restoreTarget.snapshotId}</div>
-            <div>
-              Epoch #{restoreTarget.epoch} &middot; {restoreTarget.createdBy} &middot;{' '}
-              {formatBytes(restoreTarget.sizeBytes)}
+          <div className="snapshots-dialog-header">
+            <div className="snapshots-dialog-title-wrap">
+              <div className="snapshots-dialog-icon">
+                <RedstoneWarningIcon size={20} />
+              </div>
+              <h1 id={restoreDialogTitleId} className="snapshots-dialog-title">
+                Restore Snapshot {restoreTarget.snapshotId}?
+              </h1>
+            </div>
+            <button
+              type="button"
+              className="snapshots-dialog-close"
+              onClick={handleCancelRestore}
+              disabled={restoring}
+              aria-label="Close dialog"
+            >
+              &times;
+            </button>
+          </div>
+
+          <div className="snapshots-dialog-body">
+            <p className="snapshots-dialog-explain">
+              Restoring this snapshot will overwrite your local world files. Existing local files
+              will be backed up to <code>.bak</code> before extracting the archive.
+            </p>
+            <div className="snapshots-dialog-meta">
+              <div className="snapshots-dialog-meta-item">
+                <span className="snapshots-dialog-meta-label">Snapshot</span>
+                <span className="snapshots-dialog-meta-val">{restoreTarget.snapshotId}</span>
+              </div>
+              <div className="snapshots-dialog-meta-item">
+                <span className="snapshots-dialog-meta-label">Epoch</span>
+                <span className="snapshots-dialog-meta-val">#{restoreTarget.epoch}</span>
+              </div>
+              <div className="snapshots-dialog-meta-item">
+                <span className="snapshots-dialog-meta-label">Author</span>
+                <span className="snapshots-dialog-meta-val">{restoreTarget.createdBy}</span>
+              </div>
+              <div className="snapshots-dialog-meta-item">
+                <span className="snapshots-dialog-meta-label">Size</span>
+                <span className="snapshots-dialog-meta-val">
+                  {formatBytes(restoreTarget.sizeBytes)}
+                </span>
+              </div>
             </div>
           </div>
+
           <div className="snapshots-dialog-actions">
             <button
               type="button"

@@ -73,7 +73,7 @@ describe('SnapshotsView', () => {
       />,
     );
 
-    const rows = screen.getAllByRole('row').slice(1);
+    const rows = screen.getAllByRole('listitem');
     expect(rows).toHaveLength(4);
     expect(within(rows[0]!).getByText('snap-newest')).toBeInTheDocument();
     expect(within(rows[1]!).getByText('snap-tie-high')).toBeInTheDocument();
@@ -292,7 +292,7 @@ describe('SnapshotsView', () => {
 
     render(<SnapshotsView worldId="survival-smp" hostState="idle" snapshots={[snap1, snap2]} />);
 
-    const rows = screen.getAllByRole('row').slice(1);
+    const rows = screen.getAllByRole('listitem');
     const row1 = rows[0]!;
     const row2 = rows[1]!;
 
@@ -514,5 +514,81 @@ describe('SnapshotsView', () => {
       expect(screen.getByText('snap-b-1')).toBeInTheDocument();
       expect(screen.queryByText('snap-a-1')).not.toBeInTheDocument();
     });
+  });
+
+  it('filters snapshots by All, Pinned, and Rolling tabs with live counts', async () => {
+    const user = userEvent.setup();
+    createMockWorldPass();
+
+    const entries: SnapshotEntry[] = [
+      makeSnapshot({
+        snapshotId: 'snap-pin-1',
+        epoch: 3,
+        createdAt: '2026-12-23T10:00:00.000Z',
+        pinned: true,
+      }),
+      makeSnapshot({
+        snapshotId: 'snap-roll-1',
+        epoch: 2,
+        createdAt: '2026-12-22T10:00:00.000Z',
+        pinned: false,
+      }),
+      makeSnapshot({
+        snapshotId: 'snap-roll-2',
+        epoch: 1,
+        createdAt: '2026-12-21T10:00:00.000Z',
+        pinned: false,
+      }),
+    ];
+
+    render(<SnapshotsView worldId="survival-smp" hostState="idle" snapshots={entries} />);
+
+    const allTab = screen.getByRole('button', { name: 'All (3)' });
+    const pinnedTab = screen.getByRole('button', { name: 'Pinned (1)' });
+    const rollingTab = screen.getByRole('button', { name: 'Rolling (2)' });
+
+    expect(allTab).toHaveAttribute('aria-pressed', 'true');
+    expect(pinnedTab).toHaveAttribute('aria-pressed', 'false');
+    expect(rollingTab).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getAllByRole('listitem')).toHaveLength(3);
+
+    await user.click(pinnedTab);
+    expect(pinnedTab).toHaveAttribute('aria-pressed', 'true');
+    expect(allTab).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getAllByRole('listitem')).toHaveLength(1);
+    expect(screen.getByText('snap-pin-1')).toBeInTheDocument();
+    expect(screen.queryByText('snap-roll-1')).not.toBeInTheDocument();
+
+    await user.click(rollingTab);
+    expect(rollingTab).toHaveAttribute('aria-pressed', 'true');
+    expect(pinnedTab).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getAllByRole('listitem')).toHaveLength(2);
+    expect(screen.getByText('snap-roll-1')).toBeInTheDocument();
+    expect(screen.getByText('snap-roll-2')).toBeInTheDocument();
+    expect(screen.queryByText('snap-pin-1')).not.toBeInTheDocument();
+
+    await user.click(allTab);
+    expect(allTab).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getAllByRole('listitem')).toHaveLength(3);
+  });
+
+  it('shows filtered empty state and allows resetting filter back to All', async () => {
+    const user = userEvent.setup();
+    createMockWorldPass();
+
+    const entries: SnapshotEntry[] = [
+      makeSnapshot({ snapshotId: 'snap-only-rolling', epoch: 1, pinned: false }),
+    ];
+
+    render(<SnapshotsView worldId="survival-smp" hostState="idle" snapshots={entries} />);
+
+    await user.click(screen.getByRole('button', { name: 'Pinned (0)' }));
+    expect(screen.getByText('No pinned snapshots in this view')).toBeInTheDocument();
+    expect(screen.queryByRole('listitem')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Show All Snapshots' }));
+    expect(screen.getByRole('button', { name: 'All (1)' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getAllByRole('listitem')).toHaveLength(1);
+    expect(screen.getByText('snap-only-rolling')).toBeInTheDocument();
   });
 });
