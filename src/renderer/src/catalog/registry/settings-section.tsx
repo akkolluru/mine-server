@@ -7,7 +7,11 @@ import {
   type LocalConfig,
   type LocalWorldEntry,
 } from '../../../../shared';
-import { SettingsView } from '../../views/SettingsView';
+import {
+  SettingsView,
+  WorldSpecsGrid,
+  WorldThumbIcon,
+} from '../../views/SettingsView';
 import '../../views/SettingsView.css';
 import type { CatalogGroup, CatalogRenderContext } from '../catalog-types';
 import {
@@ -248,65 +252,21 @@ function SettingsProfileWorldsPreview({ presetId, notify }: CatalogRenderContext
   return (
     <section className="wp-settings" aria-label="Profile, R2 status, and configured worlds">
       <header className="wp-settings-header">
-        <h1>Settings &amp; Onboarding</h1>
-        <p>
-          Configure your display profile, local Minecraft worlds, and encrypted{' '}
-          <code>.worldpass</code> friend invites.
-        </p>
+        <div>
+          <h1>Settings &amp; Onboarding</h1>
+          <p>
+            Configure your display profile, local Minecraft worlds, and encrypted{' '}
+            <code>.worldpass</code> friend invites.
+          </p>
+        </div>
+        <span className="wp-settings-pill wp-settings-pill--sky">OS Keyring Protected</span>
       </header>
 
-      <div className="wp-settings-banner">
-        <strong>Security Reminder:</strong> Always scope your Cloudflare R2 API token to a single
-        bucket. Secrets are stored encrypted in your OS keyring.
-      </div>
-
-      <div className="wp-settings-card">
-        <div className="wp-settings-panel-inner">
-          <section className="wp-settings-section" aria-label="Local profile">
-            <h2>Local Profile</h2>
-            <form className="wp-form-grid" onSubmit={handleSaveProfile}>
-              <label className="wp-field" htmlFor={`${baseId}-display-name`}>
-                <span className="wp-field-label">Display Name</span>
-                <input
-                  id={`${baseId}-display-name`}
-                  className="wp-input"
-                  type="text"
-                  value={displayName}
-                  onChange={(event) => setDisplayName(event.target.value)}
-                  placeholder="Your display name"
-                />
-              </label>
-
-              <div className="wp-field" style={{ justifyContent: 'flex-end' }}>
-                <button type="submit" className="wp-btn wp-btn--primary">
-                  Save Profile
-                </button>
-              </div>
-            </form>
-
-            {profileFeedback !== null ? (
-              <div
-                className={`wp-feedback wp-feedback--${profileFeedback.kind}`}
-                role={profileFeedback.kind === 'error' ? 'alert' : 'status'}
-              >
-                {profileFeedback.message}
-              </div>
-            ) : null}
-          </section>
-
-          <section className="wp-settings-section" aria-label="Keyring and R2 status">
-            <h2>Keyring &amp; R2 Connection Status</h2>
-            <div className="wp-settings-status-row" data-testid="r2-status">
-              <div>
-                {activeWorld?.r2 ? (
-                  <>
-                    <strong>R2 Bucket:</strong> <code>{activeWorld.r2.bucket}</code> &middot;{' '}
-                    <strong>Account:</strong> <code>{activeWorld.r2.accountId}</code>
-                  </>
-                ) : (
-                  <span>Not configured</span>
-                )}
-              </div>
+      <div className="wp-settings-workbench">
+        <aside className="wp-settings-rail" aria-label="Settings categories">
+          <span className="wp-settings-rail-label">Keyring &amp; R2 Status</span>
+          <div className="wp-settings-status-row" data-testid="r2-status">
+            <div className="wp-settings-status-head">
               <span
                 className={`wp-settings-pill ${
                   activeWorld?.r2 ? 'wp-settings-pill--ok' : 'wp-settings-pill--muted'
@@ -315,83 +275,154 @@ function SettingsProfileWorldsPreview({ presetId, notify }: CatalogRenderContext
                 {activeWorld?.r2 ? 'R2 Configured' : 'Not Configured'}
               </span>
             </div>
-          </section>
+            <div className="wp-settings-status-lines">
+              {activeWorld?.r2 ? (
+                <>
+                  <span>
+                    <strong>R2 Bucket:</strong> {activeWorld.r2.bucket}
+                  </span>
+                  <span>
+                    <strong>Account:</strong> {activeWorld.r2.accountId}
+                  </span>
+                </>
+              ) : (
+                <span>Not configured</span>
+              )}
+            </div>
+          </div>
 
-          <section className="wp-settings-section" aria-label="Configured worlds">
-            <h2>Configured Worlds</h2>
-            {config.worlds.length > 0 ? (
-              <ul className="wp-worlds-list">
-                {config.worlds.map((world) => {
-                  const isActive = config.activeWorldId === world.worldId;
-                  const isEditing = editingWorldId === world.worldId;
-                  const isConfirmingRemove = confirmRemoveWorldId === world.worldId;
+          <div className="wp-settings-banner">
+            <strong>Security Reminder:</strong> Always scope your Cloudflare R2 API token to a
+            single bucket. Secrets are stored encrypted in your OS keyring.
+          </div>
+        </aside>
 
-                  return (
-                    <li
-                      key={world.worldId}
-                      className={`wp-world-item ${isActive ? 'wp-world-item--active' : ''}`}
-                    >
-                      <div className="wp-world-item-header">
-                        <div className="wp-world-meta">
-                          <span className="wp-world-name">
-                            {world.displayName ?? world.worldId}
-                          </span>
-                          <span className="wp-world-detail">
-                            {world.worldId} &middot; {world.serverDir}
-                            {world.r2 ? ` · R2: ${world.r2.bucket}` : ''}
-                          </span>
-                        </div>
-                        <div className="wp-world-actions">
-                          {isActive ? (
-                            <span className="wp-settings-pill wp-settings-pill--ok">Active</span>
-                          ) : (
-                            <button
-                              type="button"
-                              className="wp-btn"
-                              onClick={() => handleSelectWorld(world.worldId)}
-                            >
-                              Select World
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="wp-btn"
-                            onClick={() => handleStartEdit(world)}
-                          >
-                            Edit
-                          </button>
-                          {isConfirmingRemove ? (
-                            <>
+        <div className="wp-settings-stage">
+          <div className="wp-settings-panel-inner">
+            <section className="wp-settings-section" aria-label="Local profile">
+              <div className="wp-settings-section-head">
+                <h2>Local Profile</h2>
+                <span className="wp-hint">Shown in topbar &amp; snapshot author metadata</span>
+              </div>
+              <form className="wp-form-grid" onSubmit={handleSaveProfile}>
+                <label className="wp-field" htmlFor={`${baseId}-display-name`}>
+                  <span className="wp-field-label">Display Name</span>
+                  <input
+                    id={`${baseId}-display-name`}
+                    className="wp-input"
+                    type="text"
+                    value={displayName}
+                    onChange={(event) => setDisplayName(event.target.value)}
+                    placeholder="Your display name"
+                  />
+                </label>
+
+                <div className="wp-field wp-field--end">
+                  <div className="wp-actions-row">
+                    <button type="submit" className="wp-btn wp-btn--primary">
+                      Save Profile
+                    </button>
+                  </div>
+                </div>
+              </form>
+
+              {profileFeedback !== null ? (
+                <div
+                  className={`wp-feedback wp-feedback--${profileFeedback.kind}`}
+                  role={profileFeedback.kind === 'error' ? 'alert' : 'status'}
+                >
+                  {profileFeedback.message}
+                </div>
+              ) : null}
+            </section>
+
+            <section className="wp-settings-section" aria-label="Configured worlds">
+              <div className="wp-settings-section-head">
+                <h2>Configured Worlds</h2>
+                <span className="wp-settings-pill">
+                  {config.worlds.length} {config.worlds.length === 1 ? 'World' : 'Worlds'}
+                </span>
+              </div>
+              {config.worlds.length > 0 ? (
+                <ul className="wp-worlds-list">
+                  {config.worlds.map((world) => {
+                    const isActive = config.activeWorldId === world.worldId;
+                    const isEditing = editingWorldId === world.worldId;
+                    const isConfirmingRemove = confirmRemoveWorldId === world.worldId;
+
+                    return (
+                      <li
+                        key={world.worldId}
+                        className={`wp-world-item ${isActive ? 'wp-world-item--active' : ''}`}
+                      >
+                        <div className="wp-world-item-header">
+                          <div className="wp-world-identity">
+                            <div className="wp-world-thumb">
+                              <WorldThumbIcon active={isActive} />
+                            </div>
+                            <div className="wp-world-meta">
+                              <div className="wp-world-name-row">
+                                <span className="wp-world-name">
+                                  {world.displayName ?? world.worldId}
+                                </span>
+                                <span className="wp-settings-pill">{world.worldId}</span>
+                              </div>
+                              <span className="wp-world-detail">{world.serverDir}</span>
+                            </div>
+                          </div>
+                          <div className="wp-world-actions">
+                            {isActive ? (
+                              <span className="wp-settings-pill wp-settings-pill--ok">Active</span>
+                            ) : (
                               <button
                                 type="button"
-                                className="wp-btn wp-btn--danger"
-                                onClick={() => handleConfirmRemove(world.worldId)}
+                                className="wp-btn wp-btn--compact"
+                                onClick={() => handleSelectWorld(world.worldId)}
                               >
-                                Confirm Remove
+                                Select World
                               </button>
-                              <button
-                                type="button"
-                                className="wp-btn"
-                                onClick={() => setConfirmRemoveWorldId(null)}
-                              >
-                                Cancel
-                              </button>
-                            </>
-                          ) : (
+                            )}
                             <button
                               type="button"
-                              className="wp-btn wp-btn--danger"
-                              onClick={() => {
-                                setEditingWorldId(null);
-                                setWorldFeedback(null);
-                                setConfirmRemoveWorldId(world.worldId);
-                              }}
+                              className="wp-btn wp-btn--compact"
+                              onClick={() => handleStartEdit(world)}
                             >
-                              Remove
+                              Edit
                             </button>
-                          )}
+                            {isConfirmingRemove ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="wp-btn wp-btn--danger-solid wp-btn--compact"
+                                  onClick={() => handleConfirmRemove(world.worldId)}
+                                >
+                                  Confirm Remove
+                                </button>
+                                <button
+                                  type="button"
+                                  className="wp-btn wp-btn--compact"
+                                  onClick={() => setConfirmRemoveWorldId(null)}
+                                >
+                                  Cancel
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="wp-btn wp-btn--danger wp-btn--compact"
+                                onClick={() => {
+                                  setEditingWorldId(null);
+                                  setWorldFeedback(null);
+                                  setConfirmRemoveWorldId(world.worldId);
+                                }}
+                              >
+                                Remove
+                              </button>
+                            )}
+                          </div>
                         </div>
-                      </div>
+
+                        <WorldSpecsGrid world={world} />
 
                       {isEditing ? (
                         <form
@@ -584,7 +615,7 @@ function SettingsProfileWorldsPreview({ presetId, notify }: CatalogRenderContext
                 })}
               </ul>
             ) : (
-              <p className="wp-settings-section-sub">
+              <p className="wp-worlds-empty">
                 No worlds configured yet. Add a world below or import a <code>.worldpass</code>{' '}
                 invite.
               </p>
@@ -599,6 +630,7 @@ function SettingsProfileWorldsPreview({ presetId, notify }: CatalogRenderContext
               </div>
             ) : null}
           </section>
+          </div>
         </div>
       </div>
     </section>
@@ -796,33 +828,63 @@ function SettingsCredentialsAddPreview({ notify }: CatalogRenderContext): ReactE
     notify(`Added world "${trimmedWorldId}".`);
   };
 
+  const selectedCredWorld = worlds.find((world) => world.worldId === credWorldId) ?? null;
+
   return (
     <div className="wp-settings">
-      <div className="wp-settings-card">
+      <div className="wp-settings-stage">
         <div className="wp-settings-panel-inner">
           <section className="wp-settings-section" aria-label="Configure or update credentials">
-            <h2>Configure / Update Credentials</h2>
-            <p className="wp-settings-section-sub">
-              Store or rotate Cloudflare R2 API credentials and your playit.gg secret key in the OS
-              keyring. Secrets are never saved in plaintext config files.
-            </p>
+            <div>
+              <h2>Configure / Update Credentials</h2>
+              <p className="wp-settings-section-sub">
+                Store or rotate Cloudflare R2 API credentials and your playit.gg secret key in the OS
+                keyring. Secrets are never saved in plaintext config files.
+              </p>
+            </div>
 
             <form className="wp-form-grid" onSubmit={handleSaveCredentials}>
-              <label className="wp-field" htmlFor={`${baseId}-cred-world`}>
+              <label className="wp-field wp-field--full" htmlFor={`${baseId}-cred-world`}>
                 <span className="wp-field-label">Target World</span>
-                <select
-                  id={`${baseId}-cred-world`}
-                  className="wp-select"
-                  value={credWorldId}
-                  onChange={(event) => setCredWorldId(event.target.value)}
-                >
-                  {worlds.map((world) => (
-                    <option key={world.worldId} value={world.worldId}>
-                      {world.displayName ?? world.worldId} ({world.worldId})
-                    </option>
-                  ))}
-                </select>
+                <div className="wp-select-wrap">
+                  <select
+                    id={`${baseId}-cred-world`}
+                    className="wp-select"
+                    value={credWorldId}
+                    onChange={(event) => setCredWorldId(event.target.value)}
+                  >
+                    {worlds.map((world) => (
+                      <option key={world.worldId} value={world.worldId}>
+                        {world.displayName ?? world.worldId} ({world.worldId})
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </label>
+
+              {selectedCredWorld !== null ? (
+                <div className="wp-field wp-field--full">
+                  <div className="wp-cred-summary">
+                    <div>
+                      {selectedCredWorld.r2 ? (
+                        <>
+                          <strong>Current R2 Bucket:</strong> {selectedCredWorld.r2.bucket} &middot;{' '}
+                          <strong>Account:</strong> {selectedCredWorld.r2.accountId}
+                        </>
+                      ) : (
+                        <span>
+                          <strong>Current R2 Bucket:</strong> Not configured yet for{' '}
+                          {selectedCredWorld.worldId}
+                        </span>
+                      )}
+                    </div>
+                    <span className="wp-cred-summary-note">
+                      Secrets are stored encrypted in your OS keyring. Enter new keys below to save
+                      or rotate.
+                    </span>
+                  </div>
+                </div>
+              ) : null}
 
               <label className="wp-field" htmlFor={`${baseId}-cred-access-key`}>
                 <span className="wp-field-label">R2 Access Key ID</span>
@@ -1186,7 +1248,7 @@ function SettingsInvitesPreview({ presetId, notify }: CatalogRenderContext): Rea
 
   return (
     <div className="wp-settings">
-      <div className="wp-settings-card">
+      <div className="wp-settings-stage">
         <div className="wp-settings-panel-inner">
           <section className="wp-settings-section" aria-label="Import .worldpass invite">
             <h2>Import .worldpass Invite</h2>
@@ -1288,18 +1350,20 @@ function SettingsInvitesPreview({ presetId, notify }: CatalogRenderContext): Rea
             <form className="wp-form-grid" onSubmit={handleExportSubmit}>
               <label className="wp-field" htmlFor={`${baseId}-export-world`}>
                 <span className="wp-field-label">World to Export</span>
-                <select
-                  id={`${baseId}-export-world`}
-                  className="wp-select"
-                  value={exportWorldId}
-                  onChange={(event) => setExportWorldId(event.target.value)}
-                >
-                  {CATALOG_CONFIG.worlds.map((world) => (
-                    <option key={world.worldId} value={world.worldId}>
-                      {world.displayName ?? world.worldId} ({world.worldId})
-                    </option>
-                  ))}
-                </select>
+                <div className="wp-select-wrap">
+                  <select
+                    id={`${baseId}-export-world`}
+                    className="wp-select"
+                    value={exportWorldId}
+                    onChange={(event) => setExportWorldId(event.target.value)}
+                  >
+                    {CATALOG_CONFIG.worlds.map((world) => (
+                      <option key={world.worldId} value={world.worldId}>
+                        {world.displayName ?? world.worldId} ({world.worldId})
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </label>
 
               <label className="wp-field" htmlFor={`${baseId}-export-passphrase`}>
