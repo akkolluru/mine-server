@@ -13,6 +13,7 @@ import {
   type InvitePayload,
   type IpcResult,
   type IpcUpdateInfo,
+  type IpcUpdateProgress,
   type LocalConfig,
 } from '../../src/shared';
 import { ConfigStore, SecretStore, type SafeStorageAdapter } from '../../src/main/config';
@@ -1460,6 +1461,16 @@ describe('registerIpcHandlers', () => {
       .fn<() => Promise<IpcUpdateInfo>>()
       .mockResolvedValueOnce(updateInfo)
       .mockRejectedValueOnce(new WorldPassError('UPDATE_CHECK_FAILED', 'GitHub rate limit'));
+    const downloadUpdate = vi
+      .fn<() => Promise<IpcUpdateProgress>>()
+      .mockResolvedValueOnce({ stage: 'ready', percent: 100 })
+      .mockRejectedValueOnce(new WorldPassError('UPDATE_INSTALL_FAILED', 'Checksum mismatch'));
+    const installUpdate = vi
+      .fn<() => Promise<void>>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(
+        new WorldPassError('UPDATE_INSTALL_FAILED', 'Stop & Upload before installing'),
+      );
     const openExternal = vi.fn<(url: string) => Promise<void>>().mockResolvedValue(undefined);
 
     const reg = registerIpcHandlers({
@@ -1470,6 +1481,8 @@ describe('registerIpcHandlers', () => {
       secretStore,
       getMainWindow: () => null,
       checkForUpdates,
+      downloadUpdate,
+      installUpdate,
       openExternal,
     });
 
@@ -1485,6 +1498,34 @@ describe('registerIpcHandlers', () => {
       error: {
         code: 'UPDATE_CHECK_FAILED',
         message: 'GitHub rate limit',
+      },
+    });
+
+    // updates:download success + error serialization
+    const downloadOk = await ipcMain.invoke<IpcUpdateProgress>(IPC_CHANNELS.updatesDownload);
+    expect(downloadOk).toEqual({ ok: true, data: { stage: 'ready', percent: 100 } });
+    expect(downloadUpdate).toHaveBeenCalledTimes(1);
+
+    const downloadErr = await ipcMain.invoke<IpcUpdateProgress>(IPC_CHANNELS.updatesDownload);
+    expect(downloadErr).toEqual({
+      ok: false,
+      error: {
+        code: 'UPDATE_INSTALL_FAILED',
+        message: 'Checksum mismatch',
+      },
+    });
+
+    // updates:install success + error serialization
+    const installOk = await ipcMain.invoke<void>(IPC_CHANNELS.updatesInstall);
+    expect(installOk).toEqual({ ok: true, data: undefined });
+    expect(installUpdate).toHaveBeenCalledTimes(1);
+
+    const installErr = await ipcMain.invoke<void>(IPC_CHANNELS.updatesInstall);
+    expect(installErr).toEqual({
+      ok: false,
+      error: {
+        code: 'UPDATE_INSTALL_FAILED',
+        message: 'Stop & Upload before installing',
       },
     });
 
@@ -1533,14 +1574,18 @@ describe('registerIpcHandlers', () => {
     }
     expect(openExternal).toHaveBeenCalledTimes(2);
 
-    // dispose() removes both update handlers
+    // dispose() removes all update handlers
     expect(ipcMain.handlers.has(IPC_CHANNELS.updatesCheck)).toBe(true);
+    expect(ipcMain.handlers.has(IPC_CHANNELS.updatesDownload)).toBe(true);
+    expect(ipcMain.handlers.has(IPC_CHANNELS.updatesInstall)).toBe(true);
     expect(ipcMain.handlers.has(IPC_CHANNELS.updatesOpenDownload)).toBe(true);
     reg.dispose();
     expect(ipcMain.handlers.has(IPC_CHANNELS.updatesCheck)).toBe(false);
+    expect(ipcMain.handlers.has(IPC_CHANNELS.updatesDownload)).toBe(false);
+    expect(ipcMain.handlers.has(IPC_CHANNELS.updatesInstall)).toBe(false);
     expect(ipcMain.handlers.has(IPC_CHANNELS.updatesOpenDownload)).toBe(false);
 
-    // Unconfigured optional dependencies fail safely with UPDATE_CHECK_FAILED
+    // Unconfigured optional dependencies fail safely with UPDATE_CHECK_FAILED / UPDATE_INSTALL_FAILED
     const regUnconfigured = registerIpcHandlers({
       ipcMain,
       dialog: { showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })) },
@@ -1553,6 +1598,18 @@ describe('registerIpcHandlers', () => {
     expect(unconfiguredCheck.ok).toBe(false);
     if (!unconfiguredCheck.ok) {
       expect(unconfiguredCheck.error.code).toBe('UPDATE_CHECK_FAILED');
+    }
+    const unconfiguredDownload = await ipcMain.invoke<IpcUpdateProgress>(
+      IPC_CHANNELS.updatesDownload,
+    );
+    expect(unconfiguredDownload.ok).toBe(false);
+    if (!unconfiguredDownload.ok) {
+      expect(unconfiguredDownload.error.code).toBe('UPDATE_INSTALL_FAILED');
+    }
+    const unconfiguredInstall = await ipcMain.invoke<void>(IPC_CHANNELS.updatesInstall);
+    expect(unconfiguredInstall.ok).toBe(false);
+    if (!unconfiguredInstall.ok) {
+      expect(unconfiguredInstall.error.code).toBe('UPDATE_INSTALL_FAILED');
     }
     const unconfiguredOpen = await ipcMain.invoke<void>(IPC_CHANNELS.updatesOpenDownload, {
       url: githubReleaseUrl,

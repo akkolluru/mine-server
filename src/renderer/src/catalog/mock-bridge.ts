@@ -11,6 +11,7 @@ import {
   type IpcLockSnapshot,
   type IpcResult,
   type IpcUpdateInfo,
+  type IpcUpdateProgress,
   type LocalConfig,
   type LocalWorldEntry,
   type SnapshotEntry,
@@ -485,6 +486,7 @@ export function installCatalogMockBridge(): MockBridgeController {
   const stateListeners = new Set<(snapshot: IpcHostControllerSnapshot) => void>();
   const logListeners = new Set<(entry: IpcHostLogEntry) => void>();
   const warningListeners = new Set<(warning: IpcHostWarning) => void>();
+  const updateProgressListeners = new Set<(progress: IpcUpdateProgress) => void>();
 
   const emitHostState = (next: IpcHostControllerSnapshot): void => {
     currentHostSnapshot = next;
@@ -737,7 +739,21 @@ export function installCatalogMockBridge(): MockBridgeController {
     },
     updates: {
       check: () => ok(CATALOG_UPDATE_AVAILABLE),
+      download: () => {
+        const ready: IpcUpdateProgress = { stage: 'ready', percent: 100 };
+        for (const listener of updateProgressListeners) {
+          listener(ready);
+        }
+        return ok(ready);
+      },
+      install: () => ok(undefined),
       openDownload: () => ok(undefined),
+      onProgress: (listener) => {
+        updateProgressListeners.add(listener);
+        return () => {
+          updateProgressListeners.delete(listener);
+        };
+      },
     },
   };
 

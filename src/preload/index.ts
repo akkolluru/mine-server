@@ -26,6 +26,7 @@ import type {
   IpcRestoreSnapshotResult,
   IpcResult,
   IpcUpdateInfo,
+  IpcUpdateProgress,
   IpcUploadSnapshotResult,
   LocalConfig,
   SnapshotEntry,
@@ -195,10 +196,21 @@ const worldpassApi: WorldPassApi = {
     check(): Promise<IpcResult<IpcUpdateInfo>> {
       return ipcRenderer.invoke(IPC_CHANNELS.updatesCheck) as Promise<IpcResult<IpcUpdateInfo>>;
     },
+    download(): Promise<IpcResult<IpcUpdateProgress>> {
+      return ipcRenderer.invoke(IPC_CHANNELS.updatesDownload) as Promise<
+        IpcResult<IpcUpdateProgress>
+      >;
+    },
+    install(): Promise<IpcResult<void>> {
+      return ipcRenderer.invoke(IPC_CHANNELS.updatesInstall) as Promise<IpcResult<void>>;
+    },
     openDownload(request: UpdatesOpenDownloadRequest): Promise<IpcResult<void>> {
       return ipcRenderer.invoke(IPC_CHANNELS.updatesOpenDownload, request) as Promise<
         IpcResult<void>
       >;
+    },
+    onProgress(listener: (progress: IpcUpdateProgress) => void): () => void {
+      return subscribe(IPC_CHANNELS.updatesProgress, listener);
     },
   },
 };

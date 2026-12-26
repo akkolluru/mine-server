@@ -27,6 +27,9 @@ export interface UpdateCheckResult {
   readonly releaseUrl: string;
   readonly downloadUrl: string | null;
   readonly assetName: string | null;
+  readonly autoInstallAssetUrl: string | null;
+  readonly autoInstallAssetName: string | null;
+  readonly checksumUrl: string | null;
   readonly releaseNotes: string | null;
   readonly publishedAt: string | null;
   readonly checkedAt: string;
@@ -269,6 +272,53 @@ export function selectPlatformAsset(
   }
 }
 
+/**
+ * Selects the best macOS `.zip` release asset for in-app auto-installation.
+ * Filters out `.blockmap` files and any assets with disallowed download URLs.
+ */
+export function selectMacZipAsset(
+  assets: readonly GitHubReleaseAsset[],
+  arch: string,
+): GitHubReleaseAsset | null {
+  const safeZipAssets = assets.filter(
+    (asset) =>
+      !asset.name.toLowerCase().endsWith('.blockmap') &&
+      asset.name.toLowerCase().endsWith('.zip') &&
+      isAllowedGitHubDownloadUrl(asset.browser_download_url),
+  );
+
+  if (safeZipAssets.length === 0) {
+    return null;
+  }
+
+  const normalizedArch = arch.trim().toLowerCase();
+  if (normalizedArch.length > 0) {
+    const archMatch = safeZipAssets.find((asset) =>
+      asset.name.toLowerCase().includes(normalizedArch),
+    );
+    if (archMatch !== undefined) {
+      return archMatch;
+    }
+  }
+
+  return safeZipAssets[0] ?? null;
+}
+
+/**
+ * Selects the `SHA256SUMS.txt` checksum manifest asset (case-insensitive)
+ * if present and hosted on an allowed GitHub download URL.
+ */
+export function selectChecksumAsset(
+  assets: readonly GitHubReleaseAsset[],
+): GitHubReleaseAsset | null {
+  const match = assets.find(
+    (asset) =>
+      asset.name.toLowerCase() === 'sha256sums.txt' &&
+      isAllowedGitHubDownloadUrl(asset.browser_download_url),
+  );
+  return match ?? null;
+}
+
 function sanitizeReleaseNotes(body: string | null | undefined): string | null {
   if (body === null || body === undefined) {
     return null;
@@ -332,6 +382,9 @@ export async function checkForGitHubUpdate(
       releaseUrl: fallbackReleaseUrl,
       downloadUrl: null,
       assetName: null,
+      autoInstallAssetUrl: null,
+      autoInstallAssetName: null,
+      checksumUrl: null,
       releaseNotes: null,
       publishedAt: null,
       checkedAt: now().toISOString(),
@@ -383,6 +436,8 @@ export async function checkForGitHubUpdate(
       : fallbackReleaseUrl;
 
   const selectedAsset = selectPlatformAsset(release.assets, platform, arch);
+  const autoInstallAsset = platform === 'darwin' ? selectMacZipAsset(release.assets, arch) : null;
+  const checksumAsset = selectChecksumAsset(release.assets);
   const publishedAt =
     release.published_at !== null &&
     release.published_at !== undefined &&
@@ -398,6 +453,9 @@ export async function checkForGitHubUpdate(
     releaseUrl,
     downloadUrl: selectedAsset?.browser_download_url ?? null,
     assetName: selectedAsset?.name ?? null,
+    autoInstallAssetUrl: autoInstallAsset?.browser_download_url ?? null,
+    autoInstallAssetName: autoInstallAsset?.name ?? null,
+    checksumUrl: checksumAsset?.browser_download_url ?? null,
     releaseNotes: sanitizeReleaseNotes(release.body),
     publishedAt,
     checkedAt: now().toISOString(),

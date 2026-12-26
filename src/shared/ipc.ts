@@ -203,6 +203,21 @@ export interface IpcUpdateInfo {
   readonly releaseNotes: string | null;
   readonly publishedAt: string | null;
   readonly checkedAt: string;
+  readonly canAutoInstall?: boolean;
+  readonly autoInstallAssetUrl?: string | null;
+  readonly autoInstallAssetName?: string | null;
+  readonly checksumUrl?: string | null;
+}
+
+export type UpdateProgressStage =
+  'idle' | 'downloading' | 'verifying' | 'extracting' | 'ready' | 'installing' | 'error';
+
+export interface IpcUpdateProgress {
+  readonly stage: UpdateProgressStage;
+  readonly percent: number | null;
+  readonly bytesDownloaded?: number;
+  readonly totalBytes?: number | null;
+  readonly message?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -457,7 +472,10 @@ export interface WorldPassApi {
   };
   readonly updates: {
     check(): Promise<IpcResult<IpcUpdateInfo>>;
+    download(): Promise<IpcResult<IpcUpdateProgress>>;
+    install(): Promise<IpcResult<void>>;
     openDownload(request: UpdatesOpenDownloadRequest): Promise<IpcResult<void>>;
+    onProgress(listener: (progress: IpcUpdateProgress) => void): () => void;
   };
 }
 

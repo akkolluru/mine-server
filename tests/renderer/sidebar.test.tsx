@@ -3,7 +3,12 @@
 import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import type { IpcHostControllerSnapshot, IpcUpdateInfo, LocalWorldEntry } from '../../src/shared';
+import type {
+  IpcHostControllerSnapshot,
+  IpcUpdateInfo,
+  IpcUpdateProgress,
+  LocalWorldEntry,
+} from '../../src/shared';
 import { AppShell } from '../../src/renderer/src/components/AppShell';
 import { Sidebar } from '../../src/renderer/src/components/Sidebar';
 import { useWorldPassState } from '../../src/renderer/src/hooks/useWorldPassState';
@@ -375,6 +380,175 @@ describe('Sidebar', () => {
     expect(onDownloadUpdate).toHaveBeenLastCalledWith(
       'https://github.com/kaushik/worldpass/releases/tag/v0.2.0',
     );
+  });
+
+  it('renders auto-install states (Download & Install, progress bar, Restart to Update) when canAutoInstall is true', async () => {
+    const user = userEvent.setup();
+    const onDownloadAndInstall = vi.fn();
+    const onRestartToUpdate = vi.fn();
+
+    const autoInstallInfo: IpcUpdateInfo = {
+      currentVersion: '0.1.0',
+      latestVersion: '0.2.0',
+      updateAvailable: true,
+      releaseUrl: 'https://github.com/kaushik/worldpass/releases/tag/v0.2.0',
+      downloadUrl: 'https://github.com/kaushik/worldpass/releases/download/v0.2.0/WorldPass.zip',
+      assetName: 'WorldPass.zip',
+      releaseNotes: null,
+      publishedAt: '2026-12-25T10:00:00.000Z',
+      checkedAt: '2026-12-25T12:00:00.000Z',
+      canAutoInstall: true,
+    };
+
+    const { container, rerender } = render(
+      <Sidebar
+        worlds={TWO_WORLDS}
+        activeWorldId="survival-smp"
+        activeView="dashboard"
+        status={{ label: 'Idle', variant: 'idle' }}
+        displayName="Kaushik"
+        onSelectWorld={vi.fn()}
+        onSelectView={vi.fn()}
+        updateInfo={autoInstallInfo}
+        updateProgress={null}
+        onDownloadAndInstall={onDownloadAndInstall}
+        onRestartToUpdate={onRestartToUpdate}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /Kaushik/i }));
+
+    // Initial state: Download & Install button
+    const downloadInstallBtn = screen.getByRole('button', { name: 'Download & Install' });
+    expect(downloadInstallBtn).toBeEnabled();
+    await user.click(downloadInstallBtn);
+    expect(onDownloadAndInstall).toHaveBeenCalledTimes(1);
+
+    // Downloading stage: progress label + progress bar
+    const downloadingProgress: IpcUpdateProgress = {
+      stage: 'downloading',
+      percent: 45,
+    };
+    rerender(
+      <Sidebar
+        worlds={TWO_WORLDS}
+        activeWorldId="survival-smp"
+        activeView="dashboard"
+        status={{ label: 'Idle', variant: 'idle' }}
+        displayName="Kaushik"
+        onSelectWorld={vi.fn()}
+        onSelectView={vi.fn()}
+        updateInfo={autoInstallInfo}
+        updateProgress={downloadingProgress}
+        onDownloadAndInstall={onDownloadAndInstall}
+        onRestartToUpdate={onRestartToUpdate}
+      />,
+    );
+
+    expect(screen.getByText('Downloading... 45%')).toBeInTheDocument();
+    const progressBar = container.querySelector('.shell-update-progress');
+    const progressFill = container.querySelector('.shell-update-progress-fill');
+    expect(progressBar).not.toBeNull();
+    expect(progressFill).toHaveStyle({ width: '45%' });
+
+    // Verifying and extracting stages
+    rerender(
+      <Sidebar
+        worlds={TWO_WORLDS}
+        activeWorldId="survival-smp"
+        activeView="dashboard"
+        status={{ label: 'Idle', variant: 'idle' }}
+        displayName="Kaushik"
+        onSelectWorld={vi.fn()}
+        onSelectView={vi.fn()}
+        updateInfo={autoInstallInfo}
+        updateProgress={{ stage: 'verifying', percent: 100 }}
+        onDownloadAndInstall={onDownloadAndInstall}
+        onRestartToUpdate={onRestartToUpdate}
+      />,
+    );
+    expect(screen.getByText('Verifying checksum...')).toBeInTheDocument();
+
+    rerender(
+      <Sidebar
+        worlds={TWO_WORLDS}
+        activeWorldId="survival-smp"
+        activeView="dashboard"
+        status={{ label: 'Idle', variant: 'idle' }}
+        displayName="Kaushik"
+        onSelectWorld={vi.fn()}
+        onSelectView={vi.fn()}
+        updateInfo={autoInstallInfo}
+        updateProgress={{ stage: 'extracting', percent: null }}
+        onDownloadAndInstall={onDownloadAndInstall}
+        onRestartToUpdate={onRestartToUpdate}
+      />,
+    );
+    expect(screen.getByText('Extracting update...')).toBeInTheDocument();
+
+    // Ready stage: Restart to Update enabled when session inactive
+    rerender(
+      <Sidebar
+        worlds={TWO_WORLDS}
+        activeWorldId="survival-smp"
+        activeView="dashboard"
+        status={{ label: 'Idle', variant: 'idle' }}
+        displayName="Kaushik"
+        onSelectWorld={vi.fn()}
+        onSelectView={vi.fn()}
+        updateInfo={autoInstallInfo}
+        updateProgress={{ stage: 'ready', percent: 100 }}
+        sessionActive={false}
+        onDownloadAndInstall={onDownloadAndInstall}
+        onRestartToUpdate={onRestartToUpdate}
+      />,
+    );
+
+    const restartBtn = screen.getByRole('button', { name: 'Restart to Update' });
+    expect(restartBtn).toBeEnabled();
+    await user.click(restartBtn);
+    expect(onRestartToUpdate).toHaveBeenCalledTimes(1);
+
+    // Ready stage while sessionActive: Restart to Update must be disabled
+    rerender(
+      <Sidebar
+        worlds={TWO_WORLDS}
+        activeWorldId="survival-smp"
+        activeView="dashboard"
+        status={{ label: 'Hosting', variant: 'hosting' }}
+        displayName="Kaushik"
+        onSelectWorld={vi.fn()}
+        onSelectView={vi.fn()}
+        updateInfo={autoInstallInfo}
+        updateProgress={{ stage: 'ready', percent: 100 }}
+        sessionActive
+        onDownloadAndInstall={onDownloadAndInstall}
+        onRestartToUpdate={onRestartToUpdate}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: 'Restart to Update' })).toBeDisabled();
+    expect(screen.getByText('Stop & Upload before installing.')).toBeInTheDocument();
+
+    // Installing stage: Restart to Update disabled
+    rerender(
+      <Sidebar
+        worlds={TWO_WORLDS}
+        activeWorldId="survival-smp"
+        activeView="dashboard"
+        status={{ label: 'Idle', variant: 'idle' }}
+        displayName="Kaushik"
+        onSelectWorld={vi.fn()}
+        onSelectView={vi.fn()}
+        updateInfo={autoInstallInfo}
+        updateProgress={{ stage: 'installing', percent: 100 }}
+        sessionActive={false}
+        onDownloadAndInstall={onDownloadAndInstall}
+        onRestartToUpdate={onRestartToUpdate}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: 'Restart to Update' })).toBeDisabled();
   });
 
   it('renders inline alert when updateError is set', async () => {

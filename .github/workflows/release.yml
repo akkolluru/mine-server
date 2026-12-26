@@ -24,7 +24,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: worldpass-macos-arm64
-          path: dist/*.dmg
+          path: |
+            dist/*.dmg
+            dist/*.zip
           if-no-files-found: error
 
   build-win:
@@ -43,13 +45,14 @@ jobs:
       - run: npm run build
       - name: Package Windows installer
         shell: bash
-        run: npx electron-builder --win --publish never "-c.win.signAndEditExecutable=true"
+        run: npx electron-builder --win --publish never "-c.win.signAndEditExecutable=true" "-c.publish.provider=github" "-c.publish.owner=akkolluru" "-c.publish.repo=mine-server"
       - uses: actions/upload-artifact@v4
         with:
           name: worldpass-windows-x64
           path: |
             dist/*.exe
             dist/*.exe.blockmap
+            dist/latest.yml
           if-no-files-found: error
 
   release:
@@ -63,6 +66,11 @@ jobs:
         with:
           path: release-artifacts
           merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-artifacts
+          sha256sum *.dmg *.zip *.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: release-artifacts/*

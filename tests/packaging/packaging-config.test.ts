@@ -122,6 +122,7 @@ describe('electron-builder.yml configuration', () => {
     expect(macSection).toContain('icon: build/icon.png');
     expect(macSection).toContain('category: public.app-category.utilities');
     expect(macSection).toContain('target: dmg');
+    expect(macSection).toContain('target: zip');
     expect(macSection).toContain('- arm64');
 
     const dmgSection = getYamlSection(yaml, 'dmg');
@@ -230,19 +231,25 @@ describe('application icon assets', () => {
 describe('GitHub Actions release workflow', () => {
   const workflowPath = resolve(ROOT_DIR, '.github/workflows/release.yml');
 
-  it('exists and defines macOS, Windows, and GitHub release jobs', () => {
+  it('exists and defines macOS, Windows, and GitHub release jobs with auto-updater artifacts and checksums', () => {
     expect(existsSync(workflowPath)).toBe(true);
     const workflow = readFileSync(workflowPath, 'utf8');
 
     expect(workflow).toContain('build-mac:');
     expect(workflow).toContain('macos-latest');
     expect(workflow).toContain('npm run dist:mac');
+    expect(workflow).toContain('dist/*.zip');
 
     expect(workflow).toContain('build-win:');
     expect(workflow).toContain('windows-latest');
     expect(workflow).toContain('signAndEditExecutable=true');
+    expect(workflow).toContain('-c.publish.provider=github');
+    expect(workflow).toContain('-c.publish.owner=akkolluru');
+    expect(workflow).toContain('-c.publish.repo=mine-server');
+    expect(workflow).toContain('dist/latest.yml');
 
     expect(workflow).toContain('release:');
+    expect(workflow).toContain('SHA256SUMS.txt');
     expect(workflow).toContain('softprops/action-gh-release@v2');
   });
 });

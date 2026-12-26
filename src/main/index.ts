@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { ConfigStore, createElectronSafeStorageAdapter, SecretStore } from './config';
 import { HostController } from './controller';
 import { registerIpcHandlers, type IpcHandlerRegistration } from './ipc';
+import { IPC_CHANNELS } from '../shared/channels';
 import {
   createCloseGuardStopAction,
   createTrayController,
@@ -12,7 +13,7 @@ import {
   promptCloseGuardDialog,
   type TrayController,
 } from './tray';
-import { checkForGitHubUpdate } from './updates';
+import { UpdateManager } from './updates';
 
 let mainWindow: BrowserWindow | null = null;
 let hostController: HostController | null = null;
@@ -218,6 +219,19 @@ if (!gotSingleInstanceLock) {
     });
     hostController = controller;
 
+    const updateManager = new UpdateManager({
+      currentVersion: app.getVersion(),
+      isPackaged: app.isPackaged,
+      execPath: process.execPath,
+      isSessionActive: () => isCloseGuardActive(controller.getSnapshot().state),
+      quitForUpdate: (quitApp = true) => {
+        isQuitting = true;
+        if (quitApp) {
+          app.quit();
+        }
+      },
+    });
+
     ipcRegistration = registerIpcHandlers({
       ipcMain,
       dialog,
@@ -225,7 +239,14 @@ if (!gotSingleInstanceLock) {
       configStore,
       secretStore,
       getMainWindow: () => mainWindow,
-      checkForUpdates: () => checkForGitHubUpdate({ currentVersion: app.getVersion() }),
+      checkForUpdates: () => updateManager.check(),
+      downloadUpdate: () =>
+        updateManager.download((progress) => {
+          if (mainWindow !== null && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send(IPC_CHANNELS.updatesProgress, progress);
+          }
+        }),
+      installUpdate: () => updateManager.install(),
       openExternal: (url) => shell.openExternal(url),
     });
 

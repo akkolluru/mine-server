@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
-import type { IpcHostState, IpcUpdateInfo, LocalConfig, LocalWorldEntry } from '../../shared';
+import type {
+  IpcHostState,
+  IpcUpdateInfo,
+  IpcUpdateProgress,
+  LocalConfig,
+  LocalWorldEntry,
+} from '../../shared';
 import { AppShell } from './components/AppShell';
 import { Sidebar } from './components/Sidebar';
 import {
@@ -50,6 +56,7 @@ export function App(): ReactElement {
   const [restoringSnapshot, setRestoringSnapshot] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [updateInfo, setUpdateInfo] = useState<IpcUpdateInfo | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<IpcUpdateProgress | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -98,6 +105,12 @@ export function App(): ReactElement {
         clearTimeout(toastTimerRef.current);
       }
     };
+  }, []);
+
+  useEffect(() => {
+    return window.worldpass.updates.onProgress((progress) => {
+      setUpdateProgress(progress);
+    });
   }, []);
 
   const worlds: readonly LocalWorldEntry[] = config?.worlds ?? EMPTY_WORLDS;
@@ -505,6 +518,50 @@ export function App(): ReactElement {
     [notify],
   );
 
+  const handleDownloadAndInstall = useCallback(async () => {
+    setUpdateError(null);
+    setUpdateProgress({ stage: 'downloading', percent: 0 });
+    try {
+      const result = await window.worldpass.updates.download();
+      if (!result.ok) {
+        setUpdateProgress(null);
+        setUpdateError(result.error.message);
+        notify(result.error.message);
+        return;
+      }
+      setUpdateProgress(result.data);
+      setUpdateError(null);
+      notify('Update downloaded and ready to install.');
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      setUpdateProgress(null);
+      setUpdateError(message);
+      notify(message);
+    }
+  }, [notify]);
+
+  const handleRestartToUpdate = useCallback(async () => {
+    setUpdateError(null);
+    setUpdateProgress({ stage: 'installing', percent: 100 });
+    try {
+      const result = await window.worldpass.updates.install();
+      if (!result.ok) {
+        setUpdateProgress((prev) =>
+          prev?.stage === 'installing' ? { stage: 'ready', percent: 100 } : prev,
+        );
+        setUpdateError(result.error.message);
+        notify(result.error.message);
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      setUpdateProgress((prev) =>
+        prev?.stage === 'installing' ? { stage: 'ready', percent: 100 } : prev,
+      );
+      setUpdateError(message);
+      notify(message);
+    }
+  }, [notify]);
+
   const showConflictModal = snapshot.state === 'conflict' && !conflictDismissed;
   const showRetryModal = snapshot.state === 'upload_failed' && !retryDismissed;
   const showForceKillModal = snapshot.stopTimedOut && !forceKillDismissed;
@@ -546,6 +603,7 @@ export function App(): ReactElement {
             onSelectView={setActiveView}
             disabledWorldSwitch={sessionActive || busy || restoringSnapshot}
             updateInfo={updateInfo}
+            updateProgress={updateProgress}
             checkingUpdates={checkingUpdates}
             updateError={updateError}
             sessionActive={sessionActive}
@@ -554,6 +612,12 @@ export function App(): ReactElement {
             }}
             onDownloadUpdate={(url) => {
               void handleDownloadUpdate(url);
+            }}
+            onDownloadAndInstall={() => {
+              void handleDownloadAndInstall();
+            }}
+            onRestartToUpdate={() => {
+              void handleRestartToUpdate();
             }}
           />
         }

@@ -45,6 +45,9 @@ export const IPC_CHANNELS = {
   // Updates
   updatesCheck: 'updates:check',
   updatesOpenDownload: 'updates:openDownload',
+  updatesDownload: 'updates:download',
+  updatesInstall: 'updates:install',
+  updatesProgress: 'updates:progress',
 } as const;
 
 export type IpcChannelName = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];

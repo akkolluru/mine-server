@@ -9,6 +9,7 @@ import type {
   IpcHostControllerSnapshot,
   IpcHostLogEntry,
   IpcHostWarning,
+  IpcUpdateProgress,
   LocalConfig,
   WorldPassApi,
 } from '../../src/shared';
@@ -23,6 +24,7 @@ export interface MockWorldPassHandle {
   readonly emitStateChange: (snapshot: IpcHostControllerSnapshot) => void;
   readonly emitLog: (entry: IpcHostLogEntry) => void;
   readonly emitWarning: (warning: IpcHostWarning) => void;
+  readonly emitUpdateProgress: (progress: IpcUpdateProgress) => void;
   readonly mocks: {
     readonly stateGet: Mock;
     readonly hostStart: Mock;
@@ -49,6 +51,8 @@ export interface MockWorldPassHandle {
     readonly configPickDirectory: Mock;
     readonly configPickFile: Mock;
     readonly updatesCheck: Mock;
+    readonly updatesDownload: Mock;
+    readonly updatesInstall: Mock;
     readonly updatesOpenDownload: Mock;
   };
 }
@@ -78,6 +82,7 @@ export function createMockWorldPass(options?: {
   const stateListeners = new Set<(snapshot: IpcHostControllerSnapshot) => void>();
   const logListeners = new Set<(entry: IpcHostLogEntry) => void>();
   const warningListeners = new Set<(warning: IpcHostWarning) => void>();
+  const updateProgressListeners = new Set<(progress: IpcUpdateProgress) => void>();
 
   const initialSnapshot = options?.initialSnapshot ?? EMPTY_HOST_SNAPSHOT;
   const initialConfig = options?.initialConfig ?? DEFAULT_TEST_CONFIG;
@@ -149,6 +154,11 @@ export function createMockWorldPass(options?: {
       checkedAt: '2026-12-25T12:00:00.000Z',
     },
   });
+  const updatesDownload = vi.fn().mockResolvedValue({
+    ok: true,
+    data: { stage: 'ready', percent: 100 } satisfies IpcUpdateProgress,
+  });
+  const updatesInstall = vi.fn().mockResolvedValue({ ok: true, data: undefined });
   const updatesOpenDownload = vi.fn().mockResolvedValue({ ok: true, data: undefined });
 
   const api: WorldPassApi = {
@@ -206,7 +216,15 @@ export function createMockWorldPass(options?: {
     },
     updates: {
       check: updatesCheck,
+      download: updatesDownload,
+      install: updatesInstall,
       openDownload: updatesOpenDownload,
+      onProgress(listener) {
+        updateProgressListeners.add(listener);
+        return () => {
+          updateProgressListeners.delete(listener);
+        };
+      },
     },
   };
 
@@ -231,6 +249,11 @@ export function createMockWorldPass(options?: {
     emitWarning(warning) {
       for (const listener of warningListeners) {
         listener(warning);
+      }
+    },
+    emitUpdateProgress(progress) {
+      for (const listener of updateProgressListeners) {
+        listener(progress);
       }
     },
     mocks: {
@@ -259,6 +282,8 @@ export function createMockWorldPass(options?: {
       configPickDirectory,
       configPickFile,
       updatesCheck,
+      updatesDownload,
+      updatesInstall,
       updatesOpenDownload,
     },
   };

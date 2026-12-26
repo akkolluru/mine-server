@@ -30,7 +30,8 @@ export type WorldPassErrorCode =
   | 'CONFLICT_REQUIRED'
   | 'UPLOAD_FAILED'
   | 'WORLD_NOT_CONFIGURED'
-  | 'UPDATE_CHECK_FAILED';
+  | 'UPDATE_CHECK_FAILED'
+  | 'UPDATE_INSTALL_FAILED';
 
 export interface WorldPassErrorOptions {
   readonly cause?: unknown;

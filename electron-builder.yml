@@ -59,6 +59,9 @@ mac:
     - target: dmg
       arch:
         - arm64
+    - target: zip
+      arch:
+        - arm64
 dmg:
   title: WorldPass
   contents:

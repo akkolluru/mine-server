@@ -42,6 +42,7 @@ import {
   type IpcRestoreSnapshotResult,
   type IpcResult,
   type IpcUpdateInfo,
+  type IpcUpdateProgress,
   type IpcUploadSnapshotResult,
   type LocalConfig,
   type LocalWorldEntry,
@@ -115,6 +116,8 @@ export interface IpcHandlerDeps {
   readonly getMainWindow: () => MainWindowLike | null;
   readonly now?: () => Date;
   readonly checkForUpdates?: () => Promise<IpcUpdateInfo>;
+  readonly downloadUpdate?: () => Promise<IpcUpdateProgress>;
+  readonly installUpdate?: () => Promise<void>;
   readonly openExternal?: (url: string) => Promise<void>;
 }
 
@@ -924,6 +927,20 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): IpcHandlerRegistratio
       throw new WorldPassError('UPDATE_CHECK_FAILED', 'Update checker is not configured.');
     }
     return await deps.checkForUpdates();
+  });
+
+  registerNoArg<IpcUpdateProgress>(IPC_CHANNELS.updatesDownload, async () => {
+    if (deps.downloadUpdate === undefined) {
+      throw new WorldPassError('UPDATE_INSTALL_FAILED', 'Update downloader is not configured.');
+    }
+    return await deps.downloadUpdate();
+  });
+
+  registerNoArg<void>(IPC_CHANNELS.updatesInstall, async () => {
+    if (deps.installUpdate === undefined) {
+      throw new WorldPassError('UPDATE_INSTALL_FAILED', 'Update installer is not configured.');
+    }
+    await deps.installUpdate();
   });
 
   registerValidated(

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactElement } from 'react';
-import type { IpcUpdateInfo, LocalWorldEntry } from '../../../shared';
+import type { IpcUpdateInfo, IpcUpdateProgress, LocalWorldEntry } from '../../../shared';
 import type { NavView, StatusBadgeInfo, StatusVariant } from '../types';
 
 export interface SidebarProps {
@@ -12,11 +12,14 @@ export interface SidebarProps {
   readonly onSelectView: (view: NavView) => void;
   readonly disabledWorldSwitch?: boolean;
   readonly updateInfo?: IpcUpdateInfo | null;
+  readonly updateProgress?: IpcUpdateProgress | null;
   readonly checkingUpdates?: boolean;
   readonly updateError?: string | null;
   readonly sessionActive?: boolean;
   readonly onCheckForUpdates?: () => void;
   readonly onDownloadUpdate?: (url: string) => void;
+  readonly onDownloadAndInstall?: () => void;
+  readonly onRestartToUpdate?: () => void;
 }
 
 interface NavItem {
@@ -234,11 +237,14 @@ export function Sidebar({
   onSelectView,
   disabledWorldSwitch = false,
   updateInfo = null,
+  updateProgress = null,
   checkingUpdates = false,
   updateError = null,
   sessionActive = false,
   onCheckForUpdates,
   onDownloadUpdate,
+  onDownloadAndInstall,
+  onRestartToUpdate,
 }: SidebarProps): ReactElement {
   const [popoverOpen, setPopoverOpen] = useState(false);
   const utilityRef = useRef<HTMLDivElement | null>(null);
@@ -420,15 +426,83 @@ export function Sidebar({
                       <span className="shell-update-badge">
                         {`Update available: v${updateInfo.latestVersion}`}
                       </span>
-                      <button
-                        type="button"
-                        className="btn primary shell-popover-btn"
-                        onClick={() =>
-                          onDownloadUpdate?.(updateInfo.downloadUrl ?? updateInfo.releaseUrl)
-                        }
-                      >
-                        Download Update
-                      </button>
+                      {updateInfo.canAutoInstall === true ? (
+                        (() => {
+                          if (
+                            updateProgress?.stage === 'downloading' ||
+                            updateProgress?.stage === 'verifying' ||
+                            updateProgress?.stage === 'extracting'
+                          ) {
+                            const percent =
+                              updateProgress.percent !== null
+                                ? Math.max(0, Math.min(100, Math.round(updateProgress.percent)))
+                                : updateProgress.stage === 'downloading'
+                                  ? 0
+                                  : 100;
+                            const label =
+                              updateProgress.stage === 'verifying'
+                                ? 'Verifying checksum...'
+                                : updateProgress.stage === 'extracting'
+                                  ? 'Extracting update...'
+                                  : `Downloading... ${percent}%`;
+
+                            return (
+                              <>
+                                <span className="shell-update-status">{label}</span>
+                                <div
+                                  className="shell-update-progress"
+                                  role="progressbar"
+                                  aria-valuemin={0}
+                                  aria-valuemax={100}
+                                  aria-valuenow={percent}
+                                  aria-label={label}
+                                >
+                                  <div
+                                    className="shell-update-progress-fill"
+                                    style={{ width: `${percent}%` }}
+                                  />
+                                </div>
+                              </>
+                            );
+                          }
+
+                          if (
+                            updateProgress?.stage === 'ready' ||
+                            updateProgress?.stage === 'installing'
+                          ) {
+                            return (
+                              <button
+                                type="button"
+                                className="btn primary shell-popover-btn"
+                                disabled={sessionActive || updateProgress.stage === 'installing'}
+                                onClick={() => onRestartToUpdate?.()}
+                              >
+                                Restart to Update
+                              </button>
+                            );
+                          }
+
+                          return (
+                            <button
+                              type="button"
+                              className="btn primary shell-popover-btn"
+                              onClick={() => onDownloadAndInstall?.()}
+                            >
+                              Download &amp; Install
+                            </button>
+                          );
+                        })()
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn primary shell-popover-btn"
+                          onClick={() =>
+                            onDownloadUpdate?.(updateInfo.downloadUrl ?? updateInfo.releaseUrl)
+                          }
+                        >
+                          Download Update
+                        </button>
+                      )}
                       {sessionActive && (
                         <span className="shell-update-reminder">
                           Stop &amp; Upload before installing.

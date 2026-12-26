@@ -7,6 +7,8 @@ import {
   compareSemver,
   isAllowedGitHubDownloadUrl,
   normalizeVersion,
+  selectChecksumAsset,
+  selectMacZipAsset,
   selectPlatformAsset,
   type GitHubReleaseAsset,
 } from '../../src/main/updates';
@@ -192,6 +194,73 @@ describe('selectPlatformAsset', () => {
   });
 });
 
+describe('selectMacZipAsset', () => {
+  const zipAssets: readonly GitHubReleaseAsset[] = [
+    {
+      name: 'WorldPass-1.0.0-x64-mac.zip',
+      browser_download_url:
+        'https://github.com/akkolluru/mine-server/releases/download/v1.0.0/WorldPass-1.0.0-x64-mac.zip',
+    },
+    {
+      name: 'WorldPass-1.0.0-arm64-mac.zip.blockmap',
+      browser_download_url:
+        'https://github.com/akkolluru/mine-server/releases/download/v1.0.0/WorldPass-1.0.0-arm64-mac.zip.blockmap',
+    },
+    {
+      name: 'WorldPass-1.0.0-arm64-mac.zip',
+      browser_download_url:
+        'https://github.com/akkolluru/mine-server/releases/download/v1.0.0/WorldPass-1.0.0-arm64-mac.zip',
+    },
+    {
+      name: 'WorldPass-1.0.0-arm64.dmg',
+      browser_download_url:
+        'https://github.com/akkolluru/mine-server/releases/download/v1.0.0/WorldPass-1.0.0-arm64.dmg',
+    },
+  ];
+
+  it('selects architecture-matching .zip while ignoring .blockmap and .dmg', () => {
+    expect(selectMacZipAsset(zipAssets, 'arm64')?.name).toBe('WorldPass-1.0.0-arm64-mac.zip');
+    expect(selectMacZipAsset(zipAssets, 'x64')?.name).toBe('WorldPass-1.0.0-x64-mac.zip');
+  });
+
+  it('falls back to the first valid .zip when arch does not match', () => {
+    expect(selectMacZipAsset(zipAssets, 'universal')?.name).toBe('WorldPass-1.0.0-x64-mac.zip');
+  });
+
+  it('filters out .zip assets with disallowed download URLs', () => {
+    const unsafe: readonly GitHubReleaseAsset[] = [
+      {
+        name: 'WorldPass-1.0.0-arm64-mac.zip',
+        browser_download_url: 'https://evil.example.com/WorldPass-1.0.0-arm64-mac.zip',
+      },
+    ];
+    expect(selectMacZipAsset(unsafe, 'arm64')).toBeNull();
+  });
+});
+
+describe('selectChecksumAsset', () => {
+  it('finds SHA256SUMS.txt case-insensitively on allowed GitHub URLs', () => {
+    const assets: readonly GitHubReleaseAsset[] = [
+      {
+        name: 'sha256sums.txt',
+        browser_download_url:
+          'https://github.com/akkolluru/mine-server/releases/download/v1.0.0/sha256sums.txt',
+      },
+    ];
+    expect(selectChecksumAsset(assets)?.name).toBe('sha256sums.txt');
+  });
+
+  it('rejects SHA256SUMS.txt hosted on disallowed domains', () => {
+    const assets: readonly GitHubReleaseAsset[] = [
+      {
+        name: 'SHA256SUMS.txt',
+        browser_download_url: 'https://evil.example.com/SHA256SUMS.txt',
+      },
+    ];
+    expect(selectChecksumAsset(assets)).toBeNull();
+  });
+});
+
 describe('checkForGitHubUpdate', () => {
   const fixedNow = (): Date => new Date('2026-05-01T12:00:00.000Z');
 
@@ -207,6 +276,16 @@ describe('checkForGitHubUpdate', () => {
             name: 'WorldPass-0.2.0-arm64.dmg',
             browser_download_url:
               'https://github.com/akkolluru/mine-server/releases/download/v0.2.0/WorldPass-0.2.0-arm64.dmg',
+          },
+          {
+            name: 'WorldPass-0.2.0-arm64-mac.zip',
+            browser_download_url:
+              'https://github.com/akkolluru/mine-server/releases/download/v0.2.0/WorldPass-0.2.0-arm64-mac.zip',
+          },
+          {
+            name: 'SHA256SUMS.txt',
+            browser_download_url:
+              'https://github.com/akkolluru/mine-server/releases/download/v0.2.0/SHA256SUMS.txt',
           },
         ],
       }),
@@ -240,6 +319,11 @@ describe('checkForGitHubUpdate', () => {
       downloadUrl:
         'https://github.com/akkolluru/mine-server/releases/download/v0.2.0/WorldPass-0.2.0-arm64.dmg',
       assetName: 'WorldPass-0.2.0-arm64.dmg',
+      autoInstallAssetUrl:
+        'https://github.com/akkolluru/mine-server/releases/download/v0.2.0/WorldPass-0.2.0-arm64-mac.zip',
+      autoInstallAssetName: 'WorldPass-0.2.0-arm64-mac.zip',
+      checksumUrl:
+        'https://github.com/akkolluru/mine-server/releases/download/v0.2.0/SHA256SUMS.txt',
       releaseNotes: '## Highlights\n- Added automatic update checks.',
       publishedAt: '2026-05-01T10:00:00Z',
       checkedAt: '2026-05-01T12:00:00.000Z',
@@ -273,6 +357,52 @@ describe('checkForGitHubUpdate', () => {
     expect(result.releaseNotes).toHaveLength(2_000);
     expect(result.downloadUrl).toBeNull();
     expect(result.assetName).toBeNull();
+    expect(result.autoInstallAssetUrl).toBeNull();
+    expect(result.autoInstallAssetName).toBeNull();
+    expect(result.checksumUrl).toBeNull();
+  });
+
+  it('sets autoInstallAsset fields to null on non-darwin platforms while preserving checksumUrl', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      createJsonResponse({
+        tag_name: 'v0.2.0',
+        html_url: 'https://github.com/akkolluru/mine-server/releases/tag/v0.2.0',
+        body: 'Release notes',
+        published_at: '2026-05-01T10:00:00Z',
+        assets: [
+          {
+            name: 'WorldPass-0.2.0-arm64-mac.zip',
+            browser_download_url:
+              'https://github.com/akkolluru/mine-server/releases/download/v0.2.0/WorldPass-0.2.0-arm64-mac.zip',
+          },
+          {
+            name: 'WorldPass-Setup-0.2.0.exe',
+            browser_download_url:
+              'https://github.com/akkolluru/mine-server/releases/download/v0.2.0/WorldPass-Setup-0.2.0.exe',
+          },
+          {
+            name: 'SHA256SUMS.txt',
+            browser_download_url:
+              'https://github.com/akkolluru/mine-server/releases/download/v0.2.0/SHA256SUMS.txt',
+          },
+        ],
+      }),
+    );
+
+    const result = await checkForGitHubUpdate({
+      currentVersion: '0.1.0',
+      platform: 'win32',
+      arch: 'x64',
+      fetchImpl: fetchMock,
+      now: fixedNow,
+    });
+
+    expect(result.assetName).toBe('WorldPass-Setup-0.2.0.exe');
+    expect(result.autoInstallAssetUrl).toBeNull();
+    expect(result.autoInstallAssetName).toBeNull();
+    expect(result.checksumUrl).toBe(
+      'https://github.com/akkolluru/mine-server/releases/download/v0.2.0/SHA256SUMS.txt',
+    );
   });
 
   it('handles 404 cleanly when no releases have been published yet', async () => {
@@ -296,6 +426,9 @@ describe('checkForGitHubUpdate', () => {
       releaseUrl: 'https://github.com/custom-owner/custom-repo/releases',
       downloadUrl: null,
       assetName: null,
+      autoInstallAssetUrl: null,
+      autoInstallAssetName: null,
+      checksumUrl: null,
       releaseNotes: null,
       publishedAt: null,
       checkedAt: '2026-05-01T12:00:00.000Z',
