@@ -652,4 +652,74 @@ describe('SettingsView', () => {
       expect(onSecretsUpdated).toHaveBeenCalledWith('survival-smp');
     });
   });
+
+  it('displays configured server details visibly on each Configured World row without opening Edit', () => {
+    createMockWorldPass();
+    const detailedConfig: LocalConfig = {
+      ...DEFAULT_TEST_CONFIG,
+      activeWorldId: 'survival-smp',
+      worlds: [
+        {
+          worldId: 'survival-smp',
+          displayName: 'Survival SMP',
+          serverDir: '/mc/survival-smp',
+          javaPath: '/opt/temurin-21/bin/java',
+          playitPath: '/usr/local/bin/playit',
+          heapMinMb: 2048,
+          heapMaxMb: 4096,
+          r2: { accountId: 'acc-visible-1', bucket: 'visible-bucket' },
+          lastSyncedEpoch: 42,
+          lastSyncedSnapshotId: 'snap-042',
+        },
+        {
+          worldId: 'vanilla-default',
+          displayName: 'Vanilla Default',
+          serverDir: '/mc/vanilla-default',
+        },
+      ],
+    };
+
+    render(<SettingsView config={detailedConfig} onConfigUpdated={vi.fn()} />);
+
+    const survivalSpecs = screen.getByLabelText('Server details for survival-smp');
+    expect(survivalSpecs).toHaveTextContent('/mc/survival-smp');
+    expect(survivalSpecs).toHaveTextContent('/opt/temurin-21/bin/java');
+    expect(survivalSpecs).toHaveTextContent('/usr/local/bin/playit');
+    expect(survivalSpecs).toHaveTextContent('2048 – 4096 MB');
+    expect(survivalSpecs).toHaveTextContent('visible-bucket (acc-visible-1)');
+    expect(survivalSpecs).toHaveTextContent('Epoch #42 · snap-042');
+
+    const vanillaSpecs = screen.getByLabelText('Server details for vanilla-default');
+    expect(vanillaSpecs).toHaveTextContent('/mc/vanilla-default');
+    expect(vanillaSpecs).toHaveTextContent('Auto-detect');
+    expect(vanillaSpecs).toHaveTextContent('Default');
+    expect(vanillaSpecs).toHaveTextContent('Not configured');
+    expect(vanillaSpecs).not.toHaveTextContent('Last Sync');
+  });
+
+  it('supports vertical keyboard navigation (ArrowDown/ArrowUp/Home/End) in the Settings tablist', async () => {
+    const user = userEvent.setup();
+    createMockWorldPass({ initialConfig: DEFAULT_TEST_CONFIG });
+
+    render(<SettingsView config={DEFAULT_TEST_CONFIG} onConfigUpdated={vi.fn()} />);
+
+    const profileTab = screen.getByRole('tab', { name: 'Profile & Worlds' });
+    const importTab = screen.getByRole('tab', { name: '.worldpass Invite Import' });
+    const exportTab = screen.getByRole('tab', { name: '.worldpass Invite Export' });
+
+    profileTab.focus();
+    await user.keyboard('{ArrowDown}');
+    expect(importTab).toHaveAttribute('aria-selected', 'true');
+    expect(importTab).toHaveFocus();
+
+    await user.keyboard('{End}');
+    expect(exportTab).toHaveAttribute('aria-selected', 'true');
+    expect(exportTab).toHaveFocus();
+
+    await user.keyboard('{ArrowUp}');
+    expect(importTab).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{Home}');
+    expect(profileTab).toHaveAttribute('aria-selected', 'true');
+  });
 });
